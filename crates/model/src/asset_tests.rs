@@ -165,3 +165,15 @@ fn background_text_threads_outside_bounds_fail_before_runtime_or_assets() {
         ));
     }
 }
+
+// Review-B #7: an expired request never starts inference, even on a free lane. The real
+// encoder needs the pinned EmbeddingGemma graphs (absent here); this checks the admission
+// function `encode_query_until` uses, on a plain lock.
+#[test]
+fn expired_request_is_refused_even_on_a_free_lane() {
+    let lane = Mutex::new(());
+    let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    assert!(matches!(admit(&lane, Some(expired)), Err(Error::Deadline)));
+    assert!(admit(&lane, Some(std::time::Instant::now() + std::time::Duration::from_secs(1))).is_ok());
+    assert!(admit(&lane, None).is_ok());
+}

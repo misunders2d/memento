@@ -440,7 +440,8 @@ impl ForegroundLane {
         self.encode_query_until(text, None, timing)
     }
     /// Deadline-aware admission: waiting for a busy foreground lane stops at `deadline`
-    /// (`Error::Deadline`); an admitted inference is not interrupted.
+    /// (`Error::Deadline`), and inference never starts past it (checked after the lane
+    /// and after tokenization). An admitted inference is not interrupted.
     pub fn encode_query_until(
         &self,
         text: &str,
@@ -448,21 +449,7 @@ impl ForegroundLane {
         timing: &mut QueryTiming,
     ) -> Result<[f32; DIMENSIONS]> {
         let at = std::time::Instant::now();
-        let lane = match deadline {
-            None => self.core.foreground.lock().map_err(|_| Error::PoisonedLane),
-            Some(deadline) => loop {
-                match self.core.foreground.try_lock() {
-                    Ok(lane) => break Ok(lane),
-                    Err(std::sync::TryLockError::Poisoned(_)) => break Err(Error::PoisonedLane),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        if std::time::Instant::now() >= deadline {
-                            break Err(Error::Deadline);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-            },
-        };
+        let lane = admit(&self.core.foreground, deadline);
         timing.lane_wait = at.elapsed();
         let mut lane = lane?;
         let at = std::time::Instant::now();
@@ -470,10 +457,36 @@ impl ForegroundLane {
         timing.tokenize = at.elapsed();
         let input = input?;
         timing.tokens = input.input_ids.len();
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(Error::Deadline);
+        }
         let at = std::time::Instant::now();
         let vector = lane.text(input);
         timing.inference = at.elapsed();
         vector
+    }
+}
+/// Foreground lane admission: waiting for a busy lane stops at `deadline`, and an
+/// already expired request is refused even when the lane is free.
+fn admit<T>(
+    lane: &Mutex<T>,
+    deadline: Option<std::time::Instant>,
+) -> Result<std::sync::MutexGuard<'_, T>> {
+    let Some(deadline) = deadline else {
+        return lane.lock().map_err(|_| Error::PoisonedLane);
+    };
+    loop {
+        match lane.try_lock() {
+            Ok(_) if std::time::Instant::now() >= deadline => return Err(Error::Deadline),
+            Ok(lane) => return Ok(lane),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::PoisonedLane),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::Deadline);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
 impl BackgroundLane {
