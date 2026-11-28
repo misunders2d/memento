@@ -139,6 +139,12 @@ pub struct RecallRequest {
     pub automatic: bool,
     #[serde(default)]
     pub context: String,
+    /// Automatic only: the names-first early pass. A prompt longer than the bounded
+    /// automatic query is searched with that bounded query (names and keywords still read
+    /// the whole prompt) under the three-second wait, labelled `semantic_pending`; the
+    /// client's own later request runs the semantic route on the full prompt.
+    #[serde(default)]
+    pub early: bool,
     /// HTTP-only per-row diagnostics for returned rows; never changes selection or order.
     #[serde(default)]
     pub explain: bool,
@@ -156,6 +162,7 @@ impl Default for RecallRequest {
             memory_until: None,
             automatic: false,
             context: String::new(),
+            early: false,
             explain: false,
         }
     }
@@ -391,6 +398,9 @@ impl AppState {
             .is_some_and(|s| s.is_empty() || s.chars().count() > 256)
         {
             return Err(Error::Validation("Invalid source filter"));
+        }
+        if request.early && !request.automatic {
+            return Err(Error::Validation("An early pass is automatic recall only"));
         }
         if request.query.chars().count() > 4096
             || request.query.contains('\0')
@@ -888,10 +898,11 @@ async fn recall(
         let value = timings.json_outcome(&query, started.elapsed(), memories.as_ref().err());
         recall_timings::log(&value, memories.is_ok());
         let partial = timings.incomplete_class().map(|class| (timings.status(), class));
-        Ok((memories, query.explain.then_some(value), partial, timings.coverage()))
+        let early = timings.is_early();
+        Ok((memories, query.explain.then_some(value), partial, timings.coverage(), early))
     })
     .await?;
-    let (memories, timings, partial, coverage) = memories;
+    let (memories, timings, partial, coverage, early) = memories;
     let mut body = json!({"client_revision":revision,"memories":memories.map_err(ApiError)?});
     // Additive: a knowingly partial result says so; clients must not present it as complete.
     if let Some((status, class)) = partial {
@@ -902,6 +913,10 @@ async fn recall(
     // Main's selection ran in full, so the status is unchanged.
     if let Some(coverage) = coverage {
         body["recall_coverage"] = coverage;
+    }
+    // Additive: an early pass whose full-prompt semantic route is still to come.
+    if early {
+        body["recall_stage"] = json!("early");
     }
     if let Some(timings) = timings {
         body["timings"] = timings;

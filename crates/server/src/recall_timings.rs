@@ -103,6 +103,9 @@ pub struct RecallTimings {
     name_coverage: Cell<Option<&'static str>>,
     // A cut searched a lagging index as last synchronized (OD2).
     behind: Cell<bool>,
+    // Names-first early pass: a bounded query stood in for a longer prompt, so the
+    // semantic route on the full prompt is still pending (its own, later request).
+    early: Cell<bool>,
 }
 impl Default for RecallTimings {
     fn default() -> Self {
@@ -117,6 +120,7 @@ impl Default for RecallTimings {
             additive_failed: Cell::new(None),
             name_coverage: Cell::new(None),
             behind: Cell::new(false),
+            early: Cell::new(false),
         }
     }
 }
@@ -213,13 +217,31 @@ impl RecallTimings {
         }
         (!out.is_empty()).then_some(Value::Object(out))
     }
-    /// `complete`, or the partial status set by `incomplete`.
+    /// The names-first early pass encoded a bounded query instead of the whole prompt.
+    pub fn early(&self) {
+        self.early.set(true);
+    }
+    pub fn is_early(&self) -> bool {
+        self.early.get()
+    }
+    /// A partial status set by `incomplete` (a failed or lagging part), if any.
+    pub fn failed_part(&self) -> Option<&'static str> {
+        self.incomplete.get().map(|(_, class)| class)
+    }
+    // A failed part outranks the early pass's pending semantic route; both are partial.
+    fn partial(&self) -> Option<(&'static str, &'static str)> {
+        self.incomplete
+            .get()
+            .or_else(|| self.early.get().then_some(("semantic_pending", "pending")))
+    }
+    /// `complete`, or the partial status: set by `incomplete`, else `semantic_pending`
+    /// for an early pass.
     pub fn status(&self) -> &'static str {
-        self.incomplete.get().map_or("complete", |(status, _)| status)
+        self.partial().map_or("complete", |(status, _)| status)
     }
     /// Failure class of the missing part of a partial result.
     pub fn incomplete_class(&self) -> Option<&'static str> {
-        self.incomplete.get().map(|(_, class)| class)
+        self.partial().map(|(_, class)| class)
     }
     pub fn embedding(&self, timing: &memento_embedding::QueryTiming) {
         self.add(Stage::EmbeddingLaneWait, timing.lane_wait);
@@ -283,6 +305,7 @@ impl RecallTimings {
         json!({
             "effort": effort,
             "automatic": request.automatic,
+            "early": self.early.get(),
             "limit": request.limit,
             "scope": scope,
             "pass": self.pass.get(),
