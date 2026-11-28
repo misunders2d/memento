@@ -166,8 +166,10 @@ fn j3_automatic_lexical_eligibility_applies_before_top_k() {
 }
 // J3 check with the real pinned passage scorer at the current logit floor: false
 // admissions (irrelevant passage >= floor) and false rejections (relevant passage <
-// floor) over synthetic labelled pairs, scored with the query text recall sends
-// (`effective_query`). Then the J3 goal case end to end with the real scorer. Run:
+// floor) over synthetic labelled pairs, scored with today's unbounded automatic text
+// (`effective_query`); since J1 the scorer reads the token-bounded text, identical for
+// prompts that fit the cap; the long-log pairs were not re-measured (needs reranker
+// assets). Then the J3 goal case end to end with the real scorer. Run:
 // MEMENTO_TEXT_RERANKER_TEST_ASSETS=<dir> MEMENTO_ORT_LIBRARY=<lib> cargo test -p memento-server
 //   --lib -- j3_real_scorer --ignored --nocapture
 #[test]
