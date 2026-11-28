@@ -210,17 +210,66 @@ fn exact(
     request: &[String],
     scope: Option<&str>,
 ) -> Result<BTreeMap<String, Value>> {
-    let mut found = BTreeMap::new();
     if request.is_empty() {
-        return Ok(found);
+        return Ok(BTreeMap::new());
     }
+    let proposed = match crate::name_index::lookup(db, request)? {
+        Some(proposed) => proposed,
+        // The startup build is not ready: the previous bounded lookup proposes.
+        None => bounded(db, request, scope)?,
+    };
+    resolve(db, request, scope, &proposed)
+}
+fn visible_node() -> String {
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
-    let visible = format!(
+    format!(
         "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {entity} AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
         visible_sql("n.id")
-    );
+    )
+}
+/// The lookup before J2, as proposals: the first 64 distinct request tokens, each index's
+/// top 64 visible rows by bm25 then id. Used only until the startup index build is ready.
+fn bounded(
+    db: &Connection,
+    request: &[String],
+    scope: Option<&str>,
+) -> Result<Vec<(crate::name_index::Kind, i64)>> {
+    use crate::name_index::Kind;
+    let mut seen = HashSet::new();
+    let matched = request
+        .iter()
+        .filter(|t| seen.insert(t.as_str()))
+        .take(64)
+        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let visible = visible_node();
+    let sources = [
+        (Kind::Node, format!("SELECT n.rowid FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {visible} ORDER BY bm25(node_fts),n.id LIMIT 64")),
+        (Kind::Alias, format!("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT alias_fts.rowid FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64")),
+        (Kind::Candidate, format!("SELECT c.rowid FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64")),
+    ];
+    let mut proposed = Vec::new();
+    for (kind, sql) in sources {
+        let mut statement = db.prepare(&sql)?;
+        let mut found = statement.query(params![matched, scope])?;
+        while let Some(row) = found.next()? {
+            proposed.push((kind, row.get(0)?));
+        }
+    }
+    Ok(proposed)
+}
+/// Re-reads every proposed row on this cut under the live rules; containment is checked
+/// on the live spelling.
+fn resolve(
+    db: &Connection,
+    request: &[String],
+    scope: Option<&str>,
+    proposed: &[(crate::name_index::Kind, i64)],
+) -> Result<BTreeMap<String, Value>> {
+    let mut found = BTreeMap::new();
+    let visible = visible_node();
     // Ranking needs only light columns; the full summary loads for rendered picks only.
-    let proposed = crate::name_index::lookup(db, request)?;
     use crate::name_index::Kind;
     let ids = |kind: Kind| -> Result<String> {
         Ok(serde_json::to_string(
@@ -2117,5 +2166,156 @@ mod name_index_tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    // Review #4: a read interrupted part-way (deadline, error) at any point of a first
+    // build, a catch-up or an entity-typing rebuild, then resumed, equals a clean rebuild:
+    // no duplicate postings, no lost rows.
+    #[test]
+    fn interrupted_name_index_build_and_catch_up_equal_a_clean_rebuild() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .write(|tx| {
+                tx.sql().execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
+                seed(tx.sql(), 0, 30)
+            })
+            .unwrap();
+        let mut index = crate::name_index::NameIndex::default();
+        let mut interrupted = 0;
+        for step in 0..3 {
+            if step > 0 {
+                store.write(|tx| seed(tx.sql(), 30 * step, 30 * (step + 1))).unwrap();
+            }
+            if step == 2 {
+                // A new entity type rebuilds the index from scratch.
+                store
+                    .write(|tx| {
+                        tx.sql().execute("INSERT INTO memory_types VALUES('vessel','entity',0,'c0')", [])?;
+                        tx.sql().execute(
+                            "INSERT INTO node_versions VALUES('boat','1','c0','vessel','Saltmarsh Lark','active',NULL,NULL,NULL,0,'[\"personal\"]')",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            for after in 0.. {
+                let done = store
+                    .read(|tx| {
+                        let db = tx.sql();
+                        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+                        db.progress_handler(8, Some(move || calls.fetch_add(1, Ordering::Relaxed) >= after));
+                        let result = crate::name_index::incremental(db, &mut index);
+                        db.progress_handler(0, None::<fn() -> bool>);
+                        Ok(result.is_ok())
+                    })
+                    .unwrap();
+                if done {
+                    break;
+                }
+                interrupted += 1;
+            }
+            let fresh = store.read(|tx| crate::name_index::rebuilt(tx.sql())).unwrap();
+            assert_eq!(crate::name_index::normalized(&index), crate::name_index::normalized(&fresh), "step {step}");
+        }
+        assert!(interrupted > 10, "the fixture must interrupt part-way: {interrupted}");
+    }
+
+    // Review #5: a durable name longer than the 240-character live spelling. The previous
+    // path checked containment on that 240-character spelling; discovery must propose
+    // exactly the rows the live check accepts, on both sides of the boundary.
+    #[test]
+    fn name_past_240_characters_keeps_its_live_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        // 9 + 33 × 7 = 240 characters ending on a whole word, then a tail.
+        let head = std::iter::once("Kestrels1".to_owned())
+            .chain((0..33).map(|i| format!(" kw{i:04}")))
+            .collect::<String>();
+        assert_eq!(head.chars().count(), 240);
+        let full = format!("{head} tailword beyond");
+        store
+            .write(|tx| {
+                tx.sql().execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
+                tx.sql().execute(
+                    "INSERT INTO node_versions VALUES('long','1','c0','organization',?1,'active',NULL,NULL,NULL,0,'[\"personal\"]')",
+                    [&full],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let short = head.rsplit_once(' ').unwrap().0.to_owned();
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                for (prompt, hit) in [
+                    (format!("notes on {head} please"), true),
+                    (format!("notes on {full} please"), true),
+                    (format!("notes on {short} please"), false),
+                ] {
+                    let before = super::exact_name_equivalence_tests::found_before(db, &prompt, None)?;
+                    let now = exact(db, &tokens(&prompt), None)?;
+                    assert_eq!(before.contains_key("long"), hit, "previous path: {prompt}");
+                    assert_eq!(now.contains_key("long"), hit, "index path: {prompt}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Startup build (J2 decision): until the background build is ready requests use the
+    // previous bounded lookup; afterwards the whole-prompt index. Each completed build
+    // logs rows, estimated bytes and build time with the tripwire verdict.
+    #[test]
+    fn startup_build_runs_in_background_with_the_previous_lookup_until_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .write(|tx| {
+                tx.sql().execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
+                for (id, name) in [("early", "Brisk Otter"), ("late", "Quill Ardent")] {
+                    tx.sql().execute(
+                        "INSERT INTO node_versions VALUES(?1,'1','c0','person',?2,'active',NULL,NULL,NULL,0,'[\"personal\"]')",
+                        [id, name],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let filler = (0..120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let prompt = tokens(&format!("Brisk Otter asked {filler} then ask Quill Ardent"));
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let previous = resolve(db, &prompt, None, &bounded(db, &prompt, None)?)?;
+                assert!(previous.contains_key("early") && !previous.contains_key("late"), "{previous:?}");
+                // Parallel tests on other databases may replace the slot: retry the mark.
+                let waiting = (0..50).any(|_| {
+                    crate::name_index::mark_building(db).unwrap();
+                    crate::name_index::lookup(db, &prompt).unwrap().is_none()
+                });
+                assert!(waiting, "a request during the startup build must not build or wait");
+                Ok(())
+            })
+            .unwrap();
+        crate::name_index::build_in_background(store.clone()).unwrap().join().unwrap();
+        store
+            .read(|tx| {
+                let found = exact(tx.sql(), &prompt, None)?;
+                assert!(found.contains_key("early") && found.contains_key("late"), "{found:?}");
+                Ok(())
+            })
+            .unwrap();
+        let lines = crate::name_index::LINES.lock().unwrap().clone();
+        let built = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("name_index_build "))
+            .map(|json| serde_json::from_str::<Value>(json).unwrap())
+            .find(|line| line["rows"] == 2)
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(built["approx_bytes"].as_u64().unwrap() > 0 && built["build_ms"].is_u64(), "{built}");
+        assert_eq!(built["over_budget"], false);
     }
 }

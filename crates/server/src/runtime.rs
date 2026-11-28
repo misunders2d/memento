@@ -97,6 +97,9 @@ pub struct Services {
     projection: Arc<RwLock<Option<Arc<Projection>>>>,
     worker: Mutex<Option<Worker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    // The one-shot startup name-index build: joined on close (it holds a store handle),
+    // never counted as a stopped serving thread when it finishes.
+    name_index: Mutex<Option<JoinHandle<()>>>,
 }
 impl Services {
     /// Idle services with no Drive, index or worker, for router tests.
@@ -114,6 +117,7 @@ impl Services {
             projection: Arc::new(RwLock::new(None)),
             worker: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
+            name_index: Mutex::new(None),
         }
     }
     pub fn cold(&self) -> Option<Arc<ColdManager>> {
@@ -186,6 +190,9 @@ impl Services {
                 let _ = handle.join();
             }
         }
+        if let Some(handle) = self.name_index.lock().ok().and_then(|mut h| h.take()) {
+            let _ = handle.join();
+        }
         if let Ok(mut worker) = self.worker.lock() {
             if let Some(worker) = worker.as_mut() {
                 worker.close();
@@ -207,6 +214,7 @@ pub struct Application {
 impl Application {
     pub fn start(config: Config) -> Result<Self> {
         let store = Store::open(&config.data_dir)?;
+        let name_store = store.clone();
         let mut state = AppState::new(store.clone())?;
         let services = Arc::new(Services {
             cold: RwLock::new(None),
@@ -220,6 +228,7 @@ impl Application {
             projection: Arc::new(RwLock::new(None)),
             worker: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
+            name_index: Mutex::new(None),
         });
         state.services = Some(services.clone());
         state.allowed_hosts = Arc::new(config.allowed_hosts.clone());
@@ -548,6 +557,12 @@ impl Application {
                 .map_err(|_| Error::Unavailable("Background worker is unavailable"))? =
                 Some(worker);
         }
+        // Requests use the previous bounded name lookup until this build is ready.
+        *services
+            .name_index
+            .lock()
+            .map_err(|_| Error::Unavailable("Service lifecycle is unavailable"))? =
+            Some(crate::name_index::build_in_background(name_store)?);
         Ok(Self {
             state,
             owner,
