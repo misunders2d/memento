@@ -238,15 +238,27 @@ impl Queue {
     }
     /// An undelivered lease whose preparation failed: back to pending with its attempt
     /// refunded, the error class kept visible, and its next try persisted `retry_after`
-    /// ahead so later passes skip it until then instead of preparing it again.
-    pub fn set_aside(&self, job: &Job, category: &str, retry_after: Duration) -> Result<()> {
+    /// ahead so later passes skip it until then instead of preparing it again. When the
+    /// same deterministic class (one a retry cannot fix, see [`deterministic`]) already
+    /// failed its previous preparation, the job is held for repair instead: `failed`, the
+    /// class kept on it, attempt refunded, payload kept; nothing retries it. Returns `true`
+    /// when the job was held.
+    pub fn set_aside(&self, job: &Job, category: &str, retry_after: Duration) -> Result<bool> {
         self.graph.store.write(|tx| {
+            // SET expressions read the row before the update: `error` is the previous class.
             tx.sql().execute(
-                "UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL,attempts=max(attempts-1,0),error=?,\
-                    available_at=max(available_at,?) WHERE id=? AND state='leased' AND owner=?",
-                params![category, timestamp() + retry_after.as_secs_f64(), job.id, job.owner],
+                "UPDATE jobs SET state=CASE WHEN ?5 AND error=?1 THEN 'failed' ELSE 'pending' END,owner=NULL,\
+                    lease_until=NULL,attempts=max(attempts-1,0),error=?1,available_at=max(available_at,?2) \
+                    WHERE id=?3 AND state='leased' AND owner=?4",
+                params![
+                    category,
+                    timestamp() + retry_after.as_secs_f64(),
+                    job.id,
+                    job.owner,
+                    deterministic(category)
+                ],
             )?;
-            Ok(())
+            Ok(one(tx.sql(), "SELECT 1 FROM jobs WHERE id=? AND state='failed'", [&job.id])?.is_some())
         })
     }
     pub fn fail(&self, job: &Job, failure: JobFailure) -> Result<()> {
@@ -341,23 +353,18 @@ pub struct JobFailure {
     pub retryable: bool,
     pub retry_after: Option<Duration>,
 }
+/// Error classes a retry of the same input cannot fix (validation, conflict): the job
+/// handler failure is terminal and a repeated preparation failure is held for repair.
+/// Every other class (I/O, runtime) is transient and keeps its timed retry.
+pub fn deterministic(category: &str) -> bool {
+    matches!(category, "ValueError" | "ConflictError")
+}
 impl From<Error> for JobFailure {
     fn from(error: Error) -> Self {
-        let (category, retryable) = match error {
-            Error::Validation(_) => ("ValueError", false),
-            Error::Conflict(_) => ("ConflictError", false),
-            Error::Io(ref error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ("FileNotFoundError", true)
-            }
-            Error::Io(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                ("PermissionError", true)
-            }
-            Error::Io(_) => ("OSError", true),
-            _ => ("RuntimeError", true),
-        };
+        let category = error_category(&error);
         Self {
             category,
-            retryable,
+            retryable: !deterministic(category),
             retry_after: None,
         }
     }

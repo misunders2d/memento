@@ -4118,6 +4118,89 @@ fn persistent_preparation_failures_are_bounded_per_claim_and_deferred_across_pas
     assert_eq!(snapshot(), settled, "pending retries were prepared again");
 }
 
+// Owner decision #5 (pass 4): a preparation that fails again with the same deterministic
+// class is held for repair (`failed`, class visible, attempt refunded, payload and raw
+// evidence kept) and never retried; healthy conversations are still discovered and
+// delivered in both admission turns (newest/oldest). A transient class keeps its timed
+// retry however often it repeats.
+#[test]
+fn deterministic_preparation_failure_is_held_and_never_blocks_healthy_work() {
+    let f = Fixture::new();
+    f.capture("bad-0", "bad", FACT, "user", "contract", json!({}), "2026-10-18T10:00:00Z");
+    let bad = f.claim("contract", "bad", Some(vec!["extract".into()]))["work"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let corrupt = |job: &str| {
+        f.graph
+            .store
+            .write(|tx| {
+                tx.sql().execute(
+                    "UPDATE jobs SET payload=json_set(payload,'$.windows','corrupt'),state='pending',owner=NULL,\
+                        lease_until=NULL,attempts=0,available_at=0 WHERE id=?",
+                    [job],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    corrupt(&bad);
+    let episodes = f.stored::<i64>("SELECT count(*) FROM episodes");
+    let claim_for = |conversation: Option<String>| {
+        f.processing.claim(Claim {
+            agent: "fixture".into(),
+            timezone_name: "UTC".into(),
+            compaction: conversation.map(|conversation_id| Compaction { source: "contract".into(), conversation_id }),
+            exclude: vec![],
+            consolidate_now: false,
+            kinds: Some(vec!["extract".into()]),
+            consolidation_start: None,
+            consolidation_end: None,
+            continuous: false,
+            batch_size: 16,
+        })
+    };
+    let claim = || claim_for(None);
+    let state = |job: &str| f.stored::<String>(&format!("SELECT state||':'||attempts||':'||ifnull(error,'') FROM jobs WHERE id='{job}'"));
+    // First failure: timed retry, as before.
+    let _ = claim();
+    assert_eq!(state(&bad), "pending:0:ValueError");
+    // The retry comes due and fails with the same class: held, never retried again.
+    f.graph.store.write(|tx| { tx.sql().execute("UPDATE jobs SET available_at=0 WHERE id=?", [&bad])?; Ok(()) }).unwrap();
+    let _ = claim();
+    assert_eq!(state(&bad), "failed:0:ValueError", "deterministic repeat not held");
+    assert_eq!(f.stored::<String>(&format!("SELECT json_extract(payload,'$.windows') FROM jobs WHERE id='{bad}'")), "corrupt");
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM episodes"), episodes, "raw evidence changed");
+    // Healthy work in both discovery turns: the held conversation is first in the oldest
+    // turn, where recomputing its key used to end discovery.
+    for (n, text) in ["The relay cabinet uses brass hinges.", "The pump house key hangs by the door."].iter().enumerate() {
+        f.capture(&format!("good-{n}"), &format!("good{n}"), text, "user", "contract", json!({}), &format!("2026-10-18T1{}:00:00Z", n + 1));
+        let claimed = claim_for(Some(format!("good{n}"))).unwrap_or_else(|e| panic!("held job blocked healthy work: {e:?}"));
+        let work = &claimed["work"][0];
+        assert_ne!(work["id"], bad.as_str(), "{claimed}");
+        assert!(
+            work["input"]["windows"][0]["text"].as_str().is_some_and(|t| t.contains(&text[..12])),
+            "{claimed} jobs={} progress={}",
+            f.stored::<String>("SELECT group_concat(json_extract(payload,'$.conversation_id')||'/'||state||'/'||ifnull(error,'')||'/'||json_extract(payload,'$.order'),' ') FROM jobs"),
+            f.stored::<String>("SELECT group_concat(conversation_id||':'||seq||':'||latest_seq||':'||compact_through||':'||latest_at,' ') FROM processing_progress")
+        );
+        assert_eq!(claimed["backlog"]["claimable"]["extract"], 0, "held job counted claimable: {claimed}");
+        assert_eq!(state(&bad), "failed:0:ValueError");
+    }
+    assert_eq!(f.stored::<i64>(&format!("SELECT count(*) FROM jobs WHERE kind='extract' AND json_extract(payload,'$.conversation_id')='bad'")), 1, "held conversation got a duplicate job");
+    // A transient class repeated keeps the timed retry and is never held.
+    f.capture("flaky-0", "flaky", FACT, "user", "contract", json!({}), "2026-10-18T09:00:00Z");
+    let _ = f.claim("contract", "flaky", Some(vec!["extract".into()]));
+    let flaky = f.stored::<String>("SELECT id FROM jobs WHERE json_extract(payload,'$.conversation_id')='flaky'");
+    for _ in 0..3 {
+        f.graph.store.write(|tx| { tx.sql().execute("UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL,available_at=0,attempts=0 WHERE id=?", [&flaky])?; Ok(()) }).unwrap();
+        let job = f.processing.queue.claim(&["extract".into()], &[bad.clone()]).unwrap().unwrap();
+        assert_eq!(job.id, flaky);
+        assert!(!f.processing.queue.set_aside(&job, "OSError", crate::processing::PREP_RETRY).unwrap());
+        assert_eq!(state(&flaky), "pending:0:OSError", "transient failure held");
+    }
+}
+
 // Recheck-B #5 (lane guard): reaching the failing-extraction cap must not stop the same
 // claim from delivering consolidation work.
 #[test]

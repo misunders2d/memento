@@ -797,7 +797,8 @@ impl Processing {
                         // An undelivered extraction is set aside without an attempt, its
                         // error kept visible (its job key fences the cursor) and its retry
                         // persisted `PREP_RETRY` ahead; the pass continues with the next
-                        // eligible job until `PREP_FAILURES_PER_CLAIM` failures.
+                        // eligible job until `PREP_FAILURES_PER_CLAIM` failures. A repeat
+                        // of the same deterministic class is held for repair instead.
                         let _ = self.queue.set_aside(
                             &job,
                             crate::jobs::error_category(&error),
@@ -1143,7 +1144,11 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
         let conversation = get_str(&group, "conversation_id")?;
         if one(
             tx.sql(),
-            "SELECT 1 FROM jobs WHERE kind='extract' AND state IN ('pending','leased') AND \
+            // A job held for repair (deterministic failure) fences its conversation's
+            // cursor too; discovery moves on to the next conversation instead of
+            // recomputing the held job's key and stopping there.
+            "SELECT 1 FROM jobs WHERE kind='extract' AND (state IN ('pending','leased') OR \
+            (state='failed' AND error IN ('ValueError','ConflictError'))) AND \
             json_extract(payload,'$.source')=? AND json_extract(payload,'$.conversation_id')=? AND \
             json_extract(payload,'$.mode') IS NULL LIMIT 1",
             params![source, conversation],
