@@ -46,6 +46,10 @@ STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
+# Names-first early pass: its labelled-partial offer is handed over this long before the
+# wait ends, so it reaches the agent inside the wait; a full result ready before then is
+# delivered instead.
+EARLY_MARGIN = .25
 MAX_ATTACHMENT = 32 * MAX_BODY
 CITATION = re.compile(r'\[memory:([^\]\s]+)\]')
 # Only the private service's served asset is stamped; source checkouts are unknown.
@@ -889,10 +893,12 @@ def client_update_notice(spool, revision, *, budget=CONTEXT_BYTES):
     return notice if claimed else ''
 
 
-def recall_fetch(config, request, timeout):
+def recall_fetch(config, request, timeout, *, early=False):
     parameters = {'q': request['query'], 'effort': 'cheap', 'limit': 6, 'automatic': 'true'}
     if request.get('previous') and request['previous'] != request['query']:
         parameters['context'] = request['previous']
+    if early:
+        parameters['early'] = 'true'
     result = http(config, '/recall?' + urllib.parse.urlencode(parameters), timeout=timeout)
     if (not isinstance(result, dict) or not isinstance(result.get('memories'), list)
             or result.get('error') or result.get('status') == 'error'):
@@ -967,7 +973,9 @@ def recall_fetch(config, request, timeout):
                 if isinstance(coverage, dict) else '')
     return dict(items=items, revision=revision if isinstance(revision, str) and len(revision) == 64 else None,
                 **({'incomplete': partial[:64]} if partial else {}),
-                **({'coverage': coverage} if coverage else {}))
+                **({'coverage': coverage} if coverage else {}),
+                # The full-prompt semantic route of this demand is still to come.
+                **({'early': True} if result.get('recall_stage') == 'early' else {}))
 
 
 def recall_offer(spool, conversation, query, result, *, budget, notice_in_context, harness, delayed=False, step=False):
@@ -983,7 +991,10 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         lines.append('Delayed recall for an earlier request: ' + json.dumps(excerpt, ensure_ascii=False) +
                      (' [excerpt]' if excerpt != query else '') + '. Check applicability to the current request.')
     partial = result.get('incomplete')
-    if partial:
+    if partial == 'semantic_pending':
+        lines.append('Recall partial (semantic_pending): name and keyword matches only; the full '
+                     'semantic search is still running and may add context later.')
+    elif partial:
         # Never presented as complete recall, even with no item that fits. A notice that
         # does not fit the budget delivers no context at all (items without it would read
         # as complete); the partial state is then carried only in the returned key.
@@ -1131,8 +1142,40 @@ def recall_worker(config_path, config, conversation, owner):
             state['active_slot'] = slot
             save_recall_state(spool, conversation, state)
             spool.commit()
+            result = None
+            if slot == 'human':
+                # Names-first early pass of the same demand, bounded by the service's own
+                # three-second deadline. A prompt that fits the bounded query comes back
+                # final (so does any reply from a service without the early pass);
+                # otherwise the labelled-partial early result is kept for the foreground
+                # wait and the full request below follows it. Only a service-side failure
+                # of the early pass itself (its deadline) leaves the full request to run;
+                # any other failure is this demand's failure, as before (not a retry).
+                early = None
+                try:
+                    early = recall_fetch(config, request, max(.01, deadline - time.time()), early=True)
+                except urllib.error.HTTPError as error:
+                    if error.code != 503:
+                        result = {'error': 'recall_unavailable'}
+                except (OSError, ValueError, TypeError, _http_exception()):
+                    result = {'error': 'recall_unavailable'}
+                if early is not None and not early.get('early'):
+                    result = early
+                elif early is not None:
+                    spool.db.execute('BEGIN IMMEDIATE')
+                    state = recall_state(spool, conversation)
+                    if state.get('owner') != owner or state.get('deadline') != deadline or time.time() >= deadline:
+                        return
+                    if state['latest']['token'] != request['token']:
+                        spool.commit()
+                        continue  # A newer demand replaced this one; only the latest survives.
+                    state['early'] = dict(early, query=request['query'], token=request['token'],
+                                          fetched=time.time())
+                    save_recall_state(spool, conversation, state)
+                    spool.commit()
             try:
-                result = recall_fetch(config, request, max(.01, deadline - time.time()))
+                if result is None:
+                    result = recall_fetch(config, request, max(.01, deadline - time.time()))
             except (OSError, ValueError, TypeError, _http_exception()):
                 result = {'error': 'recall_unavailable'}
             spool.db.execute('BEGIN IMMEDIATE')
@@ -1146,6 +1189,7 @@ def recall_worker(config_path, config, conversation, owner):
             if slot == 'human':
                 state['ready'] = ready
                 state['human_fetched'] = request['token']
+                state.pop('early', None)  # Superseded by the full result.
             elif (state.get('step', {}).get('turn') == request.get('turn') == state.get('turn')
                   and state['step'].get('latest', {}).get('token') == request['token']):
                 state['step']['ready'] = ready
@@ -1158,6 +1202,16 @@ def recall_worker(config_path, config, conversation, owner):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
         spool.close()
+
+
+def after_early(state, ready):
+    """The full result of a demand whose early offer was delivered: only what it adds."""
+    shown = state.get('early_shown') or {}
+    if not ready or ready.get('error') or shown.get('token') != ready.get('token'):
+        return ready
+    offered = {(identifier, version) for identifier, version in shown.get('items', [])}
+    return dict(ready, items=[item for item in ready['items']
+                              if (item['id'], item.get('identity_version')) not in offered])
 
 
 def automatic(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, notice_in_context=False, harness=None, turn=None):
@@ -1223,7 +1277,7 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
     ready = state.pop('ready', None)
     if ready and ready['fetched'] <= now - 300:
         ready = None
-    delayed = ready if ready and not ready.get('error') else None
+    delayed = after_early(state, ready) if ready and not ready.get('error') else None
     previous = state.get('anchor', '') if state.get('anchored', 0) > now - 300 else ''
     if not previous:
         cached = spool.db.execute('SELECT query FROM recall_cache WHERE conversation=? AND updated>?',
@@ -1271,10 +1325,33 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
                 **({'warning': True} if warning else {})}
     # This is a bounded local completion wait, not another HTTP request or an
     # idle poller. Detached work survives hook/process-group cancellation.
+    handover = until - EARLY_MARGIN
     while time.monotonic() < until:
         state = recall_state(spool, conversation)
         if state.get('turn') != turn or state.get('latest', {}).get('token') != demand['token']:
             break
+        early = state.get('early')
+        if (not state.get('ready') and early and early['token'] == demand['token'] and early['items']
+                and time.monotonic() >= handover):
+            # The full result missed the wait: hand over the early connected offer, labelled
+            # partial. The full result of the same demand follows through the late window.
+            spool.db.execute('BEGIN IMMEDIATE')
+            state = recall_state(spool, conversation)
+            early = state.get('early')
+            if (state.get('turn') == turn and not state.get('ready') and early
+                    and early['token'] == demand['token']):
+                state.pop('early')
+                save_recall_state(spool, conversation, state)
+                offered = recall_offer(spool, conversation, query, early, **options)
+                state = recall_state(spool, conversation)
+                state['early_shown'] = {'token': early['token'], 'items': [
+                    [item['id'], item.get('identity_version')] for item in early['items']
+                    if item['id'] in offered['shown']]}
+                save_recall_state(spool, conversation, state)
+                spool.commit()
+                return dict(offered, query=query, pending=True)
+            spool.commit()
+            continue
         if state.get('ready'):
             spool.db.execute('BEGIN IMMEDIATE')
             state = recall_state(spool, conversation)
@@ -1333,6 +1410,7 @@ def recall_ready(spool, conversation, turn, *, token=None, budget=CONTEXT_BYTES,
     ready = state.get('ready')
     if ready and ready['fetched'] > now - 300:
         state.pop('ready')
+        ready = after_early(state, ready)
         warning = bool(ready.get('error')) and not state.get('warned')
         state['warned'] = bool(ready.get('error'))
         save_recall_state(spool, conversation, state)
