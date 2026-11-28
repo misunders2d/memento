@@ -424,6 +424,14 @@ impl EmbeddingModel {
     pub fn encode_audio(&self, samples: &[f32], sample_rate: u32) -> Result<[f32; DIMENSIONS]> {
         self.background().encode_audio(samples, sample_rate)
     }
+    /// J1: `text` cut to its first `head` and last `tail` tokens (unchanged when it fits).
+    pub fn bounded(&self, text: &str, head: usize, tail: usize) -> Result<String> {
+        self.core.preprocessor.bounded(text, head, tail)
+    }
+    /// Tokens in `text`, special tokens excluded.
+    pub fn tokens(&self, text: &str) -> Result<usize> {
+        self.core.preprocessor.tokens(text)
+    }
     pub fn chunks(&self, text: &str, size: usize, overlap: usize) -> Result<Vec<TextChunk>> {
         self.core.preprocessor.chunks(text, size, overlap)
     }
@@ -442,6 +450,10 @@ pub struct QueryTiming {
     pub inference: std::time::Duration,
     /// Model input length, special tokens included.
     pub tokens: usize,
+    /// J1 adaptive: the bounded fallback query was encoded instead of the full text.
+    pub bounded: bool,
+    /// J1 adaptive: the full text's model input length when it was not encoded.
+    pub full_tokens: usize,
 }
 impl ForegroundLane {
     pub fn encode_query(&self, text: &str) -> Result<[f32; DIMENSIONS]> {
@@ -484,6 +496,61 @@ impl ForegroundLane {
                 Err(Error::Deadline)
             }
             vector => vector,
+        }
+    }
+    /// J1 adaptive query: encode `text` in full with `deadline - reserve` as its deadline;
+    /// when that full encode is terminated there, encode `fallback()` (a bounded query) on
+    /// the same admitted lane with what is left. Returns the vector and the fallback text
+    /// when it was used.
+    pub fn encode_query_within(
+        &self,
+        text: &str,
+        fallback: &dyn Fn() -> Result<String>,
+        deadline: std::time::Instant,
+        reserve: std::time::Duration,
+        timing: &mut QueryTiming,
+    ) -> Result<([f32; DIMENSIONS], Option<String>)> {
+        let at = std::time::Instant::now();
+        let lane = admit(&self.core.foreground, Some(deadline));
+        timing.lane_wait = at.elapsed();
+        let mut lane = lane?;
+        let at = std::time::Instant::now();
+        let input = self.core.preprocessor.query(text);
+        timing.tokenize = at.elapsed();
+        let input = input?;
+        let tokens = input.input_ids.len();
+        let full_until = deadline.checked_sub(reserve).unwrap_or(deadline);
+        if std::time::Instant::now() < full_until {
+            timing.tokens = tokens;
+            let at = std::time::Instant::now();
+            let vector = crate::run_until(Some(full_until), |options| lane.text_with(input, options))?;
+            timing.inference = at.elapsed();
+            match vector {
+                Ok(vector) => return Ok((vector, None)),
+                Err(_) if std::time::Instant::now() >= full_until => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Bounded fallback on the lane already held.
+        timing.bounded = true;
+        timing.full_tokens = tokens;
+        let at = std::time::Instant::now();
+        let prepared = fallback().and_then(|bounded| {
+            let input = self.core.preprocessor.query(&bounded)?;
+            Ok((bounded, input))
+        });
+        timing.tokenize += at.elapsed();
+        let (bounded, input) = prepared?;
+        timing.tokens = input.input_ids.len();
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Deadline);
+        }
+        let at = std::time::Instant::now();
+        let vector = crate::run_until(Some(deadline), |options| lane.text_with(input, options))?;
+        timing.inference += at.elapsed();
+        match vector {
+            Err(_) if std::time::Instant::now() >= deadline => Err(Error::Deadline),
+            vector => Ok((vector?, Some(bounded))),
         }
     }
 }

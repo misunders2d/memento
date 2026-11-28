@@ -46,6 +46,14 @@ impl Preprocessor {
     pub fn document(&self, text: &str, title: Option<&str>) -> Result<TextInput> {
         self.text.encode(&document_prompt(text, title))
     }
+    /// J1: see [`text::TextProcessor::bounded`].
+    pub fn bounded(&self, text: &str, head: usize, tail: usize) -> Result<String> {
+        self.text.bounded(text, head, tail)
+    }
+    /// Tokens in `text`, special tokens excluded.
+    pub fn tokens(&self, text: &str) -> Result<usize> {
+        self.text.tokens(text)
+    }
     pub fn prompted_text(&self, text: &str) -> Result<TextInput> {
         self.text.encode(text)
     }
