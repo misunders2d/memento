@@ -237,13 +237,14 @@ impl Queue {
         })
     }
     /// An undelivered lease whose preparation failed: back to pending with its attempt
-    /// refunded and no backoff, the error class kept visible on the job.
-    pub fn set_aside(&self, job: &Job, category: &str) -> Result<()> {
+    /// refunded, the error class kept visible, and its next try persisted `retry_after`
+    /// ahead so later passes skip it until then instead of preparing it again.
+    pub fn set_aside(&self, job: &Job, category: &str, retry_after: Duration) -> Result<()> {
         self.graph.store.write(|tx| {
             tx.sql().execute(
-                "UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL,attempts=max(attempts-1,0),error=? \
-                    WHERE id=? AND state='leased' AND owner=?",
-                params![category, job.id, job.owner],
+                "UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL,attempts=max(attempts-1,0),error=?,\
+                    available_at=max(available_at,?) WHERE id=? AND state='leased' AND owner=?",
+                params![category, timestamp() + retry_after.as_secs_f64(), job.id, job.owner],
             )?;
             Ok(())
         })

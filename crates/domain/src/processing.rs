@@ -164,6 +164,10 @@ pub struct Processing {
     pub extractor: Extractor,
     pub consolidator: Consolidator,
 }
+/// Failing preparations one claim may set aside before it stops claiming (recheck-B #5).
+pub const PREP_FAILURES_PER_CLAIM: usize = 4;
+/// Persisted delay before a set-aside preparation is tried again (no attempt charged).
+pub const PREP_RETRY: std::time::Duration = std::time::Duration::from_secs(900);
 impl Processing {
     /// One agent-neutral entrypoint over the existing checked queue operations.
     pub fn work(&self, request: Work) -> Result<Value> {
@@ -591,6 +595,7 @@ impl Processing {
         // Jobs whose preparation failed in this pass; the pass moves on to the next one.
         let mut excluded = command.exclude.clone();
         let mut prepared_error = None;
+        let mut prep_failures = 0;
         let withhold = |held: &[crate::jobs::Job]| {
             for job in held {
                 let _ = self.queue.unclaim(job);
@@ -605,6 +610,9 @@ impl Processing {
                 continue;
             }
             loop {
+                if prep_failures >= PREP_FAILURES_PER_CLAIM {
+                    break;
+                }
                 let Some(job) = self
                     .queue
                     .claim(&[kind.into()], &excluded)
@@ -784,13 +792,17 @@ impl Processing {
                         break;
                     }
                     Err(error) if kind == "extract" => {
-                        // An undelivered extraction is set aside for this pass without an
-                        // attempt or backoff, its error kept visible (its job key fences the
-                        // cursor); the pass continues with the next eligible job.
-                        let _ = self
-                            .queue
-                            .set_aside(&job, crate::jobs::error_category(&error));
+                        // An undelivered extraction is set aside without an attempt, its
+                        // error kept visible (its job key fences the cursor) and its retry
+                        // persisted `PREP_RETRY` ahead; the pass continues with the next
+                        // eligible job until `PREP_FAILURES_PER_CLAIM` failures.
+                        let _ = self.queue.set_aside(
+                            &job,
+                            crate::jobs::error_category(&error),
+                            PREP_RETRY,
+                        );
                         excluded.push(job.id.clone());
+                        prep_failures += 1;
                         prepared_error.get_or_insert(error);
                         continue;
                     }

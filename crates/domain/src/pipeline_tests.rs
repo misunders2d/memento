@@ -3973,7 +3973,8 @@ fn consolidation_completion_fault_rolls_back_receipt_with_its_job() {
 }
 
 // Review-B #9: a job whose preparation fails is set aside within the same claim pass,
-// uncharged and without backoff, so the next eligible job is delivered by that claim.
+// uncharged, so the next eligible job is delivered by that claim. Its retry is deferred
+// (recheck-B #5), so later passes do not prepare it again at once.
 #[test]
 fn failing_preparation_is_set_aside_uncharged_within_the_claim_pass() {
     let f = Fixture::new();
@@ -3993,7 +3994,7 @@ fn failing_preparation_is_set_aside_uncharged_within_the_claim_pass() {
             Ok(())
         })
         .unwrap();
-    let before = f.stored::<String>(&format!("SELECT attempts||':'||available_at FROM jobs WHERE id='{first}'"));
+    let before = f.stored::<i64>(&format!("SELECT attempts FROM jobs WHERE id='{first}'"));
     f.capture("two", "other", "The relay cabinet uses brass hinges.", "user", "contract", json!({}), "2026-10-18T13:00:00Z");
     let claimed = f.processing.claim(Claim {
         agent: "fixture".into(),
@@ -4012,9 +4013,107 @@ fn failing_preparation_is_set_aside_uncharged_within_the_claim_pass() {
     assert_ne!(work["id"], first.as_str(), "{claimed}");
     assert!(work["input"]["windows"][0]["text"].as_str().unwrap().contains("brass hinges"));
     assert_eq!(
-        f.stored::<String>(&format!("SELECT state||':'||attempts||':'||available_at FROM jobs WHERE id='{first}'")),
+        f.stored::<String>(&format!("SELECT state||':'||attempts FROM jobs WHERE id='{first}'")),
         format!("pending:{before}"),
-        "undelivered preparation charged an attempt or backoff"
+        "undelivered preparation charged an attempt"
+    );
+    assert!(
+        f.stored::<f64>(&format!("SELECT available_at FROM jobs WHERE id='{first}'")) > crate::jobs::timestamp(),
+        "failed preparation must persist a pending retry"
     );
     assert!(f.stored::<Option<String>>(&format!("SELECT error FROM jobs WHERE id='{first}'")).is_some(), "failure must stay visible");
+}
+
+// Recheck-B #5: several persistently failing preparations ahead of healthy work. Each claim
+// prepares at most `PREP_FAILURES_PER_CLAIM` failing jobs, every failure stays uncharged,
+// and a persisted retry time keeps a failed job out of later passes, so successive claims
+// reach the healthy job and never re-prepare the same failures while their retry is pending.
+#[test]
+fn persistent_preparation_failures_are_bounded_per_claim_and_deferred_across_passes() {
+    let f = Fixture::new();
+    let mut bad = vec![];
+    for n in 0..6 {
+        let conversation = format!("bad{n}");
+        f.capture(&format!("bad-{n}"), &conversation, FACT, "user", "contract", json!({}), "2026-10-18T12:00:00Z");
+        let id = f.claim("contract", &conversation, Some(vec!["extract".into()]))["work"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        bad.push(id);
+    }
+    // Test-only corruption: these preparations now fail deterministically.
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.windows','corrupt'),state='pending',owner=NULL,\
+                    lease_until=NULL,attempts=0 WHERE kind='extract'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.capture("good", "good", "The relay cabinet uses brass hinges.", "user", "contract", json!({}), "2026-10-18T13:00:00Z");
+    let claim = |compaction: Option<Compaction>| {
+        f.processing.claim(Claim {
+            agent: "fixture".into(),
+            timezone_name: "UTC".into(),
+            compaction,
+            exclude: vec![],
+            consolidate_now: false,
+            kinds: Some(vec!["extract".into()]),
+            consolidation_start: None,
+            consolidation_end: None,
+            continuous: false,
+            batch_size: 16,
+        })
+    };
+    let snapshot = || -> Vec<String> {
+        bad.iter()
+            .map(|id| f.stored::<String>(&format!("SELECT state||':'||attempts||':'||available_at||':'||ifnull(error,'') FROM jobs WHERE id='{id}'")))
+            .collect()
+    };
+    let touched = |before: &[String], after: &[String]| before.iter().zip(after).filter(|(a, b)| a != b).count();
+    let start = snapshot();
+    let first = claim(Some(Compaction { source: "contract".into(), conversation_id: "good".into() }));
+    let after_first = snapshot();
+    let first_failures = touched(&start, &after_first);
+    assert!(
+        first_failures <= crate::processing::PREP_FAILURES_PER_CLAIM,
+        "one claim prepared {first_failures} failing jobs: {after_first:?}"
+    );
+    let mut delivered = first.ok().and_then(|c| c["work"].as_array().and_then(|w| w.first().cloned()));
+    let mut passes = 1;
+    let mut last = after_first.clone();
+    while delivered.is_none() && passes < 4 {
+        let next = claim(None);
+        let now = snapshot();
+        assert!(touched(&last, &now) <= crate::processing::PREP_FAILURES_PER_CLAIM, "{now:?}");
+        // No job whose retry is pending is prepared again.
+        for ((was, is), first) in last.iter().zip(&now).zip(&start) {
+            if was != first {
+                assert_eq!(was, is, "a deferred failure was prepared again");
+            }
+        }
+        last = now;
+        passes += 1;
+        delivered = next.ok().and_then(|c| c["work"].as_array().and_then(|w| w.first().cloned()));
+    }
+    let work = delivered.unwrap_or_else(|| panic!("healthy job never reached after {passes} claims: {last:?}"));
+    assert!(work["input"]["windows"][0]["text"].as_str().unwrap().contains("brass hinges"));
+    // Every failure prepared at most once, uncharged, its retry persisted in the future.
+    let now = crate::jobs::timestamp();
+    for row in &last {
+        let parts: Vec<&str> = row.splitn(4, ':').collect();
+        assert_eq!(parts[0], "pending", "{row}");
+        assert_eq!(parts[1], "0", "undelivered preparation charged an attempt: {row}");
+        if parts[3].is_empty() {
+            continue; // never reached: only possible while earlier failures hit the cap
+        }
+        assert!(parts[2].parse::<f64>().unwrap() > now, "failed preparation has no pending retry: {row}");
+    }
+    // A further pass while the retries are pending prepares none of them.
+    let settled = snapshot();
+    let _ = claim(None);
+    assert_eq!(snapshot(), settled, "pending retries were prepared again");
 }
