@@ -79,25 +79,94 @@ fn fix1_partial_context_is_rendered_from_a_fresh_cut_after_forget_and_retirement
     }
 }
 
-// #6 (OD2): Cold lag beyond the 512-event foreground admission stays a distinct lag
-// failure in the archive cut too; it is never turned into a partial success.
-#[test]
-fn fix6_archive_cut_lag_stays_a_distinct_failure() {
-    let mut f = Fixture::new();
-    f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
-    gf_rebuild(&f, true);
+// OD2 (owner decision, pass 4; replaces the earlier "lag stays a distinct failure" default):
+// with the projection more than 512 events behind in both tiers, automatic recall searches
+// the index as last synchronized plus the live SQLite keyword/name rows, labelled
+// `index_behind` (never complete). Live fences hold for rows changed after the index cursor:
+// a forgotten fact, a superseded version, a parked candidate and another scope are never
+// delivered; a fact written after the cursor arrives through the name path. A labels-only
+// Hot answer whose archive cut reads a lagging Cold index is labelled the same way.
+// Explicit recall (no partial status on MCP) keeps the lag failure.
+fn od2_lag(f: &Fixture) {
     f.store
         .write(|tx| {
             let seq: i64 = tx.sql().query_row("SELECT max(seq) FROM vector_blobs", [], |r| r.get(0))?;
             for _ in 0..600 {
+                tx.touch_vector(seq, Tier::Hot)?;
                 tx.touch_vector(seq, Tier::Cold)?;
             }
             Ok(())
         })
         .unwrap();
+}
+#[test]
+fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
+    let mut f = Fixture::new();
+    let (p, kept) = gf_person_with_fact(&mut f, "Orla Venn", "Orla Venn maintains the kiln rota", "personal");
+    let forgotten = f.add("Orla Venn keeps the glaze ledger", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.95, "personal");
+    f.connect(&p, &forgotten);
+    let superseded = f.add("Orla Venn opens the studio at nine", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.95, "personal");
+    f.connect(&p, &superseded);
+    let professional = f.add("Orla Venn audits supplier invoices", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.95, "professional");
+    f.connect(&p, &professional);
+    gf_candidate(&mut f, "od2-cand", "entity", "person", "Orla Venn", (None, None), "personal", false);
+    gf_rebuild(&f, true);
+    // Everything below commits after the index cursor.
+    f.store
+        .write(|tx| {
+            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&forgotten])?;
+            tx.touch_target(&forgotten)?;
+            tx.sql().execute(
+                "INSERT INTO node_versions SELECT id,version+1,'gf-c',type,'Orla Venn opens the studio at ten',state,\
+                    valid_from,valid_to,NULL,pinned,scope FROM node_versions WHERE id=?",
+                [&superseded],
+            )?;
+            tx.touch_target(&superseded)?;
+            tx.sql().execute("INSERT INTO historical_parked_candidates VALUES('od2-cand',NULL)", [])?;
+            tx.touch_target("od2-cand")?;
+            Ok(())
+        })
+        .unwrap();
+    let fresh = f.add("Orla Venn books the ferry crossing", "knowledge", "2026-01-03T00:00:00Z", 0.5, 0.95, "personal");
+    f.connect(&p, &fresh);
+    gf_commit(&f);
+    od2_lag(&f);
+    let query = "What should I tell Orla Venn tomorrow?";
+    let (rows, t) = gf_recall(&f, query, "", None, 5 * SECOND);
+    let rows = rows.unwrap_or_else(|e| panic!("lag still fails automatic recall: {e:?} {t}"));
+    assert_eq!((t["status"].as_str(), t["failure"].as_str()), (Some("index_behind"), Some("index_lag")), "{t}");
+    let delivered = fp_delivered(&rows);
+    assert!(rows.iter().any(|r| r["id"] == p.as_str()), "entity lost: {delivered}");
+    for present in [kept.as_str(), fresh.as_str(), "studio at ten"] {
+        assert!(delivered.contains(present), "{present:?} missing: {delivered}");
+    }
+    for gone in [forgotten.as_str(), "glaze ledger", "studio at nine"] {
+        assert!(!delivered.contains(gone), "{gone:?} delivered from a lagging index: {delivered}");
+    }
+    // The parked candidate is never delivered as a row or connection (J11 with a current fact).
+    assert!(rows.iter().all(|r| r["id"] != "od2-cand" && !gf_connections(r).contains(&"od2-cand".to_string())), "{delivered}");
+    let (scoped, t) = gf_recall(&f, query, "", Some("personal"), 5 * SECOND);
+    assert_eq!(t["status"], "index_behind", "{t}");
+    let scoped = fp_delivered(&scoped.unwrap());
+    assert!(!scoped.contains(&professional) && !scoped.contains("supplier invoices"), "scope leak: {scoped}");
+    // Explicit recall keeps the distinct lag failure.
+    let explicit = RecallRequest { query: query.into(), effort: "cheap".into(), limit: 6, ..Default::default() };
+    let timings = RecallTimings::default();
+    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+    let result = Retrieval::passes(&f.projection, &explicit, &fp_vector(), Instant::now() + 5 * SECOND, &score, &timings);
+    assert!(matches!(result, Err(Error::Unavailable(memento_ann::LAGGING))), "explicit recall: {result:?}");
+}
+#[test]
+fn od2_archive_cut_over_a_lagging_cold_index_is_labelled_partial() {
+    let mut f = Fixture::new();
+    let p = f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    gf_rebuild(&f, true);
+    od2_lag(&f);
     let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
-    assert!(rows.is_err(), "archive lag became a partial success: {t}");
-    assert_eq!((t["failure"].as_str(), t["failure_tier"].as_str()), (Some("index_lag"), Some("cold")), "{t}");
+    let rows = rows.unwrap_or_else(|e| panic!("archive lag still fails: {e:?} {t}"));
+    assert_eq!((t["status"].as_str(), t["failure"].as_str()), (Some("index_behind"), Some("index_lag")), "{t}");
+    assert!(rows.iter().any(|r| r["id"] == p.as_str()), "{rows:?}");
+    assert!(t["cuts"].as_array().unwrap().iter().any(|c| c["pass"] == "archive" && c["ok"] == true), "{t}");
 }
 
 // #3: the intended name inside the old 64-term window keeps its connected offer when two
@@ -214,6 +283,7 @@ fn fix11_cold_query_error_inside_finish_is_attributed_to_cold() {
     let result = f.projection.snapshot_hot_timed(
         true,
         deadline,
+        false,
         &mut timing,
         |_, _| Ok(()),
         |_, (), cold| {

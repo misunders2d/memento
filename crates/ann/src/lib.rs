@@ -165,6 +165,9 @@ pub struct SnapshotTiming {
     pub caught_up: bool,
     /// The tier whose lock or sync failed, when the snapshot failed there.
     pub failed_tier: Option<Tier>,
+    /// A tier was searched as last synchronized because its backlog exceeded the
+    /// foreground admission (only when the caller allowed it; owner decision OD2).
+    pub behind: bool,
 }
 /// Single-use Cold query from the same pinned authority cut as owned Hot hits.
 /// The guard is released before the owned result reaches hydration/scoring.
@@ -216,6 +219,17 @@ fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Result<MutexGuard<'_, T
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+}
+/// OD2: a foreground sync refused only for lag is accepted as "search as last synchronized"
+/// when the caller allows it (nothing was mutated before the refusal).
+fn behind(synced: Result<()>, allowed: bool, timing: &mut SnapshotTiming) -> Result<()> {
+    match synced {
+        Err(Error::Unavailable(message)) if allowed && message == LAGGING => {
+            timing.behind = true;
+            Ok(())
+        }
+        other => other,
     }
 }
 fn lock_ready_until(shard: &Shard, deadline: Instant) -> Result<MutexGuard<'_, State>> {
@@ -796,16 +810,23 @@ impl Projection {
         self.snapshot_hot_timed(
             cold,
             deadline,
+            false,
             &mut SnapshotTiming::default(),
             collect_hot,
             finish,
         )
     }
     /// `snapshot_hot_until` that also records lock, open and sync wall time, even on error.
+    /// With `behind_ok`, a tier whose backlog exceeds the foreground admission (`LAGGING`)
+    /// is searched as last synchronized instead of failing, and `timing.behind` is set: its
+    /// hits can miss rows written since, and can name rows changed since, so the caller must
+    /// revalidate every hit live and label the result partial. Every other sync failure
+    /// (invalid checkpoint, rebuild, deadline) still fails the snapshot.
     pub fn snapshot_hot_timed<H, T>(
         &self,
         cold: bool,
         deadline: Instant,
+        behind_ok: bool,
         timing: &mut SnapshotTiming,
         collect_hot: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<H>,
         finish: impl FnOnce(&ReadTxn<'_>, H, ColdQuery<'_>) -> Result<T>,
@@ -837,7 +858,7 @@ impl Projection {
             timing.open = at.elapsed();
             if let Some(state) = cold_guard.as_mut() {
                 let (at, before) = (Instant::now(), cursor(state));
-                let synced = self.sync_snapshot(tx, Tier::Cold, state, deadline);
+                let synced = behind(self.sync_snapshot(tx, Tier::Cold, state, deadline), behind_ok, timing);
                 timing.cold_sync = at.elapsed();
                 timing.caught_up |= cursor(state) != before;
                 if synced.is_err() {
@@ -846,7 +867,7 @@ impl Projection {
                 synced?;
             }
             let (at, before) = (Instant::now(), cursor(&hot_guard));
-            let synced = self.sync_snapshot(tx, Tier::Hot, &mut hot_guard, deadline);
+            let synced = behind(self.sync_snapshot(tx, Tier::Hot, &mut hot_guard, deadline), behind_ok, timing);
             timing.hot_sync = at.elapsed();
             timing.caught_up |= cursor(&hot_guard) != before;
             if synced.is_err() {

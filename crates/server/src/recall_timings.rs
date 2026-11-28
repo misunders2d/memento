@@ -101,6 +101,8 @@ pub struct RecallTimings {
     additive_failed: Cell<Option<&'static str>>,
     // Whole-prompt name index state when it could not propose names (`building`, `busy`).
     name_coverage: Cell<Option<&'static str>>,
+    // A cut searched a lagging index as last synchronized (OD2).
+    behind: Cell<bool>,
 }
 impl Default for RecallTimings {
     fn default() -> Self {
@@ -114,6 +116,7 @@ impl Default for RecallTimings {
             incomplete: Cell::new(None),
             additive_failed: Cell::new(None),
             name_coverage: Cell::new(None),
+            behind: Cell::new(false),
         }
     }
 }
@@ -224,7 +227,14 @@ impl RecallTimings {
         self.add(Stage::EmbeddingInference, timing.inference);
         self.count(Count::QueryTokens, timing.tokens);
     }
+    /// A cut searched a lagging index as last synchronized.
+    pub fn behind(&self) -> bool {
+        self.behind.get()
+    }
     pub fn index(&self, wait: &memento_ann::SnapshotTiming) {
+        if wait.behind {
+            self.behind.set(true);
+        }
         self.add(Stage::IndexColdLock, wait.cold_lock);
         self.add(Stage::IndexHotLock, wait.hot_lock);
         self.add(Stage::IndexOpen, wait.open);

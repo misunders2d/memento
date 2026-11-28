@@ -544,6 +544,21 @@ process.stdin.destroy();
             process.communicate(timeout=3)
 
 
+def test_index_behind_result_is_delivered_as_partial(client, monkeypatch):
+    # OD2: with the semantic index lagging, the service returns indexed + live keyword/name rows
+    # labelled `index_behind`; the agent always sees the partial notice, also with no item.
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', 2)
+    fact = dict(id='anchor', version=1, category='entity_context', text='Orla Venn [person; personal] No recorded connections.')
+    client.routes['what about Orla Venn'] = None, {
+        'memories': [fact], 'recall_status': 'index_behind', 'recall_failure': 'index_lag'}
+    partial = bridge.automatic(client.spool, 's', 'what about Orla Venn', harness='pi')
+    assert 'Recall incomplete (index_behind)' in partial['context']
+    assert 'Orla Venn' in partial['context'] and partial['shown'] == ['anchor']
+    client.routes['nothing indexed'] = None, {'memories': [], 'recall_status': 'index_behind', 'recall_failure': 'index_lag'}
+    empty = bridge.automatic(client.spool, 's2', 'nothing indexed', harness='pi')
+    assert 'Recall incomplete (index_behind)' in empty['context'] and empty['shown'] == []
+
+
 def test_incomplete_service_result_is_delivered_as_partial_never_complete_or_healthy_empty(client, monkeypatch):
     # J4: the service keeps Hot context when its archive cut fails and marks it partial.
     monkeypatch.setattr(bridge, 'RECALL_WAIT', 2)

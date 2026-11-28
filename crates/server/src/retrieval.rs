@@ -382,9 +382,13 @@ impl Retrieval {
                 timings.count(Count::Passes, 1);
                 return (Err(Error::Unavailable(memento_ann::DEADLINE)), at);
             }
+            // OD2: automatic recall searches a lagging index as last synchronized; every hit
+            // is hydrated live and the result is labelled `index_behind` below. Explicit
+            // recall keeps the lag failure (its MCP output carries no partial status).
             let value = projection.snapshot_hot_timed(
                 archive,
                 deadline,
+                request.automatic,
                 &mut wait,
                 |tx, view| {
                     let at = Instant::now();
@@ -459,6 +463,11 @@ impl Retrieval {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
+        // keyword/name rows are delivered, labelled partial, never as complete recall.
+        if timings.behind() && timings.incomplete_class().is_none() {
+            timings.incomplete("index_behind", "index_lag");
         }
         Ok(results)
     }
