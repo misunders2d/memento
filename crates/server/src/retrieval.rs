@@ -372,6 +372,16 @@ impl Retrieval {
             && Period::of(request)?.is_none();
         let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
+            // Test-only fault injection: the archive cut fails as a Cold stall does (its
+            // lock wait reaches the deadline), deterministically and without waiting.
+            #[cfg(test)]
+            if archive && COLD_STALL.with(std::cell::Cell::get) {
+                wait.failed_tier = Some(Tier::Cold);
+                timings.index(&wait);
+                timings.cut(label, at.elapsed(), &wait, false);
+                timings.count(Count::Passes, 1);
+                return (Err(Error::Unavailable(memento_ann::DEADLINE)), at);
+            }
             let value = projection.snapshot_hot_timed(
                 archive,
                 deadline,
@@ -1920,6 +1930,8 @@ fn cosine(blob: &F32Blob, vector: &[f32; 768]) -> Option<f32> {
 #[cfg(test)]
 thread_local! {
     static ADDITIVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Fault injection: every archive cut on this thread fails as a Cold stall.
+    static COLD_STALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn additive_enabled() -> bool {
     #[cfg(test)]

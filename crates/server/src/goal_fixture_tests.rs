@@ -394,26 +394,16 @@ fn gf_cases() -> Vec<Value> {
         let (rows, t) = gf_recall(&f, "zyxw unmatched request", "", None, 5 * SECOND);
         out.push(gf_report(&GoalCase { case: "cold_down_hot_empty", entity: None, connected: vec![], forbidden: vec![] }, &rows, &t));
     }
-    // Cold stall: another reader holds Cold past the request deadline.
+    // Cold stall (fault-injected, deterministic): the archive cut fails as a Cold lock wait
+    // reaching the deadline does, on both differential sides alike. The real lock stall is
+    // `j4_real_cold_stall_keeps_hot_labels`.
     {
         let mut f = Fixture::new();
         let p = f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
         gf_rebuild(&f, true);
-        let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
-        let projection = f.projection.clone();
-        let holder = std::thread::spawn(move || {
-            projection
-                .snapshot_until(false, true, Instant::now() + 10 * SECOND, |_, _| {
-                    held.0.send(()).unwrap();
-                    let _ = release.1.recv_timeout(10 * SECOND);
-                    Ok(())
-                })
-                .unwrap();
-        });
-        held.1.recv().unwrap();
-        let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, SECOND);
-        release.0.send(()).unwrap();
-        holder.join().unwrap();
+        COLD_STALL.with(|c| c.set(true));
+        let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
+        COLD_STALL.with(|c| c.set(false));
         out.push(gf_report(&GoalCase { case: "cold_stall_hot_labels_only", entity: Some(p), connected: vec![], forbidden: vec![] }, &rows, &t));
     }
     // Hot contention: another reader holds Hot past the request deadline.
@@ -532,6 +522,35 @@ fn goal_fixture_report() {
     assert_eq!(
         (r["parked_delivered"].as_u64(), r["entity_hit"].as_bool(), r["connected_hit"].as_u64()),
         (Some(0), Some(true), Some(1)),
+        "{r}"
+    );
+}
+// J4 with a real Cold lock stall: another reader holds Cold past the request deadline.
+// One timed call (no differential pair); the Hot entity context survives, incomplete.
+#[test]
+fn j4_real_cold_stall_keeps_hot_labels() {
+    let mut f = Fixture::new();
+    let p = f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    gf_rebuild(&f, true);
+    let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+    let projection = f.projection.clone();
+    let holder = std::thread::spawn(move || {
+        projection
+            .snapshot_until(false, true, Instant::now() + 10 * SECOND, |_, _| {
+                held.0.send(()).unwrap();
+                let _ = release.1.recv_timeout(10 * SECOND);
+                Ok(())
+            })
+            .unwrap();
+    });
+    held.1.recv().unwrap();
+    let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, SECOND);
+    release.0.send(()).unwrap();
+    holder.join().unwrap();
+    let r = gf_report(&GoalCase { case: "cold_stall_real", entity: Some(p), connected: vec![], forbidden: vec![] }, &rows, &t);
+    assert_eq!(
+        (r["ok"].as_bool(), r["entity_hit"].as_bool(), r["status"].as_str(), r["failure"].as_str(), r["failure_tier"].as_str()),
+        (Some(true), Some(true), Some("archive_incomplete"), Some("deadline"), Some("cold")),
         "{r}"
     );
 }
