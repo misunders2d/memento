@@ -938,7 +938,7 @@ mod exact_name_equivalence_tests {
     use std::time::{Duration, Instant};
 
     // Verbatim pre-change anchors(), renamed; rendering helpers are unchanged.
-    fn anchors_before(
+    pub(super) fn anchors_before(
         db: &Connection,
         query: &str,
         limit: usize,
@@ -1076,7 +1076,7 @@ mod exact_name_equivalence_tests {
     }
 
     // The same pre-change discovery, stopped before rendering.
-    fn found_before(
+    pub(super) fn found_before(
         db: &Connection,
         query: &str,
         scope: Option<&str>,
@@ -1670,6 +1670,202 @@ mod exact_name_equivalence_tests {
                     was.len(),
                     now.len()
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod name_anchor_scale {
+    // J2 follow-up (Acc.5 noise + scale): broad pasted-log/code prompts over a synthetic
+    // database of >=100k entity nodes plus merge aliases. Compares the pre-J2 path
+    // (`found_before`/`anchors_before`: first 64 distinct tokens, bm25 LIMIT 64 before
+    // containment) with the whole-prompt index on the same data. Measurement only;
+    // run explicitly in a release build:
+    // cargo test --release -p memento-server --lib -- name_anchor_scale --ignored --nocapture
+    use super::exact_name_equivalence_tests::{anchors_before, found_before};
+    use super::*;
+    use memento_core::Store;
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+    // Common technical words that occur in pasted logs and code; each is also a
+    // well-evidenced concept/tool entity name, the realistic source of broad matches.
+    pub(super) const COMMON: [&str; 60] = [
+        "error", "server", "test", "build", "file", "config", "memory", "docker", "python", "rust",
+        "request", "timeout", "cache", "index", "query", "user", "data", "log", "warning", "debug",
+        "main", "function", "return", "string", "value", "list", "path", "process", "thread", "lock",
+        "database", "table", "deploy", "release", "commit", "branch", "git", "api", "http", "json",
+        "token", "worker", "queue", "status", "health", "client", "session", "model", "vector", "search",
+        "recall", "upload", "backup", "schema", "migration", "retry", "panic", "result", "option", "async",
+    ];
+    const PHRASES: [&str; 8] = [
+        "unit test", "pull request", "error handling", "connection pool", "rate limit",
+        "health check", "cargo test", "memory leak",
+    ];
+    fn word(rng: &mut Rng) -> String {
+        const SYL: [&str; 24] = [
+            "ka", "lo", "mi", "ren", "sa", "tu", "vel", "dor", "an", "is", "or", "bel", "qua", "zen",
+            "fi", "mar", "go", "lin", "tra", "eko", "ul", "ny", "pe", "rho",
+        ];
+        let mut w = String::new();
+        for _ in 0..2 + rng.next(2) {
+            w.push_str(SYL[rng.next(SYL.len())]);
+        }
+        let mut c = w.chars();
+        c.next().unwrap().to_uppercase().chain(c).collect()
+    }
+    fn build(store: &Store, nodes: usize, aliases: usize) {
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                db.execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Scale fixture','2026-01-01T00:00:00Z')", [])?;
+                let mut rng = Rng(5);
+                const TYPES: [&str; 6] = ["person", "organization", "project", "concept", "place", "tool"];
+                let mut node = db.prepare("INSERT INTO node_versions VALUES(?1,1,'c0',?2,?3,?4,NULL,NULL,?5,0,'[\"personal\"]')")?;
+                let mut evidence = db.prepare("INSERT INTO graph_evidence VALUES(?1,1,?2,0,1,'q')")?;
+                for i in 0..nodes {
+                    let name = (0..1 + rng.next(3)).map(|_| word(&mut rng)).collect::<Vec<_>>().join(" ");
+                    let id = format!("s{i:06}");
+                    node.execute(params![id, TYPES[rng.next(6)], name, "active", None::<&str>])?;
+                    for k in 0..rng.next(4) {
+                        evidence.execute(params![id, format!("e{k}")])?;
+                    }
+                }
+                // Well-evidenced common-word entities (the broad-match noise source).
+                for (i, name) in COMMON.iter().chain(PHRASES.iter()).enumerate() {
+                    let id = format!("w{i:03}");
+                    node.execute(params![id, if i % 2 == 0 { "concept" } else { "tool" }, name, "active", None::<&str>])?;
+                    for k in 0..20 + rng.next(280) {
+                        evidence.execute(params![id, format!("e{k}")])?;
+                    }
+                }
+                // The entities the user actually asks about: few evidence rows.
+                for (id, kind, name, n) in [("i-lee", "person", "Lee Varga", 2), ("i-orbit", "project", "Orbit Kestrel", 4), ("i-ira", "person", "Ира", 1)] {
+                    node.execute(params![id, kind, name, "active", None::<&str>])?;
+                    for k in 0..n {
+                        evidence.execute(params![id, format!("e{k}")])?;
+                    }
+                }
+                // Merged sources with aliases pointing at random targets.
+                for i in 0..aliases {
+                    let source = format!("a{i:06}");
+                    let target = format!("s{:06}", rng.next(nodes));
+                    let alias = (0..1 + rng.next(2)).map(|_| word(&mut rng)).collect::<Vec<_>>().join(" ");
+                    node.execute(params![source, "person", alias, "merged", Some(target.as_str())])?;
+                    db.execute("INSERT INTO entity_merges VALUES(?,?,'c0')", params![source, target])?;
+                    db.execute("INSERT INTO alias_fts(id,text) VALUES(?,?)", params![source, alias])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn log_body(rng: &mut Rng, lines: usize) -> String {
+        let mut out = String::new();
+        for i in 0..lines {
+            let w = |rng: &mut Rng| COMMON[rng.next(COMMON.len())];
+            let line = match rng.next(5) {
+                0 => format!("2026-11-28T10:{:02}:{:02}Z INFO memento::{} {} id={:x} took={}ms {} {}", i % 60, (i * 7) % 60, w(rng), w(rng), i * 7919, rng.next(900), w(rng), w(rng)),
+                1 => format!("2026-11-28T10:{:02}:{:02}Z WARN {} {} lag {} rows, {} in {}s", i % 60, (i * 3) % 60, w(rng), w(rng), rng.next(4000), w(rng), rng.next(30)),
+                2 => format!("2026-11-28T10:{:02}:{:02}Z ERROR {} {} after {}s; {} worker-{} at src/{}.rs:{}", i % 60, i % 60, w(rng), w(rng), rng.next(60), w(rng), rng.next(8), w(rng), rng.next(900)),
+                3 => format!("  at {}::{}::{} ({}.rs:{})", w(rng), w(rng), w(rng), w(rng), rng.next(2000)),
+                _ => format!("{} {} {} = {:?}", w(rng), w(rng), w(rng), rng.next(100000)),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+    fn code_body(rng: &mut Rng, lines: usize) -> String {
+        let mut out = String::new();
+        for _ in 0..lines {
+            let w = |rng: &mut Rng| COMMON[rng.next(COMMON.len())];
+            let line = match rng.next(6) {
+                0 => format!("fn {}_{}(path: &Path) -> Result<{}> {{", w(rng), w(rng), w(rng)),
+                1 => format!("    let {} = {}::new({}_{});", w(rng), w(rng), w(rng), w(rng)),
+                2 => format!("    if {}.is_empty() {{ return Err(Error::{}); }}", w(rng), w(rng)),
+                3 => format!("    // {} the {} before {} {}", w(rng), w(rng), w(rng), w(rng)),
+                4 => format!("    {}.{}(&{})?;", w(rng), w(rng), w(rng)),
+                _ => "}".to_string(),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+    fn rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+    pub(super) fn prompts() -> Vec<(&'static str, String, Vec<&'static str>)> {
+        let mut rng = Rng(9);
+        let log = log_body(&mut rng, 300);
+        let code = code_body(&mut rng, 200);
+        vec![
+            ("short_named", "What did Lee Varga say about the release?".into(), vec!["i-lee"]),
+            ("log_then_question", format!("{log}\nWhy does this break the deploy for Lee Varga?"), vec!["i-lee"]),
+            ("question_then_log", format!("Lee Varga sees this on Orbit Kestrel, why?\n{log}"), vec!["i-lee", "i-orbit"]),
+            ("code_then_question", format!("{code}\nCan you review this for Orbit Kestrel?"), vec!["i-orbit"]),
+            ("cyrillic_in_log", format!("Ира прислала лог:\n{log}"), vec!["i-ira"]),
+            ("log_only", log.clone(), vec![]),
+            ("code_only", code.clone(), vec![]),
+        ]
+    }
+    fn best(f: &dyn Fn() -> Result<Vec<Value>>) -> (Duration, Vec<Value>) {
+        let mut best = Duration::MAX;
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let at = Instant::now();
+            out = f().unwrap();
+            best = best.min(at.elapsed());
+        }
+        (best, out)
+    }
+    #[test]
+    #[ignore = "scale measurement; run explicitly in a release build"]
+    fn name_anchor_scale_noise_and_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let (nodes, aliases) = (120_000, 30_000);
+        let at = Instant::now();
+        build(&store, nodes, aliases);
+        eprintln!("scale fixture: {nodes} entity nodes + {} common + 3 intended, {aliases} merge aliases, built in {:?}", COMMON.len() + PHRASES.len(), at.elapsed());
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let rss = rss_kib();
+                let at = Instant::now();
+                crate::name_index::lookup(db, &tokens("warm up"))?;
+                eprintln!("index first build: {:?}, VmRSS +{} KiB", at.elapsed(), rss_kib().saturating_sub(rss));
+                for (case, prompt, intended) in prompts() {
+                    let request = tokens(&prompt);
+                    let (old_found, new_found) = (found_before(db, &prompt, None)?, exact(db, &request, None)?);
+                    let at = Instant::now();
+                    crate::name_index::lookup(db, &request)?;
+                    let index_only = at.elapsed();
+                    let (old_t, old) = best(&|| anchors_before(db, &prompt, 6, None));
+                    let (new_t, new) = best(&|| anchors(db, &prompt, 6, None));
+                    let ids = |v: &[Value]| v.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+                    let hit = |v: &[Value]| intended.iter().filter(|i| v.iter().any(|r| r["id"] == **i)).count();
+                    let noise = |v: &[Value]| v.iter().filter(|r| !intended.contains(&r["id"].as_str().unwrap())).count();
+                    eprintln!(
+                        "{case}: tokens={} found old={} new={} | delivered old={:?} new={:?} | intended {}/{} -> {}/{} | unrelated delivered old={} new={} | anchors() old={old_t:?} new={new_t:?} index_lookup={index_only:?}",
+                        request.len(), old_found.len(), new_found.len(), ids(&old), ids(&new),
+                        hit(&old), intended.len(), hit(&new), intended.len(), noise(&old), noise(&new)
+                    );
+                }
                 Ok(())
             })
             .unwrap();
