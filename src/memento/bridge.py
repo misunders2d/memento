@@ -284,6 +284,9 @@ class Spool:
         for table, name, declaration in (
                 ('journals', 'fingerprint', "TEXT NOT NULL DEFAULT ''"),
                 ('journals', 'error', 'TEXT'),
+                # Stat of the journal generation a bounded read is part-way through; the
+                # fingerprint stays the end-of-file marker of the last complete read.
+                ('journals', 'progress', 'TEXT'),
                 ('outbox', 'content_type', 'TEXT'),
                 ('outbox', 'error', 'TEXT'),
                 ('recall_cache', 'state', 'TEXT')):
@@ -575,24 +578,28 @@ class Spool:
 
     def reconcile(self, path, *, force=False, limit=None):
         """Read complete new journal lines; `limit` bounds bytes per call and leaves the rest for the next slice."""
-        row = self.db.execute('SELECT harness,conversation,offset,prefix,fingerprint FROM journals WHERE path=?', (path,)).fetchone()
+        row = self.db.execute('SELECT harness,conversation,offset,prefix,fingerprint,progress FROM journals WHERE path=?',
+                              (path,)).fetchone()
         if not row:
             return 0
-        harness, conversation, offset, prefix, fingerprint = row
+        harness, conversation, offset, prefix, fingerprint, progress = row
         added = 0
         try:
             info = os.stat(path)
             current = encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
-            if not force and current == fingerprint:
+            if not force and not progress and current == fingerprint:
                 return 0
             with open(path, 'rb') as stream:
                 info = os.fstat(stream.fileno())
                 current = encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
                 first = stream.readline()
                 actual_prefix = digest(first)
-                old_fingerprint = json.loads(fingerprint) if fingerprint else None
-                replaced = bool(old_fingerprint and old_fingerprint[:2] != [info.st_dev, info.st_ino])
-                rewritten = bool(old_fingerprint and info.st_size == old_fingerprint[2] and current != fingerprint)
+                # A bounded read part-way through a generation compares against that
+                # generation, not the last end-of-file marker, so it resumes at its cursor.
+                marker = progress or fingerprint
+                baseline = json.loads(marker) if marker else None
+                replaced = bool(baseline and baseline[:2] != [info.st_dev, info.st_ino])
+                rewritten = bool(baseline and info.st_size == baseline[2] and current != marker)
                 if force or replaced or rewritten or prefix != actual_prefix or info.st_size < offset:
                     offset = 0
                 stream.seek(offset)
@@ -602,8 +609,8 @@ class Spool:
                     if limit is not None and offset - slice_start >= limit:
                         # Bounded slice: keep the cursor, not the fingerprint, so the
                         # next call resumes here; uploads run between slices.
-                        self.db.execute('UPDATE journals SET offset=?,prefix=?,error=NULL WHERE path=?',
-                                        (offset, actual_prefix, path))
+                        self.db.execute('UPDATE journals SET offset=?,prefix=?,progress=?,error=NULL WHERE path=?',
+                                        (offset, actual_prefix, current, path))
                         self.partial = True
                         return added
                     start = stream.tell()
@@ -628,11 +635,11 @@ class Spool:
                     if offset - committed_offset >= MAX_BODY:
                         # Keep each complete record and its cursor atomic while
                         # releasing the writer lock during large history imports.
-                        self.db.execute('UPDATE journals SET offset=?,prefix=? WHERE path=?',
-                                        (offset, actual_prefix, path))
+                        self.db.execute('UPDATE journals SET offset=?,prefix=?,progress=? WHERE path=?',
+                                        (offset, actual_prefix, current, path))
                         self.commit()
                         committed_offset = offset
-                self.db.execute('UPDATE journals SET offset=?,prefix=?,fingerprint=?,error=NULL WHERE path=?',
+                self.db.execute('UPDATE journals SET offset=?,prefix=?,fingerprint=?,progress=NULL,error=NULL WHERE path=?',
                                 (offset, actual_prefix, current, path))
         except (FileNotFoundError, PermissionError, IsADirectoryError, OSError) as exc:
             self.db.execute('UPDATE journals SET error=? WHERE path=?',
@@ -966,12 +973,16 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         excerpt = query.encode('utf-8')[:160].decode('utf-8', 'ignore')
         lines.append('Delayed recall for an earlier request: ' + json.dumps(excerpt, ensure_ascii=False) +
                      (' [excerpt]' if excerpt != query else '') + '. Check applicability to the current request.')
-    if result.get('incomplete'):
-        # Never presented as complete recall, even with no item that fits.
-        lines.append('Recall incomplete (' + result['incomplete'] + '): part of memory search failed; '
+    partial = result.get('incomplete')
+    if partial:
+        # Never presented as complete recall, even with no item that fits. A notice that
+        # does not fit the budget delivers no context at all (items without it would read
+        # as complete); the partial state is then carried only in the returned key.
+        lines.append('Recall incomplete (' + partial + '): part of memory search failed; '
                      'this context may be partial.')
+    fits = not partial or len('\n'.join(lines).encode('utf-8')) <= budget
     shown, exposure, rendered = [], [], []
-    for item in result['items']:
+    for item in (result['items'] if fits else ()):
         # Coverage first: every item is rendered whole in rank order, or skipped.
         available = budget - len(('\n'.join(lines) + '\n' + item['prefix']).encode('utf-8'))
         if not item['text'] or len(item['text'].encode('utf-8')) > available:
@@ -986,12 +997,15 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         extra = ' Rationale: ' + item['rationale']
         if item['suggestion'] and item['rationale'] and len(('\n'.join(lines) + extra).encode('utf-8')) <= budget:
             lines[index] += extra
-    context = '\n'.join(lines) if shown or result.get('incomplete') else ''
+    context = '\n'.join(lines) if fits and (shown or partial) else ''
     if not step:
         spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated) VALUES(?,?,?,?,?)
             ON CONFLICT(conversation) DO UPDATE SET query=excluded.query,context=excluded.context,
             shown=excluded.shown,updated=excluded.updated''',
-            (conversation, query, context, json.dumps(shown), result.get('fetched', time.time())))
+            # A partial notice that did not fit is still cached, so a replay stays partial;
+            # recall_cached applies the replay's own budget.
+            (conversation, query, context or ('\n'.join(lines) if partial else ''), json.dumps(shown),
+             result.get('fetched', time.time())))
         state = recall_state(spool, conversation)
         seen = state.setdefault('seen', {})
         for item in result['items']:
@@ -1004,7 +1018,11 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         spool.episode(harness, conversation, 'exposure:' + uuid4().hex, 'native_hook', '',
                       datetime.datetime.now(datetime.timezone.utc).isoformat(),
                       {'extraction_mode': 'skip', 'evidence_eligible': False, 'exposure': exposure})
-    return {'context': context, 'shown': shown, **({'update_notice': notice} if notice else {})}
+    return {'context': context, 'shown': shown, **({'update_notice': notice} if notice else {}),
+            **({'incomplete': partial} if partial else {})}
+
+
+INCOMPLETE_LINE = re.compile(r'^Recall incomplete \(([^)\n]{1,64})\):', re.MULTILINE)
 
 
 def recall_cached(spool, conversation, query, budget, *, peer=False, outage=False):
@@ -1016,9 +1034,13 @@ def recall_cached(spool, conversation, query, budget, *, peer=False, outage=Fals
         minutes = max(0, int((time.time() - row[3]) // 60))
         context = ('Memento recall is unavailable; cached context from the same request '
                    f'{minutes} min ago, not refreshed:\n' + context)
-    return ({'context': context, 'shown': json.loads(row[2])}
-            if row and (peer or row[0] == query) and len(context.encode('utf-8')) <= budget
-            else {'context': '', 'shown': []})
+    matched = bool(row and (peer or row[0] == query))
+    # A cached partial offer stays partial, also when its context no longer fits.
+    partial = INCOMPLETE_LINE.search(context) if matched else None
+    state = {'incomplete': partial.group(1)} if partial else {}
+    return ({'context': context, 'shown': json.loads(row[2]), **state}
+            if matched and len(context.encode('utf-8')) <= budget
+            else {'context': '', 'shown': [], **state})
 
 
 def passive(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, notice_in_context=False, harness=None, turn=None):

@@ -561,3 +561,21 @@ def test_incomplete_service_result_is_delivered_as_partial_never_complete_or_hea
     client.routes['complete one'] = None, {'memories': [fact], 'recall_status': 'complete'}
     complete = bridge.automatic(client.spool, 's3', 'complete one', harness='pi')
     assert 'Recall incomplete' not in complete['context'] and complete['shown'] == ['anchor']
+
+
+def test_partial_notice_respects_budget_and_partial_state_travels_separately(client, monkeypatch):
+    # Review-B #7: the incomplete notice never exceeds the context budget; when it cannot
+    # fit, the partial state is carried as its own key, never as silent healthy-empty.
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', 2)
+    fact = dict(id='anchor', version=1, category='entity_context', text='Odile Brack [person; personal] No recorded connections.')
+    client.routes['tiny budget'] = None, {'memories': [fact], 'recall_status': 'archive_incomplete'}
+    tiny = bridge.automatic(client.spool, 's5', 'tiny budget', harness='pi', budget=40)
+    assert len(tiny['context'].encode('utf-8')) <= 40, tiny
+    assert tiny.get('incomplete') == 'archive_incomplete', tiny
+    # A budget that fits the notice keeps it in context and still reports the state.
+    client.routes['roomy budget'] = None, {'memories': [fact], 'recall_status': 'archive_incomplete'}
+    roomy = bridge.automatic(client.spool, 's6', 'roomy budget', harness='pi')
+    assert 'Recall incomplete (archive_incomplete)' in roomy['context'] and roomy.get('incomplete') == 'archive_incomplete'
+    # A complete result carries no partial state.
+    client.routes['complete two'] = None, {'memories': [fact], 'recall_status': 'complete'}
+    assert 'incomplete' not in bridge.automatic(client.spool, 's7', 'complete two', harness='pi')

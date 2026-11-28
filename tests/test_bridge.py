@@ -1,5 +1,6 @@
 """Native bridge edge cases; all paths/configuration are synthetic and temporary."""
 import json
+import os
 import sqlite3
 import base64
 import builtins
@@ -1626,3 +1627,48 @@ def test_background_outage_still_captures_every_slice_locally(tmp_path, monkeypa
     assert [body['text'] for body in pending(spool) if body['kind'] == 'native_record'] == lines
     assert spool.db.execute('SELECT offset FROM journals').fetchone()[0] == journal.stat().st_size
     spool.close()
+
+
+def _bounded_restarts(tmp_path, journal, slices):
+    # Each slice runs in a fresh Spool, like a background worker restarted between hooks.
+    for _ in range(slices):
+        spool = spool_at(tmp_path)
+        spool.reconcile(str(journal.resolve()), limit=1)
+        spool.commit()
+        spool.close()
+
+
+@pytest.mark.parametrize('rewrite', ['replaced', 'same_size_in_place'])
+def test_rewritten_journal_progresses_through_bounded_slices_across_restarts(tmp_path, monkeypatch, rewrite):
+    # Review-B #2: a replaced or same-size rewritten journal must not restart at its
+    # first slice forever; every later record reaches the outbox and the service.
+    journal = tmp_path / 'codex.jsonl'
+    old = [json.dumps({'id': 'r' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    journal.write_text(''.join(old), encoding='utf-8')
+    spool = spool_at(tmp_path)
+    spool.journal(journal, 'codex', 'conversation')  # Full read: EOF fingerprint recorded.
+    spool.commit()
+    spool.close()
+    new = [json.dumps({'id': 'n' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    assert len(''.join(new)) == len(''.join(old))
+    if rewrite == 'replaced':
+        staged = tmp_path / 'codex.jsonl.tmp'
+        staged.write_text(''.join(new), encoding='utf-8')
+        os.replace(staged, journal)
+    else:
+        before = journal.stat()
+        with open(journal, 'r+b') as stream:
+            stream.write(''.join(new).encode('utf-8'))
+        os.utime(journal, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+        assert journal.stat().st_size == before.st_size
+    _bounded_restarts(tmp_path, journal, len(new) + 2)
+    spool = spool_at(tmp_path)
+    captured = [body['text'] for body in pending(spool) if body['kind'] == 'native_record']
+    assert captured[len(old):] == new, captured
+    spool.close()
+    uploaded = []
+    monkeypatch.setattr(bridge, 'http', lambda _config, _endpoint, body, **_kwargs: uploaded.append(body) or {})
+    monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
+    config = json.loads((tmp_path / 'runner.json').read_bytes())
+    assert bridge.upload(tmp_path / 'runner.json', config, background=True, paths=[]) == {'pending': 0, 'conflicts': 0}
+    assert [body['text'] for body in uploaded if body.get('kind') == 'native_record'][-1] == new[-1]
