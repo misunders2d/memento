@@ -293,3 +293,42 @@ pub fn normalized(index: &NameIndex) -> Vec<(Vec<String>, Vec<(Kind, i64)>)> {
     out.sort();
     out
 }
+
+// Recheck-B prior #4: request lock admission and token matching stop at the request's
+// bound. A held index lock yields `Busy` by the bound (never an unbounded wait), and a
+// bound reached during matching fails as the read deadline.
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn held_index_lock_and_long_matching_stop_at_the_request_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        build_now(&store);
+        let prompt: Vec<String> = (0..5000).map(|i| format!("token{i}")).collect();
+        let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = INDEXES.lock().unwrap();
+                held.wait();
+                release.wait();
+            });
+            held.wait();
+            let started = Instant::now();
+            let result = store.read(|tx| lookup(tx.sql(), &prompt, started + Duration::from_millis(30))).unwrap();
+            let waited = started.elapsed();
+            release.wait();
+            assert_eq!(result, Lookup::Busy);
+            assert!(waited < Duration::from_millis(500), "lock admission waited {waited:?}");
+        });
+        // Uncontended, an expired bound stops token matching as the read deadline.
+        let mut index = NameIndex::default();
+        store.read(|tx| index.catch_up(tx.sql())).unwrap();
+        let expired = index.lookup(&prompt, Instant::now() - Duration::from_millis(1));
+        assert!(
+            matches!(expired, Err(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE))),
+            "{expired:?}"
+        );
+    }
+}
