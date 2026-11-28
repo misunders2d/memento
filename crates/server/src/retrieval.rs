@@ -1867,18 +1867,7 @@ fn cap_parked(
             anchors::drop_parked_connections(db, row)?;
         }
     }
-    let mut current = false;
-    for row in output.iter() {
-        if row["historical"] != true
-            && (records::meaningful(db, row)?
-                || row["connections"].as_array().is_some_and(|c| {
-                    c.iter().any(|c| c["basis"] != "candidate_entity_match")
-                }))
-        {
-            current = true;
-            break;
-        }
-    }
+    let current = current_offer(db, output)?;
     if let Some(mut held) = held.filter(|_| !current) {
         anchors::drop_parked_connections(db, &mut held)?;
         output.insert(0, held);
@@ -1900,6 +1889,22 @@ fn cap_parked(
         true
     });
     Ok(())
+}
+/// A current offer blocks the parked fallback: a current fact or lesson, a recorded (non-
+/// hint) connection, or a current (not parked) raw passage. An unconfirmed name hint does not.
+fn current_offer(db: &rusqlite::Connection, output: &[Value]) -> Result<bool> {
+    for row in output {
+        if row["historical"] != true
+            && (records::meaningful(db, row)?
+                || row["tier"] == "raw"
+                || row["connections"].as_array().is_some_and(|c| {
+                    c.iter().any(|c| c["basis"] != "candidate_entity_match")
+                }))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 // Emission state shared by the legacy rows and, after them, the additive rows: the same
 // slot, two-context, category and duplicate-folding budgets.

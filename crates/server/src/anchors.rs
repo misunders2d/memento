@@ -55,7 +55,8 @@ pub fn anchors(
 /// names never change it; they are offered afterwards by [`fill`], into what it left.
 /// `found` is every row that lookup matched; `gate` is how many anchors main rendered, the
 /// count its archive admission decision uses. With `defer_parked` (automatic, J11) a parked
-/// anchor never takes the anchor budget: at most one is held back as the fallback.
+/// anchor never takes the anchor budget or the gate count: at most one is held back as the
+/// fallback.
 #[derive(Default)]
 pub struct Legacy {
     pub anchors: Vec<Value>,
@@ -88,13 +89,16 @@ pub fn legacy(
         .take(budget * 2 + usize::from(defer_parked))
     {
         if let Some(anchor) = render(db, &item, scope, &spelled, false)? {
-            // Main renders at most `budget` anchors among its first `budget * 2` rows.
-            if i < budget * 2 && out.gate < budget {
-                out.gate += 1;
-            }
+            // J11 (the one named exception to main's selection): a held parked anchor is set
+            // aside before slots are allocated, so it takes neither a slot nor the archive-
+            // admission count from a current offer.
             if defer_parked && anchor["historical"] == true {
                 out.parked.get_or_insert(anchor);
                 continue;
+            }
+            // Main renders at most `budget` anchors among its first `budget * 2` rows.
+            if i < budget * 2 && out.gate < budget {
+                out.gate += 1;
             }
             counted += 1;
             out.anchors.push(anchor);
