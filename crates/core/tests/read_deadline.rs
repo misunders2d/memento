@@ -56,3 +56,34 @@ fn read_until_waits_for_a_held_lock_only_until_its_deadline() {
     writer("UPDATE runtime_state SET generation=generation;");
     assert_eq!(store.read_until(Instant::now() + Duration::from_secs(5), count).unwrap(), 1);
 }
+
+// recheck2-B 7f: a lock wait that ends before the deadline (its 2 s cap) is a lock
+// failure, not a deadline; only a wait that ends at a passed deadline is READ_DEADLINE.
+#[test]
+fn busy_before_the_deadline_is_not_reported_as_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data")).unwrap();
+    let writer = |sql: &str| {
+        store
+            .write(|tx| {
+                tx.sql().execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    writer("PRAGMA locking_mode=EXCLUSIVE;");
+    writer("UPDATE runtime_state SET generation=generation;");
+    let count = |tx: &memento_core::ReadTxn<'_>| {
+        Ok(tx.sql().query_row("SELECT count(*) FROM runtime_state", [], |r| r.get::<_, i64>(0))?)
+    };
+    let started = Instant::now();
+    let result = store.read_until(started + Duration::from_secs(4), count);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(1900) && waited < Duration::from_millis(3500), "{waited:?}");
+    assert!(
+        matches!(&result, Err(Error::Storage(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+        "a capped wait before the deadline stays a lock failure: {result:?}"
+    );
+    writer("PRAGMA locking_mode=NORMAL;");
+    writer("UPDATE runtime_state SET generation=generation;");
+}

@@ -188,3 +188,43 @@ fn deadline_inside_the_additive_phase_keeps_the_legacy_offer_and_status() {
     assert_eq!(value["status"], "complete", "{value}");
     assert_eq!(value["additive"]["failed"], "deadline", "{value}");
 }
+// recheck2-B #4: additive work past the outer deadline must not discard the legacy offer.
+// 200k alias names share the first token "quist", which the prompt repeats 128 times
+// after main's 64-token window, so only the additive whole-prompt lookup meets it. Main's
+// offer (Orla Venn and her connected fact) must arrive, complete, inside the deadline.
+#[test]
+fn additive_overrun_under_a_heavy_name_bucket_keeps_the_legacy_offer() {
+    let mut f = Fixture::new();
+    let person = dc_entity(&mut f, "Orla Venn", "person", 0);
+    let fact = f.add("Orla Venn maintains the kiln rota", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.2, "personal");
+    f.connect(&person, &fact);
+    // Merge-alias spellings: a name-index source that main's lexical pass (node, candidate,
+    // segment and episode FTS) never reads, so the bucket costs only the additive lookup.
+    f.store
+        .write(|tx| {
+            let mut insert = tx.sql().prepare("INSERT INTO alias_fts(id,text) VALUES(?,?)")?;
+            for i in 0..200_000 {
+                insert.execute(params![format!("dc-bucket-{i}"), format!("Quist n{i}")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+    f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+    dc_prepare(&f);
+    let query = format!("What should I tell Orla Venn? {} {}", dc_filler(70), vec!["quist"; 128].join(" "));
+    let request = RecallRequest { query, effort: "cheap".into(), limit: 6, automatic: true, ..Default::default() };
+    let score = |documents: &[&str], _: Instant| Ok(documents.iter().map(|_| 1.).collect());
+    let budget = std::time::Duration::from_millis(500);
+    let timings = RecallTimings::default();
+    let started = Instant::now();
+    let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), started + budget, &score, &timings);
+    let elapsed = started.elapsed();
+    let value = timings.json_outcome(&request, elapsed, rows.as_ref().err());
+    println!("OVERRUN elapsed_ms={} {value}", elapsed.as_millis());
+    let rows = rows.unwrap_or_else(|e| panic!("legacy offer discarded after {elapsed:?}: {e} {value}"));
+    assert!(rows.iter().any(|r| r["id"] == person.as_str()), "{rows:?}");
+    assert!(rows.iter().any(|r| r["id"] == fact.as_str() || r["connections"].as_array().is_some_and(|c| c.iter().any(|c| c["id"] == fact.as_str()))), "{rows:?}");
+    assert_eq!(value["status"], "complete", "{value}");
+    assert!(elapsed < budget, "{elapsed:?}");
+}

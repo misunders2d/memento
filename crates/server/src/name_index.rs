@@ -100,20 +100,37 @@ impl NameIndex {
     }
     /// Source rows whose whole name appears as a contiguous token window anywhere in
     /// `prompt`; no token cap, no ranking before containment.
+    /// The bound is checked every 1024 compared names and postings (one heavy first-token
+    /// bucket cannot run past it) and again before the final sort (recheck2-B #4).
     fn lookup(&self, prompt: &[String], until: Instant) -> Result<Vec<(Kind, i64)>> {
+        let expired = || {
+            (Instant::now() >= until)
+                .then_some(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE))
+        };
         let mut found = HashSet::new();
+        let mut work = 0usize;
         for (start, token) in prompt.iter().enumerate() {
-            if start % 64 == 0 && Instant::now() >= until {
-                return Err(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE));
+            if let Some(error) = expired() {
+                return Err(error);
             }
             let Some(names) = self.by_first.get(token) else {
                 continue;
             };
             for (name, rows) in names {
+                work += 1 + rows.len();
+                if work >= 1024 {
+                    work = 0;
+                    if let Some(error) = expired() {
+                        return Err(error);
+                    }
+                }
                 if prompt[start..].starts_with(name) {
                     found.extend(rows.iter().copied());
                 }
             }
+        }
+        if let Some(error) = expired() {
+            return Err(error);
         }
         let mut found = found.into_iter().collect::<Vec<_>>();
         found.sort();

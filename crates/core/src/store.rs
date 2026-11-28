@@ -17,6 +17,36 @@ use std::{
 use uuid::Uuid;
 /// A deadline-bounded read was interrupted inside SQLite.
 pub const READ_DEADLINE: &str = "Read deadline expired";
+thread_local! {
+    // Where this thread's read lock waits stop (`None`: only the 2 s cap), and when the
+    // current wait began. Reads run synchronously on their caller's thread.
+    static WAIT_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static WAIT_STARTED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+/// Sets the deadline this thread's read lock waits stop at; returns the previous one so a
+/// narrower phase (e.g. recall's additive phase) can restore it.
+pub fn wait_deadline(deadline: Option<std::time::Instant>) -> Option<std::time::Instant> {
+    WAIT_DEADLINE.with(|d| d.replace(deadline))
+}
+/// SQLite busy handler: each wait lasts at most 2 s and ends at the time left on the
+/// thread's wait deadline at that moment; short sleeps in between.
+fn busy_wait(count: i32) -> bool {
+    let now = std::time::Instant::now();
+    if count == 0 {
+        WAIT_STARTED.with(|s| s.set(Some(now)));
+    }
+    let started = WAIT_STARTED.with(Cell::get).unwrap_or(now);
+    let mut end = started + std::time::Duration::from_secs(2);
+    if let Some(deadline) = WAIT_DEADLINE.with(Cell::get) {
+        end = end.min(deadline);
+    }
+    if now >= end {
+        return false;
+    }
+    let step = std::time::Duration::from_millis(1 << count.clamp(0, 4));
+    std::thread::sleep(step.min(end - now));
+    true
+}
 fn nonce() -> String {
     Uuid::new_v4().simple().to_string()
 }
@@ -261,13 +291,20 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         raw::register(&db, Arc::new(Mutex::new(Default::default())))?;
-        // A lock is waited for at most 2 s, and never past the request deadline.
-        let wait = deadline.map_or(std::time::Duration::from_secs(2), |deadline| {
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(std::time::Duration::from_secs(2))
-        });
-        db.busy_timeout(wait)?;
+        // Each lock wait lasts at most 2 s and never past the time left on this thread's
+        // wait deadline, read at that wait (recheck2-B 7f), not once per connection.
+        db.busy_handler(Some(busy_wait))?;
+        let outer = wait_deadline(deadline);
+        let result = Self::read_txn(&self.directory, &db, deadline, apply);
+        wait_deadline(outer);
+        result
+    }
+    fn read_txn<T>(
+        directory: &Path,
+        db: &Connection,
+        deadline: Option<std::time::Instant>,
+        apply: impl FnOnce(&ReadTxn<'_>) -> Result<T>,
+    ) -> Result<T> {
         db.execute_batch("PRAGMA query_only=ON; BEGIN;")?;
         if let Some(deadline) = deadline {
             db.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
@@ -278,11 +315,11 @@ impl Store {
             {
                 Error::Unavailable(READ_DEADLINE)
             }
-            // A lock still held when a wait cut short by the deadline ends is that deadline.
+            // A lock still held when its wait ends is the deadline only once that deadline
+            // has actually passed; an earlier BUSY stays a lock failure.
             Error::Storage(e)
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && deadline.is_some()
-                    && wait < std::time::Duration::from_secs(2) =>
+                    && deadline.is_some_and(|d| std::time::Instant::now() >= d) =>
             {
                 Error::Unavailable(READ_DEADLINE)
             }
@@ -302,8 +339,8 @@ impl Store {
             )
             .map_err(|e| interrupted(e.into()))?;
         let result = apply(&ReadTxn {
-            sql: &db,
-            directory: &self.directory,
+            sql: db,
+            directory,
             source,
         })
         .map_err(interrupted);
@@ -551,5 +588,36 @@ impl<'tx, 'conn> WriteTxn<'tx, 'conn> {
             params![tier.as_str(), fence.id],
         )?;
         Ok(())
+    }
+}
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    // recheck2-B 7f: every lock wait reads the time left on the thread's wait deadline at
+    // that wait, so a narrower deadline set later (recall's additive phase) bounds it.
+    #[test]
+    fn each_lock_wait_stops_at_the_wait_deadline_current_at_that_wait() {
+        let wait = |count_from: i32| {
+            let started = Instant::now();
+            let mut count = count_from;
+            while busy_wait(count) {
+                count += 1;
+            }
+            started.elapsed()
+        };
+        let outer = wait_deadline(Some(Instant::now() + Duration::from_secs(5)));
+        // Narrowed mid-read: the next wait ends at the new deadline, not after 2 s.
+        wait_deadline(Some(Instant::now() + Duration::from_millis(30)));
+        let narrowed = wait(0);
+        assert!(narrowed >= Duration::from_millis(25) && narrowed < Duration::from_millis(500), "{narrowed:?}");
+        // Restored: a new wait (count 0) gets the time left on the restored deadline.
+        wait_deadline(Some(Instant::now() + Duration::from_millis(120)));
+        let restored = wait(0);
+        assert!(restored >= Duration::from_millis(100) && restored < Duration::from_millis(700), "{restored:?}");
+        wait_deadline(outer);
+        // No deadline: only the 2 s cap.
+        wait_deadline(None);
+        assert!(busy_wait(0));
     }
 }

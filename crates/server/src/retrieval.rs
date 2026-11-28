@@ -780,9 +780,12 @@ impl Retrieval {
         let PassInputs { db, deadline, timings, .. } = *inputs;
         let now = Instant::now();
         let soft = now + deadline.saturating_duration_since(now) / 2;
+        // SQL and any lock wait inside the phase stop at its own bound.
         db.progress_handler(1000, Some(move || Instant::now() >= soft));
+        let outer = memento_core::store::wait_deadline(Some(soft));
         let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, soft, reserve);
-        // The cut's own bound again.
+        // The cut's own bounds again.
+        memento_core::store::wait_deadline(outer);
         db.progress_handler(1000, Some(move || Instant::now() >= deadline));
         if let Err(error) = outcome {
             timings.additive_failed(crate::recall_timings::failure_class(&error));
@@ -828,6 +831,10 @@ impl Retrieval {
         let free = 2usize
             .saturating_sub(contexts(&emit.output) + reserve)
             .min(limit.saturating_sub(emit.output.len()));
+        // No slot or context left: no name resolution at all.
+        if free == 0 {
+            return Ok(());
+        }
         let delivered = emit.output.iter().map(|r| key(r).to_owned()).collect::<HashSet<_>>();
         let (names, lookup) = anchors::fill(db, &request.query, scope, found, &delivered, free, soft)?;
         if let Some(coverage) = lookup.coverage() {
