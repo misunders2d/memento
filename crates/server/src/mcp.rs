@@ -312,7 +312,6 @@ fn call(state: &AppState, name: &str, arguments: Value) -> Result<(Value, String
                 memory_until: optional(args.memory_until),
                 automatic: false,
                 context: String::new(),
-                early: false,
                 explain: false,
             };
             let period = request.memory_since.is_some() || request.memory_until.is_some();

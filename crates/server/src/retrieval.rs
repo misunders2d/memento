@@ -305,31 +305,12 @@ impl Retrieval {
         &self,
         request: &RecallRequest,
         deadline: Instant,
-        early_deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<([f32; 768], String)> {
         let text = effective_query(request);
         let mut timing = memento_embedding::QueryTiming::default();
         // A busy foreground lane is waited for only until the request deadline.
-        let vector = if request.automatic && request.early {
-            // Names-first early pass: a prompt longer than the bounded query is encoded
-            // bounded (names and keyword paths still read the whole prompt); the semantic
-            // route on the full prompt stays pending for the client's own later request.
-            // A prompt that already fits is today's request, complete as usual.
-            match bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS) {
-                Ok(bounded) if bounded != text => {
-                    timings.early();
-                    self.model
-                        .encode_query_until(&bounded, Some(early_deadline), &mut timing)
-                        .map(|vector| (vector, bounded))
-                }
-                Ok(_) => self
-                    .model
-                    .encode_query_until(&text, Some(deadline), &mut timing)
-                    .map(|vector| (vector, text)),
-                Err(error) => Err(error),
-            }
-        } else if request.automatic {
+        let vector = if request.automatic {
             // J1 adaptive: today's text whenever it can be encoded in time; a bounded query
             // only when the full encode cannot finish before the reserve.
             let fallback = || {
@@ -499,7 +480,7 @@ impl Retrieval {
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
-        if timings.behind() && timings.failed_part().is_none() {
+        if timings.behind() && timings.incomplete_class().is_none() {
             timings.incomplete("index_behind", "index_lag");
         }
         Ok(results)
@@ -1903,12 +1884,9 @@ impl Recall for Retrieval {
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
         let at = Instant::now();
-        // The early pass is useful only inside the client's three-second wait.
-        let early_deadline = deadline.min(at + EARLY_DEADLINE);
-        let encoded = self.encode(request, deadline, early_deadline, timings);
+        let encoded = self.encode(request, deadline, timings);
         timings.lap(Stage::Embedding, at);
         let (vector, query) = encoded?;
-        let deadline = if timings.is_early() { early_deadline } else { deadline };
         check(deadline)?;
         self.recall_vector(request, &query, &vector, deadline, timings)
     }
@@ -2044,8 +2022,6 @@ fn follows_up(query: &str, context: &str) -> bool {
 }
 /// J1: EmbeddingGemma tokens of the bounded fallback query (task prefix excluded).
 const AUTO_QUERY_TOKENS: usize = 96;
-/// Deadline of a names-first early pass that encoded the bounded query.
-const EARLY_DEADLINE: Duration = Duration::from_secs(3);
 /// J1: the most recent context tokens a follow-up keeps as its antecedent.
 const ANTECEDENT_TOKENS: usize = 16;
 /// J1 adaptive: request time an automatic full-text encode must leave for the bounded

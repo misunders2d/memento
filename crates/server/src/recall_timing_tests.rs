@@ -21,48 +21,6 @@ fn timed_state(f: &Fixture) -> crate::AppState {
     state.recall = Some(Arc::new(TimedRecall(f.projection.clone())));
     state
 }
-// Names-first early pass double: the bounded query stood in for the prompt.
-struct EarlyRecall(Arc<Projection>, bool);
-impl crate::Recall for EarlyRecall {
-    fn recall(&self, request: &RecallRequest, deadline: Instant) -> Result<Vec<Value>> {
-        self.recall_timed(request, deadline, &RecallTimings::default())
-    }
-    fn recall_timed(&self, request: &RecallRequest, deadline: Instant, timings: &RecallTimings) -> Result<Vec<Value>> {
-        if request.early {
-            timings.early();
-        }
-        if self.1 {
-            timings.incomplete("archive_incomplete", "deadline");
-        }
-        TimedRecall(self.0.clone()).recall_timed(request, deadline, timings)
-    }
-    fn ready(&self) -> bool { true }
-}
-#[test]
-fn early_pass_is_labelled_semantic_pending_never_complete_and_automatic_only() {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let mut f = Fixture::new();
-    f.add("The quartz calibration runs weekly.", "knowledge", "2026-10-20T00:00:00Z", 0.5, 0.9, "personal");
-    let mut state = timed_state(&f);
-    state.recall = Some(Arc::new(EarlyRecall(f.projection.clone(), false)));
-    let path = "/recall?q=quartz&effort=cheap&limit=6&automatic=true&early=true&explain=true";
-    let body = runtime.block_on(call(&state, "GET", path, None));
-    assert!(!body["memories"].as_array().unwrap().is_empty(), "{body}");
-    assert_eq!((&body["recall_stage"], &body["recall_status"], &body["recall_failure"]),
-               (&json!("early"), &json!("semantic_pending"), &json!("pending")));
-    assert_eq!((&body["timings"]["early"], &body["timings"]["status"], &body["timings"]["failure"]),
-               (&json!(true), &json!("semantic_pending"), &json!("pending")));
-    // The full request of the same demand is an ordinary automatic request.
-    let full = runtime.block_on(call(&state, "GET", "/recall?q=quartz&effort=cheap&limit=6&automatic=true", None));
-    assert!(full.get("recall_stage").is_none() && full.get("recall_status").is_none(), "{full}");
-    // A failed part keeps its own status on an early pass; the stage still says early.
-    state.recall = Some(Arc::new(EarlyRecall(f.projection.clone(), true)));
-    let failed = runtime.block_on(call(&state, "GET", path, None));
-    assert_eq!((&failed["recall_stage"], &failed["recall_status"]), (&json!("early"), &json!("archive_incomplete")));
-    // Explicit recall has no early pass.
-    let (status, _) = runtime.block_on(call_status(&state, "GET", "/recall?q=quartz&early=true", None));
-    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
-}
 fn us(timings: &Value, stage: &str) -> u64 {
     timings["stages_us"][stage].as_u64().unwrap()
 }
@@ -82,7 +40,7 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     let timings = &body["timings"];
     let mut keys: Vec<&str> = timings.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["additive", "automatic", "counts", "coverage", "cuts", "early", "effort", "failure", "failure_tier", "index_caught_up", "limit", "pass", "scope", "stages_us", "status", "total_us"]);
+    assert_eq!(keys, ["additive", "automatic", "counts", "coverage", "cuts", "effort", "failure", "failure_tier", "index_caught_up", "limit", "pass", "scope", "stages_us", "status", "total_us"]);
     assert_eq!((&timings["failure"], &timings["failure_tier"], &timings["status"]), (&Value::Null, &Value::Null, &json!("complete")));
     assert!(body.get("recall_status").is_none() && plain.get("recall_status").is_none());
     assert_eq!(timings["cuts"].as_array().unwrap().len(), 1);
