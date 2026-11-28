@@ -141,6 +141,13 @@ fn j3_automatic_lexical_eligibility_applies_before_top_k() {
                 assert_eq!(old, new, "no ineligible crowding: identical");
             }
         }
+        // Added eligibility work, measured (debug build): previous vs new automatic discover.
+        if [0, 99].contains(&crowd) {
+            let time = |before: bool| {
+                (0..3).map(|_| { let at = Instant::now(); j3_discover(&f, "kiln", true, before); at.elapsed() }).min().unwrap()
+            };
+            eprintln!("J3_DISCOVER_TIMING crowd={crowd} previous={:?} new={:?}", time(true), time(false));
+        }
         // Parked history stays searchable on demand.
         let explicit = j3_discover(&f, "glaze batches", false, false);
         assert!(explicit.iter().any(|(id, _, _)| *id == parked), "{crowd}");

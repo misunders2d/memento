@@ -47,6 +47,16 @@ pub fn anchors(
     limit: usize,
     scope: Option<&str>,
 ) -> Result<Vec<Value>> {
+    anchors_ordered(db, query, limit, scope, true)
+}
+// `early_first: false` only for the measurement that compares delivery without the bound.
+fn anchors_ordered(
+    db: &Connection,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    early_first: bool,
+) -> Result<Vec<Value>> {
     let budget = 2.min(limit);
     if budget == 0 {
         return Ok(Vec::new());
@@ -63,12 +73,30 @@ pub fn anchors(
             .or_default()
             .push(row["id"].as_str().unwrap().into());
     }
-    let mut ordered = found.into_values().collect::<Vec<_>>();
-    ordered.sort_by(|a, b| {
+    // Delivery bound for whole-prompt matching (J2 follow-up): a name the previous lookup
+    // could reach (a token among the first 64 distinct prompt tokens) keeps priority, so
+    // names contained later in a long pasted log or code never displace it; later names
+    // still fill any remaining slot. Finding stays whole-prompt; this orders delivery only.
+    let mut seen = HashSet::new();
+    let window = request
+        .iter()
+        .filter(|t| seen.insert(t.as_str()))
+        .take(64)
+        .collect::<HashSet<_>>();
+    let early = |row: &Value| {
+        early_first
+            && tokens(row["alias"].as_str().unwrap_or(row["text"].as_str().unwrap_or("")))
+                .iter()
+                .any(|t| window.contains(&t))
+    };
+    // Priority computed once per row, not per comparison.
+    let mut ordered = found.into_values().map(|row| (early(&row), row)).collect::<Vec<_>>();
+    ordered.sort_by(|(early_a, a), (early_b, b)| {
         let durable_a = a["tier"] == "durable";
         let durable_b = b["tier"] == "durable";
-        durable_b
-            .cmp(&durable_a)
+        early_b
+            .cmp(early_a)
+            .then_with(|| durable_b.cmp(&durable_a))
             .then_with(|| {
                 if durable_a {
                     b["evidence_count"]
@@ -85,7 +113,7 @@ pub fn anchors(
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
     let mut result = Vec::new();
-    for item in ordered.into_iter().take(budget * 2) {
+    for (_, item) in ordered.into_iter().take(budget * 2) {
         let same = &spelled[&(
             item["type"].as_str().unwrap().into(),
             identity(item["text"].as_str().unwrap()),
@@ -173,14 +201,34 @@ fn exact(
             alias["rowid"].as_i64(),
         )
     });
+    // Every contained alias resolves in one merge-chain read, seeded by alias rank; the
+    // chain and the node read run in index order (CROSS JOIN fixes the loop order), so the
+    // cost follows the contained aliases, not the table size. Per alias, as before, at most
+    // 64 targets; the first (longest) alias to reach an id labels it.
+    let seeds = serde_json::to_string(
+        &aliases
+            .iter()
+            .enumerate()
+            .map(|(rank, alias)| json!({"rank":rank,"source":alias["id"],"text":alias["text"]}))
+            .collect::<Vec<_>>(),
+    )?;
     let canonical = format!(
-        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source=?1 UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,?3 AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count FROM canonical a JOIN node_versions n ON n.id=a.target WHERE {visible} ORDER BY n.id LIMIT 64"
+        "WITH RECURSIVE seed(rank,source,alias) AS (SELECT json_extract(value,'$.rank'),json_extract(value,'$.source'),json_extract(value,'$.text') FROM json_each(?1)), \
+        canonical(rank,alias,target,depth) AS (SELECT s.rank,s.alias,m.target,0 FROM seed s CROSS JOIN entity_merges m ON m.source=s.source \
+        UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
+        SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target WHERE {visible} ORDER BY a.rank,n.id"
     );
-    for alias in &aliases {
-        for row in rows(db, &canonical, params![alias["id"].as_str(), scope, alias["text"].as_str()])? {
-            let id = row["id"].as_str().unwrap().to_owned();
-            found.entry(id).or_insert(row);
+    let mut per_alias = std::collections::HashMap::<i64, usize>::new();
+    for mut row in rows(db, &canonical, params![seeds, scope])? {
+        // `rank` is the last column, so removing it keeps the row's key order.
+        let rank = row.as_object_mut().unwrap().remove("rank").and_then(|r| r.as_i64()).unwrap_or(0);
+        let taken = per_alias.entry(rank).or_default();
+        if *taken == 64 {
+            continue;
         }
+        *taken += 1;
+        let id = row["id"].as_str().unwrap().to_owned();
+        found.entry(id).or_insert(row);
     }
     let candidates = format!(
         "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY c.id"
@@ -1754,6 +1802,20 @@ mod name_anchor_scale {
                         evidence.execute(params![id, format!("e{k}")])?;
                     }
                 }
+                // Large first-token buckets: entity names that start with a common word.
+                for i in 0..3000 {
+                    let name = format!("{} {}", COMMON[i % COMMON.len()], word(&mut rng));
+                    node.execute(params![format!("b{i:05}"), TYPES[rng.next(6)], name, "active", None::<&str>])?;
+                }
+                // Reviewed aliases spelled exactly as common words: every one is contained in a
+                // broad prompt, so each runs the per-alias merge-chain read.
+                for i in 0..2000 {
+                    let source = format!("ca{i:05}");
+                    let target = format!("s{:06}", rng.next(nodes));
+                    node.execute(params![source, "person", word(&mut rng), "merged", Some(target.as_str())])?;
+                    db.execute("INSERT INTO entity_merges VALUES(?,?,'c0')", params![source, target])?;
+                    db.execute("INSERT INTO alias_fts(id,text) VALUES(?,?)", params![source, COMMON[i % COMMON.len()]])?;
+                }
                 // Merged sources with aliases pointing at random targets.
                 for i in 0..aliases {
                     let source = format!("a{i:06}");
@@ -1813,25 +1875,66 @@ mod name_anchor_scale {
         let mut rng = Rng(9);
         let log = log_body(&mut rng, 300);
         let code = code_body(&mut rng, 200);
+        let prose = (0..80).map(|i| format!("plain{i:02}x")).collect::<Vec<_>>().join(" ");
         vec![
             ("short_named", "What did Lee Varga say about the release?".into(), vec!["i-lee"]),
             ("log_then_question", format!("{log}\nWhy does this break the deploy for Lee Varga?"), vec!["i-lee"]),
             ("question_then_log", format!("Lee Varga sees this on Orbit Kestrel, why?\n{log}"), vec!["i-lee", "i-orbit"]),
+            // The names, then over 64 distinct plain tokens, then the pasted log: the
+            // previous 64-token window saw only the question and prose.
+            ("question_prose_log", format!("Lee Varga sees this on Orbit Kestrel. {prose}\n{log}"), vec!["i-lee", "i-orbit"]),
             ("code_then_question", format!("{code}\nCan you review this for Orbit Kestrel?"), vec!["i-orbit"]),
             ("cyrillic_in_log", format!("Ира прислала лог:\n{log}"), vec!["i-ira"]),
             ("log_only", log.clone(), vec![]),
             ("code_only", code.clone(), vec![]),
         ]
     }
-    fn best(f: &dyn Fn() -> Result<Vec<Value>>) -> (Duration, Vec<Value>) {
-        let mut best = Duration::MAX;
-        let mut out = Vec::new();
-        for _ in 0..3 {
-            let at = Instant::now();
-            out = f().unwrap();
-            best = best.min(at.elapsed());
+    // Best of up to three runs, each aborted by SQLite after `CAP`; None when aborted.
+    const CAP: Duration = Duration::from_secs(20);
+    fn capped<T>(db: &Connection, f: &dyn Fn() -> Result<T>) -> (Duration, Option<T>) {
+        let deadline = Instant::now() + CAP;
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        let at = Instant::now();
+        let out = f().ok();
+        db.progress_handler(0, None::<fn() -> bool>);
+        (at.elapsed(), out)
+    }
+    fn best(db: &Connection, f: &dyn Fn() -> Result<Vec<Value>>) -> (Duration, Option<Vec<Value>>) {
+        let (mut best, mut out) = capped(db, f);
+        for _ in 0..2 {
+            if out.is_none() || best > Duration::from_secs(1) {
+                break;
+            }
+            let (t, o) = capped(db, f);
+            best = best.min(t);
+            out = o;
         }
         (best, out)
+    }
+    // Names first, then >64 distinct plain tokens, then a pasted log full of well-evidenced
+    // common-word entities and aliases: the previous path delivered both named entities;
+    // unbounded whole-prompt ranking delivered two log words; the bound keeps the names.
+    #[test]
+    fn early_names_keep_delivery_over_later_pasted_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        build(&store, 300, 50);
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let (_, prompt, intended) = prompts().into_iter().find(|(c, _, _)| *c == "question_prose_log").unwrap();
+                let ids = |v: Vec<Value>| v.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+                let mut previous = ids(anchors_before(db, &prompt, 6, None)?);
+                let mut bounded = ids(anchors(db, &prompt, 6, None)?);
+                previous.sort();
+                bounded.sort();
+                assert_eq!(bounded, intended.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                assert_eq!(bounded, previous);
+                let unbounded = ids(anchors_ordered(db, &prompt, 6, None, false)?);
+                assert!(unbounded.iter().all(|id| !intended.contains(&id.as_str())), "{unbounded:?}");
+                Ok(())
+            })
+            .unwrap();
     }
     #[test]
     #[ignore = "scale measurement; run explicitly in a release build"]
@@ -1841,7 +1944,7 @@ mod name_anchor_scale {
         let (nodes, aliases) = (120_000, 30_000);
         let at = Instant::now();
         build(&store, nodes, aliases);
-        eprintln!("scale fixture: {nodes} entity nodes + {} common + 3 intended, {aliases} merge aliases, built in {:?}", COMMON.len() + PHRASES.len(), at.elapsed());
+        eprintln!("scale fixture: {nodes} entity nodes + {} common + 3,000 common-prefixed + 3 intended, {aliases} merge aliases + 2,000 common-word aliases, built in {:?}", COMMON.len() + PHRASES.len(), at.elapsed());
         store
             .read(|tx| {
                 let db = tx.sql();
@@ -1851,19 +1954,28 @@ mod name_anchor_scale {
                 eprintln!("index first build: {:?}, VmRSS +{} KiB", at.elapsed(), rss_kib().saturating_sub(rss));
                 for (case, prompt, intended) in prompts() {
                     let request = tokens(&prompt);
-                    let (old_found, new_found) = (found_before(db, &prompt, None)?, exact(db, &request, None)?);
+                    let (_, old_found) = capped(db, &|| found_before(db, &prompt, None));
+                    let new_found = exact(db, &request, None)?;
                     let at = Instant::now();
                     crate::name_index::lookup(db, &request)?;
                     let index_only = at.elapsed();
-                    let (old_t, old) = best(&|| anchors_before(db, &prompt, 6, None));
-                    let (new_t, new) = best(&|| anchors(db, &prompt, 6, None));
-                    let ids = |v: &[Value]| v.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-                    let hit = |v: &[Value]| intended.iter().filter(|i| v.iter().any(|r| r["id"] == **i)).count();
-                    let noise = |v: &[Value]| v.iter().filter(|r| !intended.contains(&r["id"].as_str().unwrap())).count();
+                    let (old_t, old) = best(db, &|| anchors_before(db, &prompt, 6, None));
+                    let (raw_t, raw) = best(db, &|| anchors_ordered(db, &prompt, 6, None, false));
+                    let (new_t, new) = best(db, &|| anchors(db, &prompt, 6, None));
+                    let show = |v: &Option<Vec<Value>>| match v {
+                        None => format!("ABORTED>{CAP:?}"),
+                        Some(v) => {
+                            let hit = intended.iter().filter(|i| v.iter().any(|r| r["id"] == **i)).count();
+                            let ids = v.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+                            format!("{ids:?} intended {hit}/{} unrelated {}", intended.len(), v.len() - hit)
+                        }
+                    };
                     eprintln!(
-                        "{case}: tokens={} found old={} new={} | delivered old={:?} new={:?} | intended {}/{} -> {}/{} | unrelated delivered old={} new={} | anchors() old={old_t:?} new={new_t:?} index_lookup={index_only:?}",
-                        request.len(), old_found.len(), new_found.len(), ids(&old), ids(&new),
-                        hit(&old), intended.len(), hit(&new), intended.len(), noise(&old), noise(&new)
+                        "{case}: tokens={} found old={} new={} | previous: {} ({old_t:?}) | whole-prompt unbounded: {} ({raw_t:?}) | whole-prompt bounded: {} ({new_t:?}) | index_lookup={index_only:?}",
+                        request.len(),
+                        old_found.map_or("ABORTED".into(), |f| f.len().to_string()),
+                        new_found.len(),
+                        show(&old), show(&raw), show(&new)
                     );
                 }
                 Ok(())
