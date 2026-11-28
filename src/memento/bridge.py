@@ -50,6 +50,10 @@ RECALL_LIFETIME = 15
 # wait ends, so it reaches the agent inside the wait; a full result ready before then is
 # delivered instead.
 EARLY_MARGIN = .25
+# The service answers an automatic request within its own 15 s deadline counted from
+# that request's start; a full request that follows an early pass gets the worker
+# lifetime renewed to cover it, plus this much for the reply to arrive.
+REPLY_SLACK = .5
 MAX_ATTACHMENT = 32 * MAX_BODY
 CITATION = re.compile(r'\[memory:([^\]\s]+)\]')
 # Only the private service's served asset is stamped; source checkouts are unknown.
@@ -1161,7 +1165,7 @@ def recall_worker(config_path, config, conversation, owner):
                     result = {'error': 'recall_unavailable'}
                 if early is not None and not early.get('early'):
                     result = early
-                elif early is not None:
+                elif result is None:
                     spool.db.execute('BEGIN IMMEDIATE')
                     state = recall_state(spool, conversation)
                     if state.get('owner') != owner or state.get('deadline') != deadline or time.time() >= deadline:
@@ -1169,8 +1173,15 @@ def recall_worker(config_path, config, conversation, owner):
                     if state['latest']['token'] != request['token']:
                         spool.commit()
                         continue  # A newer demand replaced this one; only the latest survives.
-                    state['early'] = dict(early, query=request['query'], token=request['token'],
-                                          fetched=time.time())
+                    if early is not None:
+                        state['early'] = dict(early, query=request['query'], token=request['token'],
+                                              fetched=time.time())
+                    # The full request starts now, after the early pass (its offer or its
+                    # deadline): the lifetime covers the full request's own service deadline
+                    # (same demand, nothing runs alongside it).
+                    deadline = max(deadline, time.time() + RECALL_LIFETIME + REPLY_SLACK)
+                    state['deadline'] = deadline
+                    signal.setitimer(signal.ITIMER_REAL, deadline - time.time())
                     save_recall_state(spool, conversation, state)
                     spool.commit()
             try:

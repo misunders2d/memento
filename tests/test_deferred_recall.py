@@ -39,6 +39,9 @@ def client(tmp_path, monkeypatch):
             try:
                 if gate is not None:
                     gate.wait(10)
+                if isinstance(payload, int):  # An HTTP failure status, e.g. a 503 deadline.
+                    self.send_error(payload)
+                    return
                 raw = bridge.encode(payload)
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(raw)))
@@ -775,3 +778,29 @@ def test_empty_early_pass_is_not_an_offer_and_a_failed_full_request_is_never_com
     late = bridge.recall_ready(client.spool, 's3', 't3', token=offered['recall_token'], harness='pi')
     assert late['error'] == 'recall_unavailable' and late.get('warning')
     assert late.get('incomplete') == 'semantic_pending' and 'not refreshed' in late['context']
+
+
+@pytest.mark.parametrize('early_outcome', ['offer', 'deadline_503'])
+def test_full_request_after_the_early_pass_keeps_its_own_service_deadline(client, early_outcome):
+    # Real lifetime (the worker is a separate process): the early pass takes 1 s (an offer,
+    # or a 503 at its own deadline), then the full request completes 14.2 s after it starts,
+    # inside its own 15 s service deadline but past 15 s from the demand. The late result
+    # is delivered, not an error.
+    slow = lambda seconds: SimpleNamespace(wait=lambda _timeout: time.sleep(seconds))
+    client.routes[('long paste', 'early')] = slow(1.0), early_reply(ORLA) if early_outcome == 'offer' else 503
+    client.routes['long paste'] = slow(14.2), {'memories': [ORLA, INVOICE]}
+    started = time.monotonic()
+    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
+    assert offered['pending']
+    if early_outcome == 'offer':
+        assert offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
+    else:
+        assert not offered.get('context') and 'incomplete' not in offered
+    late = {'pending': True}
+    while late.get('pending') and time.monotonic() - started < 19:
+        time.sleep(.05)
+        late = bridge.recall_ready(client.spool, 's', 't1', token=offered['recall_token'], harness='pi')
+    assert time.monotonic() - started > 15  # Past the demand's original 15 s lifetime.
+    assert 'error' not in late and 'incomplete' not in late, late
+    assert late['shown'] == (['invoice'] if early_outcome == 'offer' else ['orla', 'invoice'])
+    assert client.calls == ['long paste', 'long paste'] and client.maximum == 1
