@@ -58,6 +58,10 @@ fn dc_alias(f: &Fixture, source: &str, target: &str, alias: &str) {
 }
 // A parked (historical) pending entity candidate.
 fn dc_parked_entity(f: &mut Fixture, id: &str, name: &str) {
+    dc_candidate(f, id, "entity", name, None, true);
+}
+// A pending candidate (entity, or relation `src`->`dst`), optionally parked.
+fn dc_candidate(f: &mut Fixture, id: &str, kind: &str, name: &str, ends: Option<(&str, &str)>, parked: bool) {
     dc_commit(f);
     f.seq += 1;
     let episode = f
@@ -77,11 +81,14 @@ fn dc_parked_entity(f: &mut Fixture, id: &str, name: &str) {
                 "INSERT INTO extraction_runs VALUES(?1,'dc-c',?2,'v1','fixture','[]','{}','2020-06-01T00:00:00Z')",
                 params![format!("run-{id}"), episode.id],
             )?;
+            let kind_type = if kind == "entity" { "person" } else { "related_to" };
             db.execute(
-                "INSERT INTO candidates VALUES(?1,?2,'entity','person',?3,'Synthetic fixture candidate',NULL,NULL,0.8,NULL,NULL,'[\"personal\"]')",
-                params![id, format!("run-{id}"), name],
+                "INSERT INTO candidates VALUES(?1,?2,?3,?4,?5,'Synthetic fixture candidate',?6,?7,0.8,NULL,NULL,'[\"personal\"]')",
+                params![id, format!("run-{id}"), kind, kind_type, name, ends.map(|e| e.0), ends.map(|e| e.1)],
             )?;
-            db.execute("INSERT INTO historical_parked_candidates VALUES(?,NULL)", [id])?;
+            if parked {
+                db.execute("INSERT INTO historical_parked_candidates VALUES(?,NULL)", [id])?;
+            }
             Ok(())
         })
         .unwrap();
@@ -206,6 +213,74 @@ fn dc_cases() -> Vec<DcCase> {
         let query = format!("What should I tell Orla Venn? {} log: Quist Ferry", dc_filler(70));
         out.push(DcCase { case: "late_name_with_free_slots", f, roles, query, limit: 6 });
     }
+    // 10. limit 1, a held parked exact-name label and nothing else: the label stays.
+    {
+        let mut f = Fixture::new();
+        dc_parked_entity(&mut f, "dc-park-3", "Brin Calloway");
+        f.add("Unrelated harbour schedule note", "knowledge", date, 0.5, 0.1, "personal");
+        let roles = vec![("dc-park-3".to_owned(), "parked_name")];
+        out.push(DcCase { case: "limit1_parked_label_alone", f, roles, query: "Brin Calloway harbour pilot logbook".into(), limit: 1 });
+    }
+    // 11. A held parked exact-name label, no current legacy fact, and an eligible lexical
+    //     fact only the additive phase reaches (case 6's construction).
+    {
+        let mut f = Fixture::new();
+        dc_parked_entity(&mut f, "dc-park-4", "Brin Calloway");
+        for i in 0..30 {
+            f.add(&format!("Kiln is related to Barn {i}"), "knowledge", date, 0.5, 0.1, "personal");
+        }
+        for i in 0..120 {
+            f.add(&format!("Noisy semantic neighbour number {i}"), "knowledge", date, 0.5, 0.8, "personal");
+        }
+        let target = f.add("The kiln firing schedule is pinned inside the barn ledger", "knowledge", date, 0.5, 0.67, "personal");
+        let roles = vec![("dc-park-4".to_owned(), "parked_name"), (target, "lexical_beyond_window")];
+        out.push(DcCase { case: "held_parked_with_additive_fact", f, roles, query: "Brin Calloway kiln barn".into(), limit: 6 });
+    }
+    // 12. A live pending entity found only past token 64, whose pending relation reaches a
+    //     parked candidate.
+    {
+        let mut f = Fixture::new();
+        dc_candidate(&mut f, "dc-live-1", "entity", "Quist Ferry", None, false);
+        dc_candidate(&mut f, "dc-park-5", "entity", "Brin Calloway", None, true);
+        dc_candidate(&mut f, "dc-rel-1", "relation", "works with", Some(("dc-live-1", "dc-park-5")), false);
+        let roles = vec![
+            ("dc-live-1".to_owned(), "late_pending"),
+            ("dc-park-5".to_owned(), "parked_endpoint"),
+            ("dc-rel-1".to_owned(), "pending_relation"),
+        ];
+        let query = format!("harbour pilot logbook {} Quist Ferry", dc_filler(70));
+        out.push(DcCase { case: "late_pending_entity_parked_relation", f, roles, query, limit: 6 });
+    }
+    // 13. A legacy-delivered fact and an identically worded row only the additive lexical
+    //     phase reaches: the legacy row must stay exactly as main renders it.
+    {
+        let mut f = Fixture::new();
+        for i in 0..30 {
+            f.add(&format!("Kiln is related to Barn {i}"), "knowledge", date, 0.5, 0.1, "personal");
+        }
+        for i in 0..120 {
+            f.add(&format!("Noisy semantic neighbour number {i}"), "knowledge", date, 0.5, 0.8, "personal");
+        }
+        let text = "The kiln firing schedule is pinned inside the barn ledger";
+        let legacy = f.add(text, "knowledge", date, 0.5, 0.9, "personal");
+        let twin = f.add(text, "knowledge", date, 0.5, 0.67, "personal");
+        let roles = vec![(legacy, "legacy_fact"), (twin, "additive_twin")];
+        out.push(DcCase { case: "additive_duplicate_of_legacy_row", f, roles, query: "kiln barn".into(), limit: 6 });
+    }
+    // 14. 60 vector-eligible (automatic) rows below the cosine floor ahead of a useful row
+    //     still inside the 100-row scan: the floor applies before a row counts toward k.
+    {
+        let mut f = Fixture::new();
+        for i in 0..60 {
+            f.add(&format!("Kiln barn note number {i}"), "knowledge", date, 0.5, 0.1, "personal");
+        }
+        for i in 0..120 {
+            f.add(&format!("Noisy semantic neighbour number {i}"), "knowledge", date, 0.5, 0.8, "personal");
+        }
+        let target = f.add("The kiln firing schedule is pinned inside the barn ledger", "knowledge", date, 0.5, 0.67, "personal");
+        let roles = vec![(target, "lexical_after_subfloor")];
+        out.push(DcCase { case: "subfloor_extras_before_useful_row", f, roles, query: "kiln barn".into(), limit: 6 });
+    }
     out
 }
 // One automatic request (cheap) over both cuts; the scorer rejects passages saying "Noisy".
@@ -262,6 +337,64 @@ fn dc_describe(case: &DcCase, rows: &Result<Vec<Value>>, status: &str) -> Value 
         "contexts": delivered.iter().filter(|r| r["category"] == "entity_context").count(),
         "reach": reach.into_iter().collect::<Vec<_>>(),
     })
+}
+// Full delivered content per row, comparable across builds and runs: fixture ids become
+// their roles, other opaque ids (edges, episodes, chunks) are numbered by first appearance within
+// the row (also inside strings), and clock fields (request decay, fixture capture time)
+// are dropped.
+const DC_CLOCK_FIELDS: [&str; 6] = ["score", "decay", "fetched", "recency", "created_at", "recorded_at"];
+fn dc_content(case: &DcCase, rows: &Result<Vec<Value>>) -> Vec<Value> {
+    fn walk(case: &DcCase, v: &Value, seen: &mut Vec<String>) -> Value {
+        match v {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(k, _)| !DC_CLOCK_FIELDS.contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), walk(case, v, seen)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(|v| walk(case, v, seen)).collect()),
+            Value::String(s) => {
+                let mut out = s.clone();
+                for (id, role) in &case.roles {
+                    out = out.replace(id.as_str(), &format!("<{role}>"));
+                }
+                // Maximal runs of 12+ hex digits (dashes inside) are opaque ids (edges, episodes).
+                let mut normal = String::new();
+                let mut run = String::new();
+                for c in out.chars().chain(std::iter::once(' ')) {
+                    if c.is_ascii_hexdigit() || (c == '-' && !run.is_empty()) {
+                        run.push(c);
+                        continue;
+                    }
+                    if run.chars().filter(char::is_ascii_hexdigit).count() >= 12 {
+                        let n = seen.iter().position(|x| *x == run).unwrap_or_else(|| {
+                            seen.push(run.clone());
+                            seen.len() - 1
+                        });
+                        normal.push_str(&format!("#{n}"));
+                    } else {
+                        normal.push_str(&run);
+                    }
+                    run.clear();
+                    normal.push(c);
+                }
+                normal.pop();
+                json!(normal)
+            }
+            other => other.clone(),
+        }
+    }
+    rows.as_ref()
+        .map(|rows| rows.iter().map(|r| walk(case, r, &mut Vec::new())).collect())
+        .unwrap_or_default()
+}
+#[test]
+fn differential_cases_content_dump() {
+    for case in dc_cases() {
+        let (rows, timings) = dc_run(&case);
+        let status = dc_status(&timings, &rows);
+        println!("DC_CONTENT {}", json!({"case": case.case, "status": status, "rows": dc_content(&case, &rows)}));
+    }
 }
 #[test]
 fn differential_cases_report() {

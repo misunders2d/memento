@@ -1,8 +1,11 @@
-// Fix pass 2 (recheck-B.md). Differential delivered-offer checks against main.
-// `dc_expected` pins what main (416cdb7) delivered for each `differential_cases.rs` case:
-// the same file ran there unchanged (scratch export, isolated docker) with a no-op name
-// index hook. Delivered roles and status here must be a superset of main's; the additive
-// layer's contribution is reported per case and asserted where the goal requires it.
+// Differential delivered-offer checks against main (fix pass 2/3, recheck-B, recheck2-B).
+// `differential_main_pins.jsonl` holds main's (416cdb7) full delivered content per
+// `differential_cases.rs` case: the same case file ran there unchanged (scratch export,
+// isolated docker, no-op name-index hook, `differential_cases_content_dump`, identical over
+// three runs), normalized by `dc_content`. Every row main delivered must be delivered here
+// byte-identical (after normalization) in main's relative order, with main's status;
+// the additive layer's contribution is reported per case and asserted where the goal
+// requires it. The one named exception is J11 (`dc_j11_intended`).
 fn dc_prepare(f: &Fixture) {
     crate::name_index::build_now(&f.store);
 }
@@ -11,67 +14,139 @@ fn dc_status(timings: &RecallTimings, rows: &Result<Vec<Value>>) -> String {
     let value = timings.json_outcome(&request, std::time::Duration::ZERO, rows.as_ref().err());
     value["status"].as_str().unwrap_or("").to_owned()
 }
-// (case, main status, main rows in order, main reach).
-fn dc_expected() -> Vec<(&'static str, &'static str, Vec<&'static str>, Vec<&'static str>)> {
-    vec![
-        ("limit1_cold_passage_late_name", "complete", vec!["cold_passage"], vec!["cold_passage"]),
-        ("limit1_held_parked_label", "complete", vec!["parked_name"], vec!["parked_name"]),
-        ("early_alias_late_canonical", "complete", vec!["alias_target", "early_a"], vec!["alias_target", "early_a"]),
-        ("bm25_crowded_early_token", "complete", vec!["early_a", "early_b"], vec!["early_a", "early_b"]),
-        ("or_hits_behind_window_vs_090_fact", "complete", vec!["useful_fact"], vec!["useful_fact"]),
-        ("refill_after_rejection_beyond_window", "complete", vec![], vec![]),
-        ("match_beyond_row_100", "complete", vec![], vec![]),
-        ("exact_partial_late_contexts", "complete", vec!["exact", "bio", "partial"], vec!["bio", "exact", "partial"]),
-        ("late_name_with_free_slots", "complete", vec!["exact"], vec!["connected_fact", "exact"]),
-    ]
+fn dc_pins() -> BTreeMap<String, Value> {
+    include_str!("differential_main_pins.jsonl")
+        .lines()
+        .map(|line| {
+            let pin: Value = serde_json::from_str(line).unwrap();
+            (pin["case"].as_str().unwrap().to_owned(), pin)
+        })
+        .collect()
+}
+// Intended differences from main (fix-brief-3 contract amendment, J11 only; history-
+// import-storage.md "Historical pool"): an exact parked anchor never takes a slot or the
+// archive-admission count from a current offer, and is placed first only when nothing
+// current matched. Per case: (main role no longer delivered, rows delivered instead).
+fn dc_j11_intended(case: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match case {
+        // limit 1: the held label no longer closes the archive gate; the Cold passage is the
+        // current offer and keeps the one slot.
+        "limit1_held_parked_label" => Some(("parked_name", vec!["cold_passage"])),
+        // A current fact only the additive phase reaches suppresses the parked fallback.
+        "held_parked_with_additive_fact" => Some(("parked_name", vec!["lexical_beyond_window"])),
+        _ => None,
+    }
 }
 // What the additive layer must add (goal), per case; every other case must add nothing.
 fn dc_required_additions(case: &str) -> Vec<&'static str> {
     match case {
         "refill_after_rejection_beyond_window" => vec!["lexical_beyond_window"],
         "late_name_with_free_slots" => vec!["late_name"],
+        "late_pending_entity_parked_relation" => vec!["late_pending"],
+        "subfloor_extras_before_useful_row" => vec!["lexical_after_subfloor"],
         _ => vec![],
     }
 }
+// Roles that must never reach automatic delivery (J11: no connection through a parked candidate).
+fn dc_forbidden(case: &str) -> Vec<&'static str> {
+    match case {
+        "late_pending_entity_parked_relation" => vec!["parked_endpoint", "pending_relation"],
+        _ => vec![],
+    }
+}
+fn dc_reach(rows: &[Value]) -> std::collections::BTreeSet<String> {
+    let mut reach = std::collections::BTreeSet::new();
+    for r in rows {
+        reach.extend(r["id"].as_str().map(str::to_owned));
+        for c in r["connections"].as_array().into_iter().flatten() {
+            reach.extend(c["id"].as_str().map(str::to_owned));
+            reach.extend(c["relation_id"].as_str().map(str::to_owned));
+        }
+    }
+    reach
+}
 #[test]
 fn differential_delivered_offers_are_a_superset_of_main() {
-    let expected = dc_expected();
+    let pins = dc_pins();
     let mut failures = Vec::new();
     for case in dc_cases() {
         let (rows, timings) = dc_run(&case);
         let status = dc_status(&timings, &rows);
-        let described = dc_describe(&case, &rows, &status);
-        let (_, main_status, main_rows, main_reach) =
-            expected.iter().find(|(name, ..)| *name == case.case).expect("pinned main result");
-        let reach: Vec<&str> = described["reach"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        let listed: Vec<&str> = described["rows"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        let added: Vec<&str> = reach.iter().copied().filter(|r| !main_reach.contains(r)).collect();
+        let content = dc_content(&case, &rows);
+        let pin = pins.get(case.case).expect("pinned main result");
+        let main_rows = pin["rows"].as_array().unwrap();
+        let role = |r: &Value| r["id"].as_str().unwrap_or("").trim_matches(['<', '>']).to_owned();
+        let listed: Vec<String> = content.iter().map(role).collect();
+        let main_listed: Vec<String> = main_rows.iter().map(role).collect();
+        let reach: Vec<String> = dc_reach(&content).into_iter().map(|r| r.trim_matches(['<', '>']).to_owned()).collect();
+        let main_reach: Vec<String> = dc_reach(main_rows).into_iter().map(|r| r.trim_matches(['<', '>']).to_owned()).collect();
+        let added: Vec<&str> = reach.iter().map(String::as_str).filter(|r| !main_reach.iter().any(|m| m == r)).collect();
         let timing = timings.json(&RecallRequest { automatic: true, ..Default::default() }, std::time::Duration::ZERO);
+        let intended = dc_j11_intended(case.case);
         println!(
-            "DIFF2 {}",
-            json!({"case":case.case,"main":{"status":main_status,"rows":main_rows,"reach":main_reach},"new":described,"added":added,
-                "lexical_scan_capped":timing["counts"]["lexical_scan_capped"],"additive":timing["additive"]})
+            "DIFF3 {}",
+            json!({"case":case.case,"main":{"status":pin["status"],"rows":main_listed,"reach":main_reach},
+                "new":{"status":status,"rows":listed,"reach":reach},"added":added,"j11_intended":intended.as_ref().map(|i| i.0),
+                "lexical_scan_capped":timing["counts"]["lexical_scan_capped"],"additive":timing["additive"],"coverage":timing["coverage"]})
         );
         let mut problems = Vec::new();
-        if status != *main_status {
-            problems.push(format!("status {status} != main {main_status}"));
+        if status != pin["status"] {
+            problems.push(format!("status {status} != main {}", pin["status"]));
         }
-        for role in main_reach {
-            if !reach.contains(role) {
-                problems.push(format!("lost {role}"));
+        if let Some((dropped, instead)) = &intended {
+            // The named exception: exactly the intended rows, the parked label gone.
+            if listed != *instead {
+                problems.push(format!("J11 rows {listed:?} != intended {instead:?}"));
+            }
+            if reach.iter().any(|r| r == dropped) {
+                problems.push(format!("J11: {dropped} still delivered"));
+            }
+        } else {
+            // Every main row delivered byte-identical, in main's relative order. J11 (earlier
+            // commit, same rule) labels a delivered parked candidate: its text gains exactly
+            // the "Unverified historical candidate…: " prefix and nothing else changes.
+            for main_row in main_rows {
+                let found = content.iter().find(|r| r["id"] == main_row["id"]).map(|row| {
+                    let mut row = row.clone();
+                    if main_row["historical"] == true && main_row["text"] != row["text"] {
+                        let text = row["text"].as_str().unwrap_or("").to_owned();
+                        if let Some((label, rest)) = text.split_once(": ") {
+                            if label.starts_with("Unverified historical candidate") {
+                                row["text"] = json!(rest);
+                            }
+                        }
+                    }
+                    row
+                });
+                match found.as_ref() {
+                    None => problems.push(format!("lost {}", role(main_row))),
+                    Some(row) if row != main_row => {
+                        problems.push(format!("row {} differs from main:\n main {main_row}\n  new {row}", role(main_row)))
+                    }
+                    Some(_) => {}
+                }
+            }
+            for r in &main_reach {
+                if !reach.contains(r) {
+                    problems.push(format!("lost connection {r}"));
+                }
+            }
+            let kept: Vec<&String> = listed.iter().filter(|r| main_listed.contains(r)).collect();
+            if kept.iter().copied().ne(main_listed.iter()) {
+                problems.push(format!("legacy order {kept:?} != main {main_listed:?}"));
+            }
+            let required = dc_required_additions(case.case);
+            if added != required {
+                problems.push(format!("added {added:?}, goal requires {required:?}"));
             }
         }
-        // Legacy rows keep main's relative order (additions only fill after them).
-        let kept: Vec<&str> = listed.iter().copied().filter(|r| main_rows.contains(r)).collect();
-        if kept != *main_rows {
-            problems.push(format!("legacy order {kept:?} != main {main_rows:?}"));
+        for role in dc_forbidden(case.case) {
+            if reach.iter().any(|r| r == role) {
+                problems.push(format!("forbidden {role} delivered"));
+            }
         }
-        if described["contexts"].as_u64().unwrap() > 2 {
-            problems.push(format!("{} entity contexts > 2", described["contexts"]));
-        }
-        let required = dc_required_additions(case.case);
-        if added != required {
-            problems.push(format!("added {added:?}, goal requires {required:?}"));
+        if content.iter().filter(|r| r["category"] == "entity_context").count() > 2 {
+            problems.push("more than 2 entity contexts".into());
         }
         if case.case == "match_beyond_row_100" && timing["counts"]["lexical_scan_capped"].as_u64().unwrap_or(0) == 0 {
             problems.push("exhausted lexical scan not reported".into());
