@@ -4117,3 +4117,49 @@ fn persistent_preparation_failures_are_bounded_per_claim_and_deferred_across_pas
     let _ = claim(None);
     assert_eq!(snapshot(), settled, "pending retries were prepared again");
 }
+
+// Recheck-B #5 (lane guard): reaching the failing-extraction cap must not stop the same
+// claim from delivering consolidation work.
+#[test]
+fn failing_extraction_cap_never_blocks_consolidation_in_the_same_claim() {
+    let f = Fixture::new();
+    f.seed();
+    f.extract("contract", "thread", FACT, "knowledge", false);
+    for n in 0..crate::processing::PREP_FAILURES_PER_CLAIM + 1 {
+        let conversation = format!("bad{n}");
+        f.capture(&format!("bad-{n}"), &conversation, FACT, "user", "contract", json!({}), "2026-10-18T12:00:00Z");
+        let work = f.claim("contract", &conversation, Some(vec!["extract".into()]));
+        assert_eq!(work["work"][0]["kind"], "extract", "{work}");
+    }
+    // Test-only corruption: every pending/leased extraction now fails its preparation.
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.windows','corrupt'),state='pending',owner=NULL,\
+                    lease_until=NULL,attempts=0 WHERE kind='extract' AND state<>'done'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let claimed = f
+        .processing
+        .claim(Claim {
+            agent: "fixture".into(),
+            timezone_name: "UTC".into(),
+            compaction: None,
+            exclude: vec![],
+            consolidate_now: true,
+            kinds: Some(vec!["extract".into(), "consolidate".into()]),
+            consolidation_start: None,
+            consolidation_end: None,
+            continuous: true,
+            batch_size: 16,
+        })
+        .unwrap_or_else(|e| panic!("consolidation blocked behind failing extractions: {e:?}"));
+    assert!(
+        claimed["work"].as_array().unwrap().iter().any(|w| w["kind"] == "consolidate"),
+        "{claimed}"
+    );
+}

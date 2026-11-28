@@ -610,7 +610,9 @@ impl Processing {
                 continue;
             }
             loop {
-                if prep_failures >= PREP_FAILURES_PER_CLAIM {
+                // The cap bounds failing extraction preparations only; consolidation in
+                // the same claim still runs after them.
+                if kind == "extract" && prep_failures >= PREP_FAILURES_PER_CLAIM {
                     break;
                 }
                 let Some(job) = self
