@@ -738,14 +738,23 @@ impl Retrieval {
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
         }
         clock = timings.lap(Stage::PartialAnchors, clock);
-        if request.automatic {
-            cap_parked(db, &mut emit.output, parked, limit)?;
-        }
-        // The legacy offer is final here. A Hot result the archive cut replaces gets no
-        // additions (they would only spend the archive cut's time).
+        // The legacy offer is final here. A held parked anchor that may still be placed (no
+        // current offer yet) keeps its slot and context reserved from the additions.
+        let held = parked.filter(|_| request.automatic);
+        let reserve = match &held {
+            Some(_) => usize::from(!current_offer(db, &emit.output)?),
+            None => 0,
+        };
+        // A Hot result the archive cut replaces gets no additions (they would only spend the
+        // archive cut's time).
         if additive_enabled() && !(need_archive && !archive) {
-            Self::additive(&inputs, allowed, &mut emit, &found, &or_only);
+            Self::additive(&inputs, allowed, &mut emit, &found, &or_only, reserve);
             timings.lap(Stage::Additive, clock);
+        }
+        // J11 parked policy over every rendered row, legacy and additive alike, with the held
+        // fallback chosen only now that all current offers are known.
+        if request.automatic {
+            cap_parked(db, &mut emit.output, held, limit)?;
         }
         let mut output = emit.output;
         if request.explain {
@@ -766,12 +775,13 @@ impl Retrieval {
         emit: &mut Emitter,
         found: &BTreeMap<String, Value>,
         or_only: &HashSet<String>,
+        reserve: usize,
     ) {
         let PassInputs { db, deadline, timings, .. } = *inputs;
         let now = Instant::now();
         let soft = now + deadline.saturating_duration_since(now) / 2;
         db.progress_handler(1000, Some(move || Instant::now() >= soft));
-        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, soft);
+        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, soft, reserve);
         // The cut's own bound again.
         db.progress_handler(1000, Some(move || Instant::now() >= deadline));
         if let Err(error) = outcome {
@@ -785,9 +795,12 @@ impl Retrieval {
         found: &BTreeMap<String, Value>,
         or_only: &HashSet<String>,
         soft: Instant,
+        reserve: usize,
     ) -> Result<()> {
-        let PassInputs { db, request, scope, limit, period, timings, .. } = *inputs;
-        let inputs = PassInputs { deadline: soft, ..*inputs };
+        let PassInputs { db, request, scope, period, timings, .. } = *inputs;
+        // `reserve`: a slot and a context kept for the held parked fallback.
+        let limit = inputs.limit.saturating_sub(reserve);
+        let inputs = PassInputs { deadline: soft, limit, ..*inputs };
         emit.additive = true;
         if request.automatic && emit.output.len() < limit {
             let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids)?;
@@ -805,21 +818,23 @@ impl Retrieval {
             let mut records = Self::finish_rows(&inputs, extras)?;
             records.sort_by(order);
             let before = emit.output.len();
-            emit.contexts = contexts(&emit.output);
+            emit.contexts = contexts(&emit.output) + reserve;
             Self::emit_rows(&inputs, emit, records, &HashSet::new(), &or_extra)?;
             timings.count(Count::AdditiveRows, emit.output.len() - before);
         }
         if period.is_some() {
             return Ok(());
         }
-        let free = 2usize.saturating_sub(contexts(&emit.output)).min(limit.saturating_sub(emit.output.len()));
+        let free = 2usize
+            .saturating_sub(contexts(&emit.output) + reserve)
+            .min(limit.saturating_sub(emit.output.len()));
         let delivered = emit.output.iter().map(|r| key(r).to_owned()).collect::<HashSet<_>>();
         let (names, lookup) = anchors::fill(db, &request.query, scope, found, &delivered, free, soft)?;
         if let Some(coverage) = lookup.coverage() {
             timings.name_coverage(coverage);
         }
         for anchor in names {
-            if contexts(&emit.output) >= 2 || emit.output.len() >= limit {
+            if contexts(&emit.output) + reserve >= 2 || emit.output.len() >= limit {
                 break;
             }
             emit.emitted_ids.insert(key(&anchor).to_owned());
