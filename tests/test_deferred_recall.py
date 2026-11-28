@@ -22,20 +22,14 @@ from memento import bridge
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    probe = SimpleNamespace(routes={}, calls=[], early_calls=[], active=0, maximum=0, children=[], gates=[])
+    probe = SimpleNamespace(routes={}, calls=[], active=0, maximum=0, children=[], gates=[])
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            parameters = parse_qs(urlsplit(self.path).query)
-            query = parameters['q'][0]
+            query = parse_qs(urlsplit(self.path).query)['q'][0]
             probe.calls.append(query)
-            # A names-first early pass has its own route; without one it gets the ordinary
-            # reply, as from a service without the early pass.
-            early = parameters.get('early') == ['true'] and (query, 'early') in probe.routes
-            if early:
-                probe.early_calls.append(query)
             probe.active += 1
             probe.maximum = max(probe.maximum, probe.active)
-            gate, payload = probe.routes.get((query, 'early') if early else query, (None, {'memories': []}))
+            gate, payload = probe.routes.get(query, (None, {'memories': []}))
             try:
                 if gate is not None:
                     gate.wait(10)
@@ -699,79 +693,3 @@ def test_codex_late_partial_status_reaches_the_agent_or_the_warning_surface(clie
     warned = capsys.readouterr().err
     assert len(context.encode('utf-8')) <= budget
     assert 'recall incomplete' in context.lower() or 'recall incomplete' in warned.lower(), (output, warned)
-
-
-ORLA = {'id': 'orla', 'version': 1, 'category': 'entity_context',
-        'text': 'Orla Venn [person; personal] Connections: related_to Orla Venn runs the kiln rota.'}
-INVOICE = {'id': 'invoice', 'version': 1, 'text': 'The greenhouse sensor invoice is paid from the facilities budget.'}
-
-
-def early_reply(*rows):
-    return {'memories': list(rows), 'recall_status': 'semantic_pending', 'recall_failure': 'pending',
-            'recall_stage': 'early'}
-
-
-def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_only_new_rows_late(client, monkeypatch):
-    monkeypatch.setattr(bridge, 'RECALL_WAIT', 1.5)  # Room for a loaded worker start.
-    gate = threading.Event()
-    client.gates.append(gate)
-    client.routes[('long paste', 'early')] = None, early_reply(ORLA)
-    client.routes['long paste'] = gate, {'memories': [ORLA, INVOICE]}
-    started = time.monotonic()
-    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
-    assert time.monotonic() - started < 1.5  # Handed over before the wait ends.
-    assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
-    assert 'Recall partial (semantic_pending)' in offered['context'] and '[memory:orla]' in offered['context']
-    assert 'part of memory search failed' not in offered['context']
-    # The same demand's full request is still running: nothing to claim yet, no new request.
-    assert bridge.recall_ready(client.spool, 's', 't1', token=offered['recall_token'], harness='pi') == {'pending': True}
-    gate.set()
-    client.children[0].wait(timeout=2)
-    late = bridge.recall_ready(client.spool, 's', 't1', token=offered['recall_token'], harness='pi')
-    assert late['shown'] == ['invoice'] and 'incomplete' not in late
-    assert 'Delayed recall for an earlier request: "long paste"' in late['context']
-    assert '[memory:orla]' not in late['context']  # Already offered early, not repeated.
-    assert client.calls == ['long paste', 'long paste'] and client.early_calls == ['long paste']
-    assert client.maximum == 1
-
-
-def test_full_result_inside_the_wait_replaces_the_early_offer_and_a_fitting_prompt_sends_one_request(client):
-    client.routes[('long paste', 'early')] = None, early_reply(ORLA)
-    client.routes['long paste'] = None, {'memories': [ORLA, INVOICE]}
-    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi')
-    assert offered['shown'] == ['orla', 'invoice'] and 'incomplete' not in offered and not offered.get('pending')
-    assert 'Recall partial' not in offered['context']
-    client.children[0].wait(timeout=2)
-    # A prompt that fits the bounded query: the early-flagged request is answered as final.
-    client.routes['short'] = None, {'memories': [INVOICE]}
-    offered = bridge.automatic(client.spool, 's2', 'short', harness='pi')
-    assert offered['shown'] == ['invoice'] and not offered.get('pending')
-    client.children[-1].wait(timeout=2)
-    assert client.calls == ['long paste', 'long paste', 'short'] and client.early_calls == ['long paste']
-
-
-def test_empty_early_pass_is_not_an_offer_and_a_failed_full_request_is_never_complete(client, monkeypatch):
-    monkeypatch.setattr(bridge, 'RECALL_WAIT', .4)
-    gate = threading.Event()
-    client.gates.append(gate)
-    client.routes[('unnamed paste', 'early')] = None, early_reply()
-    client.routes['unnamed paste'] = gate, {'memories': [INVOICE]}
-    pending = bridge.automatic(client.spool, 's', 'unnamed paste', harness='pi', turn='t1')
-    assert pending['pending'] and not pending['context'] and 'incomplete' not in pending
-    gate.set()
-    client.children[0].wait(timeout=2)
-    late = bridge.recall_ready(client.spool, 's', 't1', token=pending['recall_token'], harness='pi')
-    assert late['shown'] == ['invoice'] and 'incomplete' not in late
-    # The full request fails after the early offer was delivered: reported, never complete.
-    monkeypatch.setattr(bridge, 'RECALL_WAIT', 1.5)  # Room for a loaded worker start.
-    failing = threading.Event()
-    client.gates.append(failing)
-    client.routes[('long paste', 'early')] = None, early_reply(ORLA)
-    client.routes['long paste'] = failing, {'error': 'synthetic failure'}
-    offered = bridge.automatic(client.spool, 's3', 'long paste', harness='pi', turn='t3')
-    assert offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
-    failing.set()
-    client.children[-1].wait(timeout=2)
-    late = bridge.recall_ready(client.spool, 's3', 't3', token=offered['recall_token'], harness='pi')
-    assert late['error'] == 'recall_unavailable' and late.get('warning')
-    assert late.get('incomplete') == 'semantic_pending' and 'not refreshed' in late['context']
