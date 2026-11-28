@@ -563,6 +563,47 @@ def test_incomplete_service_result_is_delivered_as_partial_never_complete_or_hea
     assert 'Recall incomplete' not in complete['context'] and complete['shown'] == ['anchor']
 
 
+def test_reduced_coverage_travels_as_metadata_never_as_context_or_incomplete(client, monkeypatch):
+    # recheck2-B #8: a complete result whose search coverage was reduced (name index still
+    # building, lexical scan capped) keeps its status and context bytes; the adapters get
+    # the coverage as metadata to warn about.
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', 2)
+    fact = dict(id='anchor', version=1, category='entity_context', text='Odile Brack [person; personal] No recorded connections.')
+    client.routes['coverage plain'] = None, {'memories': [fact], 'recall_status': 'complete'}
+    client.routes['coverage reduced'] = None, {'memories': [fact], 'recall_status': 'complete',
+        'recall_coverage': {'name_index': 'building', 'lexical_scan_capped': 1}}
+    plain = bridge.automatic(client.spool, 'cv1', 'coverage plain', harness='pi')
+    reduced = bridge.automatic(client.spool, 'cv2', 'coverage reduced', harness='pi')
+    assert reduced['context'] == plain['context'].replace('coverage plain', 'coverage reduced'), (plain, reduced)
+    assert reduced['shown'] == plain['shown'] == ['anchor']
+    assert 'incomplete' not in reduced and 'coverage' not in plain
+    assert reduced['coverage'] == 'lexical_scan_capped=1, name_index=building'
+
+
+@pytest.mark.parametrize('budget', [400, 10])
+def test_codex_late_reduced_coverage_reaches_the_warning_surface(client, monkeypatch, capsys, budget):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .01)
+    gate = threading.Event()
+    client.gates.append(gate)
+    fact = dict(id='late-anchor', version=1, category='entity_context', text='Odile Brack [person; personal] No recorded connections.')
+    client.routes['late coverage'] = gate, {'memories': [fact], 'recall_status': 'complete',
+        'recall_coverage': {'name_index': 'building'}}
+    bridge.automatic(client.spool, 'lc', 'late coverage', turn='codex:lc-turn')
+    gate.set()
+    client.children[0].wait(timeout=2)
+    state = bridge.recall_state(client.spool, 'lc')
+    state.pop('foreground', None)
+    state['late_budget'] = budget
+    bridge.save_recall_state(client.spool, 'lc', state)
+    client.spool.commit()
+    capsys.readouterr()
+    output = bridge.codex_late(client.spool, dict(session_id='lc', turn_id='lc-turn', hook_event_name='UserPromptSubmit'))
+    context = output.get('hookSpecificOutput', {}).get('additionalContext', '')
+    warned = capsys.readouterr().err
+    assert 'Memento recall coverage reduced (name_index=building).' in warned, (output, warned)
+    assert 'coverage reduced' not in context.lower() and 'incomplete' not in context.lower()
+
+
 def test_partial_notice_respects_budget_and_partial_state_travels_separately(client, monkeypatch):
     # Review-B #7: the incomplete notice never exceeds the context budget; when it cannot
     # fit, the partial state is carried as its own key, never as silent healthy-empty.

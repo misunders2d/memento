@@ -229,6 +229,7 @@ def test_native_shared_partial_status_without_context_reaches_warning_surface(tm
         + 'if request.get("action")=="recall":\n'
         + ' result={"context":"","shown":[]}\n'
         + ' if request["query"].startswith("Partial"): result["incomplete"]="archive_incomplete"\n'
+        + ' if request["query"].startswith("Healthy"): result["coverage"]="name_index=building"\n'
         + 'print(json.dumps(result))\n')
     observer = tmp_path / 'partial.mjs'
     source = Path(bridge.__file__).with_name('native_shared.ts')
@@ -252,6 +253,8 @@ await handlers.get("session_shutdown")({},ctx);
                             env=environment, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stderr.count('Memento recall incomplete (archive_incomplete)') == 2, result.stderr
+    # recheck2-B #8: reduced coverage (status unchanged) is a warning, not incomplete.
+    assert result.stderr.count('Memento recall coverage reduced (name_index=building).') == 1, result.stderr
     assert 'unavailable' not in result.stderr
 
 @pytest.mark.parametrize('harness', ['pi', 'omp'])

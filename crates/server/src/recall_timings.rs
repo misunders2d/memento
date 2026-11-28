@@ -196,8 +196,19 @@ impl RecallTimings {
         self.name_coverage.set(Some(state));
     }
     /// Reduced coverage of a returned result, for the response (`None` when full).
+    /// Reduced search coverage of a result whose status is unchanged: the whole-prompt name
+    /// index not ready (`building`/`busy`) and lexical sources whose bounded scan ended
+    /// short of k eligible rows (`lexical_scan_capped`).
     pub fn coverage(&self) -> Option<Value> {
-        self.name_coverage.get().map(|state| json!({"name_index": state}))
+        let mut out = serde_json::Map::new();
+        if let Some(state) = self.name_coverage.get() {
+            out.insert("name_index".into(), json!(state));
+        }
+        let capped = self.counts[Count::LexicalScanCapped as usize].get();
+        if capped > 0 {
+            out.insert("lexical_scan_capped".into(), json!(capped));
+        }
+        (!out.is_empty()).then_some(Value::Object(out))
     }
     /// `complete`, or the partial status set by `incomplete`.
     pub fn status(&self) -> &'static str {

@@ -148,8 +148,11 @@ fn differential_delivered_offers_are_a_superset_of_main() {
         if content.iter().filter(|r| r["category"] == "entity_context").count() > 2 {
             problems.push("more than 2 entity contexts".into());
         }
-        if case.case == "match_beyond_row_100" && timing["counts"]["lexical_scan_capped"].as_u64().unwrap_or(0) == 0 {
-            problems.push("exhausted lexical scan not reported".into());
+        if case.case == "match_beyond_row_100"
+            && (timing["counts"]["lexical_scan_capped"].as_u64().unwrap_or(0) == 0
+                || timings.coverage().is_none_or(|c| c["lexical_scan_capped"].is_null()))
+        {
+            problems.push("exhausted lexical scan not reported (count and response coverage)".into());
         }
         if !problems.is_empty() {
             failures.push(format!("{}: {}", case.case, problems.join("; ")));
@@ -227,4 +230,76 @@ fn additive_overrun_under_a_heavy_name_bucket_keeps_the_legacy_offer() {
     assert!(rows.iter().any(|r| r["id"] == fact.as_str() || r["connections"].as_array().is_some_and(|c| c.iter().any(|c| c["id"] == fact.as_str()))), "{rows:?}");
     assert_eq!(value["status"], "complete", "{value}");
     assert!(elapsed < budget, "{elapsed:?}");
+}
+// recheck2-B #8 measurement (no status change): how often reduced coverage fires on a
+// synthetic store of ordinary notes and ordinary prompts. 600 short everyday facts share
+// common words; each prompt is an ordinary question. Prints COVFREQ_ORDINARY.
+#[test]
+fn coverage_frequency_on_ordinary_prompts() {
+    // Dense: cosines spread to 0.92 (prompts fill all six slots). Sparse: two of the 600
+    // notes clear the automatic floor, so slots stay free and the J3 scan runs.
+    for (variant, high, every) in [("dense", 0.92f32, 17u32), ("sparse", 0.3f32, 300u32)] {
+        coverage_frequency(variant, high, every);
+    }
+}
+fn coverage_frequency(variant: &str, high: f32, every: u32) {
+    let subjects = ["The team", "My sister", "The landlord", "Our doctor", "The bakery", "The school", "My manager", "The garage", "The library", "The bank"];
+    let verbs = ["moved the meeting to", "asked about the", "changed the plan for", "is waiting for the", "sent a note about the", "booked the", "cancelled the"];
+    let objects = ["Monday call", "rent payment", "dentist visit", "budget review", "school trip", "car service", "book club", "loan papers", "garden work", "project update"];
+    let mut f = Fixture::new();
+    let mut n = 0u32;
+    'fill: for s in subjects {
+        for v in verbs {
+            for o in objects {
+                let cosine = if n % every == 0 { 0.85 } else { (0.05 + (n % 17) as f32 * 0.05).min(high) };
+                f.add(&format!("{s} {v} {o} for the week"), "knowledge", "2026-01-02T00:00:00Z", 0.5, cosine, "personal");
+                n += 1;
+                if n == 600 {
+                    break 'fill;
+                }
+            }
+        }
+    }
+    f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+    f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+    dc_prepare(&f);
+    let prompts = [
+        "What did the team decide about the Monday call?",
+        "Can you remind me what my sister asked about the rent payment?",
+        "Is the dentist visit still on for the week?",
+        "Summarize the budget review notes",
+        "What is the plan for the school trip?",
+        "When is the car service booked?",
+        "Did anyone cancel the book club?",
+        "Where are the loan papers?",
+        "What changed for the garden work this week?",
+        "Give me the latest project update",
+        "Write a short email to the landlord",
+        "How do I fix this python import error?",
+        "Translate this paragraph into Spanish please",
+        "What should I cook for dinner tonight?",
+        "Explain how the bank loan works",
+        "Plan my week",
+        "the",
+        "hello",
+        "Please refactor the function to be shorter and keep the tests passing",
+        "What is the weather like for the week?",
+    ];
+    let score = |documents: &[&str], _: Instant| Ok(documents.iter().map(|_| 1.).collect());
+    let mut capped = 0;
+    let mut name_index = 0;
+    let mut rows = Vec::new();
+    for prompt in prompts {
+        let request = RecallRequest { query: prompt.into(), effort: "cheap".into(), limit: 6, automatic: true, ..Default::default() };
+        let timings = RecallTimings::default();
+        let result = Retrieval::passes(&f.projection, &request, &fp_vector(), Instant::now() + 10 * SECOND, &score, &timings);
+        let coverage = timings.coverage();
+        capped += usize::from(coverage.as_ref().is_some_and(|c| !c["lexical_scan_capped"].is_null()));
+        name_index += usize::from(coverage.as_ref().is_some_and(|c| !c["name_index"].is_null()));
+        rows.push(json!([prompt, result.as_ref().map(Vec::len).unwrap_or(0), dc_status(&timings, &result), coverage]));
+    }
+    println!(
+        "COVFREQ_ORDINARY {}",
+        json!({"variant": variant, "facts": n, "prompts": prompts.len(), "lexical_scan_capped": capped, "name_index": name_index, "rows": rows})
+    );
 }

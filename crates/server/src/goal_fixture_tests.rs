@@ -240,6 +240,7 @@ fn gf_report(spec: &GoalCase, rows: &Result<Vec<Value>>, timings: &Value) -> Val
             "partial_anchors": stage("partial_anchors"),
         },
         "cuts": timings["cuts"],
+        "coverage": timings["coverage"],
     });
     println!("GOAL_FIXTURE {report}");
     report
@@ -471,6 +472,15 @@ fn gf_case<'a>(reports: &'a [Value], case: &str) -> &'a Value {
 #[test]
 fn goal_fixture_report() {
     let reports = gf_cases();
+    // recheck2-B #8: how often reduced coverage (status unchanged) fires on the fixture.
+    let reduced: Vec<&Value> = reports.iter().filter(|r| !r["coverage"].is_null()).collect();
+    println!(
+        "COVFREQ_GOAL {}",
+        json!({"cases": reports.len(), "reduced": reduced.len(),
+            "lexical_scan_capped": reduced.iter().filter(|r| !r["coverage"]["lexical_scan_capped"].is_null()).count(),
+            "name_index": reduced.iter().filter(|r| !r["coverage"]["name_index"].is_null()).count(),
+            "which": reduced.iter().map(|r| json!([r["case"], r["coverage"]])).collect::<Vec<_>>()})
+    );
     // Outcomes that already hold on the unchanged code.
     for case in ["named", "long_name_before_token64", "cyrillic_short_name", "alias_multi_hop_merge"] {
         let r = gf_case(&reports, case);

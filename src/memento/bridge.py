@@ -959,8 +959,15 @@ def recall_fetch(config, request, timeout):
     # A knowingly partial service result (e.g. archive search failed) stays partial in delivery.
     status = result.get('recall_status')
     partial = status if isinstance(status, str) and status != 'complete' else None
+    # Reduced search coverage with an unchanged status (name index building, lexical scan
+    # capped): carried as metadata and warned about, never as context bytes or incomplete.
+    coverage = result.get('recall_coverage')
+    coverage = (', '.join(f'{key}={value}' for key, value in sorted(coverage.items())
+                          if isinstance(key, str) and isinstance(value, (str, int)))[:64]
+                if isinstance(coverage, dict) else '')
     return dict(items=items, revision=revision if isinstance(revision, str) and len(revision) == 64 else None,
-                **({'incomplete': partial[:64]} if partial else {}))
+                **({'incomplete': partial[:64]} if partial else {}),
+                **({'coverage': coverage} if coverage else {}))
 
 
 def recall_offer(spool, conversation, query, result, *, budget, notice_in_context, harness, delayed=False, step=False):
@@ -1025,8 +1032,10 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         spool.episode(harness, conversation, 'exposure:' + uuid4().hex, 'native_hook', '',
                       datetime.datetime.now(datetime.timezone.utc).isoformat(),
                       {'extraction_mode': 'skip', 'evidence_eligible': False, 'exposure': exposure})
+    coverage = result.get('coverage')
     return {'context': context, 'shown': shown, **({'update_notice': notice} if notice else {}),
-            **({'incomplete': partial} if partial else {})}
+            **({'incomplete': partial} if partial else {}),
+            **({'coverage': coverage} if isinstance(coverage, str) and coverage else {})}
 
 
 def recall_cached(spool, conversation, query, budget, *, peer=False, outage=False):
@@ -1648,6 +1657,8 @@ def codex_late(spool, data):
                     # Consumed even when no notice fit the late budget: never silent.
                     print('Memento recall incomplete (' + result['incomplete'] + '); memory context may be partial.',
                           file=sys.stderr)
+                if isinstance(result.get('coverage'), str):
+                    print('Memento recall coverage reduced (' + result['coverage'] + ').', file=sys.stderr)
                 context = '\n'.join(part for part in (result.get('update_notice'), result.get('context')) if part)
                 return ({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': context}}
                         if context else {})
