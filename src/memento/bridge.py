@@ -289,7 +289,9 @@ class Spool:
                 ('journals', 'progress', 'TEXT'),
                 ('outbox', 'content_type', 'TEXT'),
                 ('outbox', 'error', 'TEXT'),
-                ('recall_cache', 'state', 'TEXT')):
+                ('recall_cache', 'state', 'TEXT'),
+                # Partial-recall status of the cached offer, stored as data (never parsed from text).
+                ('recall_cache', 'incomplete', 'TEXT')):
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(' + table + ')')}
             if name not in columns:
                 self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + declaration)
@@ -998,14 +1000,19 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
         if item['suggestion'] and item['rationale'] and len(('\n'.join(lines) + extra).encode('utf-8')) <= budget:
             lines[index] += extra
     context = '\n'.join(lines) if fits and (shown or partial) else ''
+    if partial and not fits:
+        # Too small for the framed notice: a compact status alone, never silent empty context.
+        context = next((notice for notice in ('Memento recall incomplete (' + partial + ').',
+                                              'Memento recall incomplete.')
+                        if len(notice.encode('utf-8')) <= budget), '')
     if not step:
-        spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated) VALUES(?,?,?,?,?)
-            ON CONFLICT(conversation) DO UPDATE SET query=excluded.query,context=excluded.context,
-            shown=excluded.shown,updated=excluded.updated''',
-            # A partial notice that did not fit is still cached, so a replay stays partial;
-            # recall_cached applies the replay's own budget.
-            (conversation, query, context or ('\n'.join(lines) if partial else ''), json.dumps(shown),
-             result.get('fetched', time.time())))
+        spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated,incomplete)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET query=excluded.query,
+            context=excluded.context,shown=excluded.shown,updated=excluded.updated,incomplete=excluded.incomplete''',
+            # The framed partial notice is cached even when it did not fit, so a roomier replay
+            # shows it; the status itself is stored as data and replays on any budget.
+            (conversation, query, '\n'.join(lines) if partial and not fits else context, json.dumps(shown),
+             result.get('fetched', time.time()), partial))
         state = recall_state(spool, conversation)
         seen = state.setdefault('seen', {})
         for item in result['items']:
@@ -1022,11 +1029,8 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
             **({'incomplete': partial} if partial else {})}
 
 
-INCOMPLETE_LINE = re.compile(r'^Recall incomplete \(([^)\n]{1,64})\):', re.MULTILINE)
-
-
 def recall_cached(spool, conversation, query, budget, *, peer=False, outage=False):
-    row = spool.db.execute('''SELECT query,context,shown,updated FROM recall_cache
+    row = spool.db.execute('''SELECT query,context,shown,updated,incomplete FROM recall_cache
         WHERE conversation=? AND updated>?''', (conversation, time.time() - 300)).fetchone()
     context = row[1] if row else ''
     if context and outage:
@@ -1036,8 +1040,8 @@ def recall_cached(spool, conversation, query, budget, *, peer=False, outage=Fals
                    f'{minutes} min ago, not refreshed:\n' + context)
     matched = bool(row and (peer or row[0] == query))
     # A cached partial offer stays partial, also when its context no longer fits.
-    partial = INCOMPLETE_LINE.search(context) if matched else None
-    state = {'incomplete': partial.group(1)} if partial else {}
+    partial = row[4] if matched and isinstance(row[4], str) and row[4] else None
+    state = {'incomplete': partial} if partial else {}
     return ({'context': context, 'shown': json.loads(row[2]), **state}
             if matched and len(context.encode('utf-8')) <= budget
             else {'context': '', 'shown': [], **state})
@@ -1640,6 +1644,10 @@ def codex_late(spool, data):
             if not result.get('pending'):
                 if result.get('warning'):
                     print('Memento passive recall is unavailable; continuing without fresh memory context.', file=sys.stderr)
+                if isinstance(result.get('incomplete'), str):
+                    # Consumed even when no notice fit the late budget: never silent.
+                    print('Memento recall incomplete (' + result['incomplete'] + '); memory context may be partial.',
+                          file=sys.stderr)
                 context = '\n'.join(part for part in (result.get('update_notice'), result.get('context')) if part)
                 return ({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': context}}
                         if context else {})

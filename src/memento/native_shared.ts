@@ -285,6 +285,9 @@ export function installNative(api: NativeAPI, Type: typeof SchemaType, harness: 
   function applyRecall(result: RecordValue): void {
     if (typeof result.update_notice === "string" && result.update_notice) console.error(result.update_notice);
     if (result.error) warnRecall(); else if (!result.pending) recallWarned = false;
+    // A partial result is consumed here even when its notice did not fit the context budget.
+    if (typeof result.incomplete === "string" && result.incomplete)
+      console.error(`Memento recall incomplete (${result.incomplete.slice(0, 64)}); memory context may be partial.`);
     if (typeof result.query === "string") query = result.query;
     // Keep complete conditional suggestions together under the bridge budget.
     const source = [typeof result.update_notice === "string" ? result.update_notice : "",

@@ -210,6 +210,50 @@ console.log(JSON.stringify(result));
     assert not list(tmp_path.glob('*.jsonl'))
 
 
+
+@pytest.mark.parametrize('harness', ['pi', 'omp'])
+def test_native_shared_partial_status_without_context_reaches_warning_surface(tmp_path, harness):
+    # Recheck-B #6: a partial result whose context could not keep its notice is consumed by
+    # the adapter as a warning, never delivered as silent healthy-empty recall.
+    import json
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+    node = shutil.which('node')
+    if not node or int(subprocess.check_output([node, '--version'], text=True).lstrip('v').split('.')[0]) < 23:
+        pytest.skip('Requires Node >=23 TypeScript stripping')
+    fake = tmp_path / 'bridge.py'
+    fake.write_text('import json,sys\nrequest=json.load(sys.stdin)\nresult={}\n'
+        + 'if request.get("action")=="recall":\n'
+        + ' result={"context":"","shown":[]}\n'
+        + ' if request["query"].startswith("Partial"): result["incomplete"]="archive_incomplete"\n'
+        + 'print(json.dumps(result))\n')
+    observer = tmp_path / 'partial.mjs'
+    source = Path(bridge.__file__).with_name('native_shared.ts')
+    observer.write_text('import {installNative} from ' + json.dumps(source.as_uri()) + ';\n' + '''
+const handlers=new Map();
+const api={on:(name,fn)=>handlers.set(name,fn),registerFlag:()=>{},getFlag:()=>process.env.MEMENTO_CONFIG,registerTool:()=>{}};
+const Type=new Proxy({},{get:()=>()=>({})});
+installNative(api,Type,process.env.TEST_HARNESS);
+const ctx={cwd:process.cwd(),sessionManager:{getSessionId:()=>"partial-session",getSessionFile:()=>undefined,getEntries:()=>[]}};
+await handlers.get("session_start")({},ctx);
+for (const prompt of ["Healthy empty", "Partial one", "Partial two"]) {
+  await handlers.get("before_agent_start")({prompt,messages:[]},ctx);
+  await handlers.get("context")({messages:[]},ctx);
+}
+await handlers.get("session_shutdown")({},ctx);
+''')
+    environment = {**os.environ, 'MEMENTO_CONFIG': str(tmp_path / 'runner.json'),
+        'MEMENTO_BRIDGE': str(fake), 'MEMENTO_PYTHON': sys.executable, 'TEST_HARNESS': harness}
+    environment.pop('MEMENTO_PROCESSING', None)
+    result = subprocess.run([node, str(observer)], capture_output=True, text=True, cwd=tmp_path,
+                            env=environment, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count('Memento recall incomplete (archive_incomplete)') == 2, result.stderr
+    assert 'unavailable' not in result.stderr
+
 @pytest.mark.parametrize('harness', ['pi', 'omp'])
 def test_native_pending_claim_stops_after_deadline_even_when_children_time_out(tmp_path, harness):
     import json
