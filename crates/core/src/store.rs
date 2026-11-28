@@ -261,13 +261,28 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         raw::register(&db, Arc::new(Mutex::new(Default::default())))?;
-        db.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=2000; BEGIN;")?;
+        // A lock is waited for at most 2 s, and never past the request deadline.
+        let wait = deadline.map_or(std::time::Duration::from_secs(2), |deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_secs(2))
+        });
+        db.busy_timeout(wait)?;
+        db.execute_batch("PRAGMA query_only=ON; BEGIN;")?;
         if let Some(deadline) = deadline {
             db.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
         }
         let interrupted = |error: Error| match &error {
             Error::Storage(e)
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                Error::Unavailable(READ_DEADLINE)
+            }
+            // A lock still held when a wait cut short by the deadline ends is that deadline.
+            Error::Storage(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && deadline.is_some()
+                    && wait < std::time::Duration::from_secs(2) =>
             {
                 Error::Unavailable(READ_DEADLINE)
             }
