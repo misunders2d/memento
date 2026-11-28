@@ -358,7 +358,8 @@ fn gf_cases() -> Vec<Value> {
         let (rows, t) = gf_recall(&f, "did Tamsin Hollow reply", "", None, 5 * SECOND);
         out.push(gf_report(&GoalCase { case: "parked_vs_current_fact", entity: Some(p), connected: vec![fact], forbidden: vec![] }, &rows, &t));
     }
-    // B01: mixed-scope facts. Unscoped (today's bridge) vs scoped requests.
+    // Explicit scope filter (existing request parameter): unscoped (what every agent sends;
+    // OD1 rejected per-client scope binding) vs an explicitly scoped request.
     for (case, scope) in [("mixed_scope_unscoped", None), ("mixed_scope_personal", Some("personal"))] {
         let mut f = Fixture::new();
         let personal = f.add("Weekend hiking gear list", "knowledge", "2026-01-01T00:00:00Z", 0.5, 0.9, "personal");
