@@ -1,6 +1,7 @@
 //! Native, pinned FP32 EmbeddingGemma2 with one foreground and one background lane.
 //! No network access, Python execution, quantization or per-call model loading.
 mod audio;
+mod deadline;
 mod error;
 mod image;
 mod runtime;
@@ -8,6 +9,7 @@ mod text;
 pub mod validation;
 
 pub use audio::{AudioInput, AUDIO_MAX_SAMPLES, AUDIO_SAMPLE_RATE};
+pub use deadline::run_until;
 pub use error::{Error, Result};
 pub use image::ImageInput;
 pub use runtime::{

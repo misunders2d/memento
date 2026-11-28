@@ -4,7 +4,7 @@ use crate::{
 };
 use memmap2::{Mmap, MmapOptions};
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::{builder::GraphOptimizationLevel, RunOptions, Session},
     value::Tensor,
 };
 use sha2::{Digest, Sha256};
@@ -252,7 +252,11 @@ impl SessionSet {
             .commit_from_file(assets.graph_dir.join(format!("{name}.onnx")))?)
     }
     fn text(&mut self, input: TextInput) -> Result<[f32; DIMENSIONS]> {
-        self.run(input, empty_features()?, empty_features()?)
+        self.run(input, empty_features()?, empty_features()?, None)
+    }
+    /// Text inference run with `options`, so a deadline alarm can terminate it.
+    fn text_with(&mut self, input: TextInput, options: &RunOptions) -> Result<[f32; DIMENSIONS]> {
+        self.run(input, empty_features()?, empty_features()?, Some(options))
     }
     fn image(&mut self, image: ImageInput) -> Result<[f32; DIMENSIONS]> {
         let ids = image.text_input();
@@ -266,7 +270,7 @@ impl SessionSet {
         }
         let features = Tensor::from_array(([image.soft_tokens, 512], features.to_vec()))?;
         drop(outputs);
-        self.run(ids, features, empty_features()?)
+        self.run(ids, features, empty_features()?, None)
     }
     fn audio(&mut self, audio: AudioInput) -> Result<[f32; DIMENSIONS]> {
         let ids = audio.text_input();
@@ -280,23 +284,28 @@ impl SessionSet {
         }
         let features = Tensor::from_array(([audio.soft_tokens, 512], features.to_vec()))?;
         drop(outputs);
-        self.run(ids, empty_features()?, features)
+        self.run(ids, empty_features()?, features, None)
     }
     fn run(
         &mut self,
         input: TextInput,
         image: Tensor<f32>,
         audio: Tensor<f32>,
+        options: Option<&RunOptions>,
     ) -> Result<[f32; DIMENSIONS]> {
         if input.input_ids.len() != input.attention_mask.len() {
             return Err(Error::InvalidInput("token/mask lengths differ"));
         }
         let count = input.input_ids.len();
-        let outputs = self.text.run(ort::inputs![
+        let inputs = ort::inputs![
             "input_ids"=>Tensor::from_array(([1,count],input.input_ids))?,
             "attention_mask"=>Tensor::from_array(([1,count],input.attention_mask))?,
             "image_features"=>image,"video_features"=>empty_features()?,"audio_features"=>audio
-        ])?;
+        ];
+        let outputs = match options {
+            Some(options) => self.text.run_with_options(inputs, options)?,
+            None => self.text.run(inputs)?,
+        };
         let (_, values) = outputs["sentence_embedding"].try_extract_tensor::<f32>()?;
         validation::normalize(values)
     }
@@ -439,9 +448,9 @@ impl ForegroundLane {
     ) -> Result<[f32; DIMENSIONS]> {
         self.encode_query_until(text, None, timing)
     }
-    /// Deadline-aware admission: waiting for a busy foreground lane stops at `deadline`
-    /// (`Error::Deadline`), and inference never starts past it (checked after the lane
-    /// and after tokenization). An admitted inference is not interrupted.
+    /// Deadline-aware: waiting for a busy foreground lane stops at `deadline`
+    /// (`Error::Deadline`), inference never starts past it (checked after the lane and
+    /// after tokenization), and an admitted inference is terminated at it (`run_until`).
     pub fn encode_query_until(
         &self,
         text: &str,
@@ -461,9 +470,14 @@ impl ForegroundLane {
             return Err(Error::Deadline);
         }
         let at = std::time::Instant::now();
-        let vector = lane.text(input);
+        let vector = crate::run_until(deadline, |options| lane.text_with(input, options))?;
         timing.inference = at.elapsed();
-        vector
+        match vector {
+            Err(_) if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) => {
+                Err(Error::Deadline)
+            }
+            vector => vector,
+        }
     }
 }
 /// Foreground lane admission: waiting for a busy lane stops at `deadline`, and an

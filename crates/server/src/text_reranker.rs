@@ -4,15 +4,12 @@ use crate::bootstrap::{self, Asset};
 use memento_core::{Error, Result};
 use memento_maintenance::transport::Transport;
 use ort::{
-    session::{RunOptions, Session, builder::GraphOptimizationLevel},
+    session::{Session, builder::GraphOptimizationLevel},
     value::Tensor,
 };
 use std::{
     path::Path,
-    sync::{
-        Arc, Mutex, TryLockError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, TryLockError, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use tokenizers::{
@@ -204,62 +201,44 @@ impl TextReranker {
                 ),
             }
         };
-        let options = Arc::new(RunOptions::new().map_err(|_| unavailable())?);
-        let finished = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let alarm = scope.spawn(|| {
-                while !finished.load(Ordering::Acquire) {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        let _ = options.terminate();
-                        break;
-                    }
-                    std::thread::park_timeout(remaining);
-                }
-            });
-            let result = (|| {
-                let mut scores = Vec::with_capacity(documents.len());
-                for document in documents {
-                    check(deadline)?;
-                    // Publisher Transformers example: unmodified query/document pair,
-                    // add_special_tokens=true, longest_first truncation, batch size one.
-                    let encoded = self
-                        .tokenizer
-                        .encode((query, *document), true)
-                        .map_err(|_| unavailable())?;
-                    check(deadline)?;
-                    let n = encoded.len();
-                    let ids: Vec<i64> = encoded.get_ids().iter().map(|v| i64::from(*v)).collect();
-                    let mask: Vec<i64> = encoded
-                        .get_attention_mask()
-                        .iter()
-                        .map(|v| i64::from(*v))
-                        .collect();
-                    let outputs = session
-                        .run_with_options(
-                            ort::inputs![
-                                "input_ids" => Tensor::from_array(([1, n], ids)).map_err(|_| unavailable())?,
-                                "attention_mask" => Tensor::from_array(([1, n], mask)).map_err(|_| unavailable())?
-                            ],
-                            &*options,
-                        )
-                        .map_err(|_| unavailable())?;
-                    let (shape, values) = outputs["logits"]
-                        .try_extract_tensor::<f32>()
-                        .map_err(|_| unavailable())?;
-                    scores.push(logits(shape.as_ref(), values)?);
-                }
+        let result = memento_embedding::run_until(Some(deadline), |options| {
+            let mut scores = Vec::with_capacity(documents.len());
+            for document in documents {
                 check(deadline)?;
-                Ok(scores)
-            })();
-            finished.store(true, Ordering::Release);
-            alarm.thread().unpark();
-            if alarm.join().is_err() {
-                return Err(unavailable());
+                // Publisher Transformers example: unmodified query/document pair,
+                // add_special_tokens=true, longest_first truncation, batch size one.
+                let encoded = self
+                    .tokenizer
+                    .encode((query, *document), true)
+                    .map_err(|_| unavailable())?;
+                check(deadline)?;
+                let n = encoded.len();
+                let ids: Vec<i64> = encoded.get_ids().iter().map(|v| i64::from(*v)).collect();
+                let mask: Vec<i64> = encoded
+                    .get_attention_mask()
+                    .iter()
+                    .map(|v| i64::from(*v))
+                    .collect();
+                let outputs = session
+                    .run_with_options(
+                        ort::inputs![
+                            "input_ids" => Tensor::from_array(([1, n], ids)).map_err(|_| unavailable())?,
+                            "attention_mask" => Tensor::from_array(([1, n], mask)).map_err(|_| unavailable())?
+                        ],
+                        options,
+                    )
+                    .map_err(|_| unavailable())?;
+                let (shape, values) = outputs["logits"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|_| unavailable())?;
+                scores.push(logits(shape.as_ref(), values)?);
             }
             check(deadline)?;
-            result
+            Ok(scores)
         })
+        .map_err(|_| unavailable())?;
+        check(deadline)?;
+        result
     }
 }
 
@@ -331,21 +310,41 @@ mod tests {
             .iter()
             .map(|v| i64::from(*v))
             .collect();
-        let options = RunOptions::new().unwrap();
-        options.terminate().unwrap();
+        // The shared deadline helper (also used by the query encoder) terminates a real
+        // ORT run whose deadline has passed: it fails instead of running to completion.
         {
             let mut session = scorer.session.lock().unwrap();
-            assert!(
+            let terminated = memento_embedding::run_until(Some(Instant::now()), |options| {
                 session
                     .run_with_options(
                         ort::inputs![
-                            "input_ids" => Tensor::from_array(([1, n], ids)).unwrap(),
-                            "attention_mask" => Tensor::from_array(([1, n], mask)).unwrap()
+                            "input_ids" => Tensor::from_array(([1, n], ids.clone())).unwrap(),
+                            "attention_mask" => Tensor::from_array(([1, n], mask.clone())).unwrap()
                         ],
-                        &options
+                        options,
                     )
                     .is_err()
-            );
+            })
+            .unwrap();
+            assert!(terminated, "an expired deadline must terminate the ORT run");
+            // A future deadline leaves the run alone, and fresh options per call mean the
+            // earlier termination never reaches it.
+            let completed = memento_embedding::run_until(
+                Some(Instant::now() + Duration::from_secs(30)),
+                |options| {
+                    session
+                        .run_with_options(
+                            ort::inputs![
+                                "input_ids" => Tensor::from_array(([1, n], ids)).unwrap(),
+                                "attention_mask" => Tensor::from_array(([1, n], mask)).unwrap()
+                            ],
+                            options,
+                        )
+                        .is_ok()
+                },
+            )
+            .unwrap();
+            assert!(completed, "a run inside its deadline must complete");
         }
         assert!(
             scorer
