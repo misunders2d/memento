@@ -370,7 +370,7 @@ impl Retrieval {
             && !request.automatic
             && request.scope.is_none()
             && Period::of(request)?.is_none();
-        let cut = |archive: bool| {
+        let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
             let value = projection.snapshot_hot_timed(
                 archive,
@@ -397,99 +397,60 @@ impl Retrieval {
                 },
             );
             timings.index(&wait);
-            timings.cut(
-                if archive { "archive" } else { "hot" },
-                at.elapsed(),
-                &wait,
-                value.is_ok(),
-            );
+            timings.cut(label, at.elapsed(), &wait, value.is_ok());
             timings.count(Count::Passes, 1);
             (value, at)
         };
-        let (value, at) = cut(deep);
+        let (value, at) = cut(deep, deadline, if deep { "archive" } else { "hot" });
+        let first = at.elapsed();
         timings.lap(Stage::FirstPass, at);
         timings.pass(if deep { "archive" } else { "hot" });
         let (mut results, need_archive) = value?;
         if need_archive && !deep {
+            // Automatic recall reserves time to re-render its Hot context on a fresh cut if
+            // the archive cut fails: twice the measured first pass, at most half of what is
+            // left. Explicit recall keeps the whole deadline and its failure.
+            let keep_hot = request.automatic && !results.is_empty();
+            let archive_deadline = if keep_hot {
+                let left = deadline.saturating_duration_since(Instant::now());
+                deadline - (2 * first).min(left / 2)
+            } else {
+                deadline
+            };
             // A new cut, acquired cold->hot, prevents mixing a future index with an old snapshot.
             // Hot answers never wait for archive construction unless the existing raw fallback is required.
-            let (value, at) = cut(true);
+            let (value, at) = cut(true, archive_deadline, "archive");
             timings.lap(Stage::ArchivePass, at);
             timings.pass("archive");
             match value {
                 Ok((rows, _)) => results = rows,
-                // Automatic recall keeps the already ranked Hot context when the archive cut
-                // fails, marked incomplete; it never becomes healthy-empty or complete.
-                // Nothing usable from Hot keeps the failure. Explicit recall is unchanged.
-                Err(error) if request.automatic && !results.is_empty() => {
-                    let rows = Self::revalidate(projection.store(), results)?;
-                    if rows.is_empty() {
-                        return Err(error);
+                // OD2: lag beyond the foreground admission stays a distinct failure in either cut.
+                Err(Error::Unavailable(memento_ann::LAGGING)) => {
+                    return Err(Error::Unavailable(memento_ann::LAGGING));
+                }
+                // Automatic recall keeps Hot context when the archive cut fails, marked
+                // incomplete; it never becomes healthy-empty or complete. The kept context is
+                // rendered again on a fresh Hot cut, so a forget, retirement, decision or
+                // revision committed meanwhile is applied by the same renderer and rules.
+                // Nothing usable keeps the archive failure. Explicit recall is unchanged.
+                Err(error) if keep_hot => {
+                    let (fresh, at) = cut(false, deadline, "hot_rerender");
+                    timings.lap(Stage::ArchivePass, at);
+                    match fresh {
+                        Ok((rows, _)) if !rows.is_empty() => {
+                            timings.incomplete(
+                                "archive_incomplete",
+                                crate::recall_timings::failure_class(&error),
+                            );
+                            results = rows;
+                        }
+                        _ => return Err(error),
                     }
-                    timings.incomplete("archive_incomplete", crate::recall_timings::failure_class(&error));
-                    results = rows;
                 }
                 Err(error) => return Err(error),
             }
         }
         Ok(results)
-    }
-    /// Hot rows kept past a failed archive cut are re-read on a fresh authority cut:
-    /// a forget, decision or revision committed meanwhile removes the row or connection.
-    fn revalidate(store: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
-        store.read(|tx| {
-            let db = tx.sql();
-            let forgotten = |id: &str| -> Result<bool> {
-                Ok(db
-                    .query_row("SELECT 1 FROM forgotten_targets WHERE target=?", [id], |_| Ok(()))
-                    .optional()?
-                    .is_some())
-            };
-            let current = |row: &Value| -> Result<bool> {
-                let id = key(row);
-                if id.is_empty() || forgotten(id)? {
-                    return Ok(false);
-                }
-                if row["tier"] == "candidate" {
-                    return Ok(db
-                        .query_row(
-                            &format!("SELECT 1 FROM candidates c WHERE c.id=? AND {}", crate::query_rows::ACTIVE_CANDIDATE),
-                            [id],
-                            |_| Ok(()),
-                        )
-                        .optional()?
-                        .is_some());
-                }
-                match row["version"].as_i64() {
-                    Some(version) => Ok(db
-                        .query_row(
-                            "SELECT max(version) FROM node_versions WHERE id=?",
-                            [id],
-                            |r| r.get::<_, Option<i64>>(0),
-                        )?
-                        == Some(version)),
-                    // Rows without a node version (raw/reference) keep the forget check only.
-                    None => Ok(true),
-                }
-            };
-            let mut kept = Vec::new();
-            for mut row in rows {
-                if !current(&row)? {
-                    continue;
-                }
-                if let Some(connections) = row["connections"].as_array().cloned() {
-                    let mut live = Vec::new();
-                    for c in connections {
-                        if !c["id"].as_str().is_some_and(|id| forgotten(id).unwrap_or(true)) {
-                            live.push(c);
-                        }
-                    }
-                    row["connections"] = json!(live);
-                }
-                kept.push(row);
-            }
-            Ok(kept)
-        })
     }
     #[cfg(test)]
     fn current(
@@ -653,13 +614,13 @@ impl Retrieval {
         let mut clock = Instant::now();
         // Each stage's time is recorded before its error propagates.
         let named = if period.is_some() {
-            Ok(Vec::new())
+            Ok(anchors::Named { early: Vec::new(), late: Vec::new(), parked: None })
         } else {
-            anchors::anchors(db, &request.query, limit, scope)
+            anchors::named(db, &request.query, limit, scope, request.automatic)
         };
         clock = timings.lap(Stage::NameAnchors, clock);
-        let named = named?;
-        timings.count(Count::Named, named.len());
+        let anchors::Named { early: named, late, parked } = named?;
+        timings.count(Count::Named, named.len() + late.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
         let mut keyword_targets = HashSet::new();
         let n = if request.automatic {
@@ -719,7 +680,7 @@ impl Retrieval {
             && period.is_none()
             && !meaningful
             && (request.effort != "deep" || request.automatic)
-            && matches.len() + named.len() < limit;
+            && matches.len() + named.len() + late.len() + usize::from(parked.is_some()) < limit;
         clock = timings.lap(Stage::Validation, clock);
         let fallback = if request.effort == "deep"
             && !request.automatic
@@ -745,6 +706,7 @@ impl Retrieval {
         records.sort_by(order);
         timings.count(Count::Finished, records.len());
         clock = timings.lap(Stage::Finish, clock);
+        let early = named.len();
         let (mut output, facts) = Self::emit_rows(&inputs, records, named, &and_targets, &or_only)?;
         clock = timings.lap(Stage::Rows, clock);
         if period.is_none() {
@@ -762,8 +724,22 @@ impl Retrieval {
             timings.count(Count::PartialAnchors, output.len().saturating_sub(before));
         }
         timings.lap(Stage::PartialAnchors, clock);
+        // Whole-prompt-only names fill only what the baseline offer left: free slots and
+        // the shared two-context budget (exact anchors plus recorded connections).
+        let mut contexts = early
+            + output.iter().filter(|r| r["match"] == "recorded_connection").count();
+        for anchor in late {
+            if contexts >= 2 || output.len() >= limit {
+                break;
+            }
+            if output.iter().any(|r| key(r) == key(&anchor)) {
+                continue;
+            }
+            contexts += 1;
+            output.push(anchor);
+        }
         if request.automatic {
-            cap_parked(db, &mut output)?;
+            cap_parked(db, &mut output, parked, limit)?;
         }
         if request.explain {
             Self::explain_positional(&mut output, archive);
@@ -1708,7 +1684,15 @@ impl Recall for Retrieval {
 /// and only when no current fact or lesson matched; this covers exact and partial name
 /// anchors and rendered connections, not only the semantic parked fallback. Explicit
 /// recall and citation-triggered extraction are unchanged.
-fn cap_parked(db: &rusqlite::Connection, output: &mut Vec<Value>) -> Result<()> {
+/// `held` is the one exact parked anchor set aside before slots were allocated: it is
+/// placed first only when nothing current matched, then the output is cut to `limit`.
+/// An unconfirmed name-match hint (`possibly_same_as`) is not a current connection.
+fn cap_parked(
+    db: &rusqlite::Connection,
+    output: &mut Vec<Value>,
+    held: Option<Value>,
+    limit: usize,
+) -> Result<()> {
     for row in output.iter_mut() {
         if row["category"] == "entity_context" {
             anchors::drop_parked_connections(db, row)?;
@@ -1718,11 +1702,18 @@ fn cap_parked(db: &rusqlite::Connection, output: &mut Vec<Value>) -> Result<()> 
     for row in output.iter() {
         if row["historical"] != true
             && (records::meaningful(db, row)?
-                || row["connections"].as_array().is_some_and(|c| !c.is_empty()))
+                || row["connections"].as_array().is_some_and(|c| {
+                    c.iter().any(|c| c["basis"] != "candidate_entity_match")
+                }))
         {
             current = true;
             break;
         }
+    }
+    if let Some(mut held) = held.filter(|_| !current) {
+        anchors::drop_parked_connections(db, &mut held)?;
+        output.insert(0, held);
+        output.truncate(limit);
     }
     let mut kept = current;
     output.retain_mut(|row| {
@@ -1994,6 +1985,7 @@ mod tests {
     include!("score_memo_tests.rs");
     include!("goal_fixture_tests.rs");
     include!("lexical_eligibility_tests.rs");
+    include!("fix_pass_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

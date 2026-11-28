@@ -82,11 +82,16 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     down.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
     let mut cold_down = crate::AppState::new(down.store.clone()).unwrap();
     cold_down.recall = Some(Arc::new(TimedRecall(down.projection.clone())));
-    let (status, failed) = runtime.block_on(call_status(&cold_down, "GET", &format!("/recall?q={query}&automatic=true&explain=true"), None));
+    // A context length no other test uses identifies this request's line in the shared log.
+    let marker = "zq".repeat(173);
+    let (status, failed) = runtime.block_on(call_status(&cold_down, "GET", &format!("/recall?q={query}&context={marker}&automatic=true&explain=true"), None));
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    let line = LOGGED.lock().unwrap().iter().rev()
+    let line = LOGGED.lock().unwrap().iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|line| line["ok"] == false).expect("failed recall is logged");
+        .filter(|line| line["ok"] == false && line["timings"]["counts"]["context_chars"] == marker.len())
+        .collect::<Vec<_>>();
+    assert_eq!(line.len(), 1, "exactly this request's failed line: {line:?}");
+    let line = &line[0];
     assert_eq!((&line["timings"]["failure"], &line["timings"]["failure_tier"], &line["timings"]["status"]), (&json!("index_unavailable"), &json!("cold"), &json!("failed")), "{failed} {line}");
     assert_eq!(line["timings"]["cuts"][1]["ok"], false);
     // The log line is exactly the response object; no request text reaches it.

@@ -511,33 +511,47 @@ fn j4_kept_hot_rows_are_revalidated_against_forget_and_revision() {
     let mut f = Fixture::new();
     let (p, fact) = gf_person_with_fact(&mut f, "Odile Brack", "Odile Brack keeps the tide tables", "personal");
     let other = f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    // A semantic row the scorer sees (and rejects) inside the Hot cut.
+    f.add("Ferry timetable printed weekly", "knowledge", "2026-01-04T00:00:00Z", 0.5, 0.9, "personal");
     gf_rebuild(&f, false);
-    let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
+    let reject = |documents: &[&str], _: Instant| Ok(vec![-10.; documents.len()]);
+    let (rows, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &reject);
     let rows = rows.unwrap();
     assert_eq!(t["status"], "archive_incomplete", "{t}");
     assert!(rows.iter().any(|r| r["id"] == p.as_str() && gf_connections(r).contains(&fact)));
     assert!(rows.iter().any(|r| r["id"] == other.as_str()));
-    // A forget of one anchor and of the other's connected fact land after the Hot cut.
-    f.store
-        .write(|tx| {
-            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&other])?;
-            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&fact])?;
-            Ok(())
-        })
-        .unwrap();
-    let kept = Retrieval::revalidate(&f.store, rows.clone()).unwrap();
+    // A forget of one anchor and of the other's connected fact land after the Hot cut
+    // pinned its read, before the failed archive cut is handled.
+    let fired = std::cell::Cell::new(false);
+    let score = |documents: &[&str], _: Instant| {
+        if !fired.replace(true) {
+            f.store
+                .write(|tx| {
+                    tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&other])?;
+                    tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&fact])?;
+                    tx.touch_target(&other)?;
+                    tx.touch_target(&fact)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        Ok(vec![-10.; documents.len()])
+    };
+    gf_commit(&f);
+    let (kept, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &score);
+    assert!(fired.get());
+    let kept = kept.unwrap();
+    assert_eq!(t["status"], "archive_incomplete", "{t}");
     assert!(kept.iter().all(|r| r["id"] != other.as_str()));
     let anchor = kept.iter().find(|r| r["id"] == p.as_str()).unwrap();
     assert!(!gf_connections(anchor).contains(&fact));
-    // A newer version of a kept row removes it too.
-    let mut stale = rows[0].clone();
-    stale["version"] = json!(stale["version"].as_i64().unwrap() - 1);
-    assert!(Retrieval::revalidate(&f.store, vec![stale]).unwrap().is_empty());
+    assert!(!anchor["text"].as_str().unwrap().contains("tide tables"), "{anchor}");
     // Explicit (non-automatic) recall keeps today's failure on the same Cold outage.
     let mut vector = [0f32; 768];
     vector[0] = 1.;
     let explicit = RecallRequest { query: "has Odile Brack written".into(), effort: "cheap".into(), limit: 6, ..Default::default() };
-    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+    // Rejecting scorer: the decoy is not admitted, so the archive cut runs and fails.
+    let score = |documents: &[&str], _: Instant| Ok(vec![-10.; documents.len()]);
     let result = Retrieval::passes(&f.projection, &explicit, &vector, Instant::now() + 5 * SECOND, &score, &RecallTimings::default());
     assert!(result.is_err());
 }

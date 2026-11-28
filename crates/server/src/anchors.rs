@@ -49,6 +49,35 @@ pub fn anchors(
 ) -> Result<Vec<Value>> {
     anchors_ordered(db, query, limit, scope, true)
 }
+/// Exact anchors split for slot allocation (review-B #3, #8). `early` are names the
+/// previous lookup could reach (it delivered them first); `late` are names found only by
+/// whole-prompt matching, which fill only slots and context budget the baseline offer
+/// leaves unused. With `defer_parked`, a parked (unverified historical) anchor never
+/// takes the anchor budget: at most one is held back as the automatic fallback.
+pub struct Named {
+    pub early: Vec<Value>,
+    pub late: Vec<Value>,
+    pub parked: Option<Value>,
+}
+pub fn named(
+    db: &Connection,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    defer_parked: bool,
+) -> Result<Named> {
+    let mut named = Named { early: Vec::new(), late: Vec::new(), parked: None };
+    for (early, anchor) in tagged(db, query, limit, scope, true, defer_parked)? {
+        if defer_parked && anchor["historical"] == true {
+            named.parked.get_or_insert(anchor);
+        } else if early {
+            named.early.push(anchor);
+        } else {
+            named.late.push(anchor);
+        }
+    }
+    Ok(named)
+}
 // `early_first: false` only for the measurement that compares delivery without the bound.
 fn anchors_ordered(
     db: &Connection,
@@ -57,6 +86,21 @@ fn anchors_ordered(
     scope: Option<&str>,
     early_first: bool,
 ) -> Result<Vec<Value>> {
+    Ok(tagged(db, query, limit, scope, early_first, false)?
+        .into_iter()
+        .map(|(_, anchor)| anchor)
+        .collect())
+}
+// Rendered anchors in delivery order, each tagged with whether the previous lookup could
+// reach it. A deferred parked anchor never counts toward the budget (at most one is kept).
+fn tagged(
+    db: &Connection,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    early_first: bool,
+    defer_parked: bool,
+) -> Result<Vec<(bool, Value)>> {
     let budget = 2.min(limit);
     if budget == 0 {
         return Ok(Vec::new());
@@ -113,7 +157,8 @@ fn anchors_ordered(
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
     let mut result = Vec::new();
-    for (_, item) in ordered.into_iter().take(budget * 2) {
+    let (mut counted, mut parked) = (0, false);
+    for (early, item) in ordered.into_iter().take(budget * 2 + usize::from(defer_parked)) {
         let same = &spelled[&(
             item["type"].as_str().unwrap().into(),
             identity(item["text"].as_str().unwrap()),
@@ -139,9 +184,17 @@ fn anchors_ordered(
             }
         }
         if let Some(anchor) = anchor {
-            result.push(anchor);
+            if defer_parked && anchor["historical"] == true {
+                if !parked {
+                    parked = true;
+                    result.push((early, anchor));
+                }
+                continue;
+            }
+            counted += 1;
+            result.push((early, anchor));
         }
-        if result.len() == budget {
+        if counted == budget {
             break;
         }
     }

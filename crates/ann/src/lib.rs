@@ -171,6 +171,8 @@ pub struct SnapshotTiming {
 pub struct ColdQuery<'a> {
     guard: Option<MutexGuard<'a, State>>,
     deadline: Instant,
+    /// Set when the query itself fails, so the snapshot attributes the error to Cold.
+    failed: Arc<AtomicBool>,
 }
 impl ColdQuery<'_> {
     pub fn search(
@@ -190,6 +192,9 @@ impl ColdQuery<'_> {
             };
             view.search(Tier::Cold, vector, limit, kind, pool, scope, memory_type)
         };
+        if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
         drop(self);
         result
     }
@@ -858,14 +863,20 @@ impl Projection {
             };
             // The borrowed view is gone; no Hot handle escapes in the owned hits.
             drop(hot_guard);
+            let cold_failed = Arc::new(AtomicBool::new(false));
             let value = finish(
                 tx,
                 owned_hot,
                 ColdQuery {
                     guard: cold_guard,
                     deadline,
+                    failed: cold_failed.clone(),
                 },
-            )?;
+            );
+            if value.is_err() && cold_failed.load(Ordering::Acquire) {
+                timing.failed_tier = Some(Tier::Cold);
+            }
+            let value = value?;
             check(Some(deadline))?;
             Ok(value)
         })

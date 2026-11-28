@@ -1,0 +1,226 @@
+// Review-B fix pass: real-path reproductions over `Retrieval::passes` (the automatic
+// two-cut path the HTTP handler and bridge use). Assertions read what delivery carries:
+// each row's rendered `text`, its citations (ids, edge ids) and the request outcome.
+
+fn fp_edge(f: &Fixture, a: &str, b: &str) -> String {
+    f.store
+        .read(|tx| {
+            Ok(tx.sql().query_row(
+                "SELECT id FROM edge_versions WHERE (src=?1 AND dst=?2) OR (src=?2 AND dst=?1) LIMIT 1",
+                [a, b],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+}
+// Everything a delivered row cites or says, for "never delivered" checks.
+fn fp_delivered(rows: &[Value]) -> String {
+    rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")
+}
+fn fp_automatic(query: &str, limit: usize) -> RecallRequest {
+    RecallRequest { query: query.into(), effort: "cheap".into(), limit, automatic: true, ..Default::default() }
+}
+fn fp_vector() -> [f32; 768] {
+    let mut vector = [0f32; 768];
+    vector[0] = 1.;
+    vector
+}
+
+// #1: a forget and an edge retirement that commit after the Hot cut but before the failed
+// archive cut is handled must not survive in the delivered partial context: not in the
+// rendered sentence, not as a citation.
+#[test]
+fn fix1_partial_context_is_rendered_from_a_fresh_cut_after_forget_and_retirement() {
+    let mut f = Fixture::new();
+    let (p, fact) = gf_person_with_fact(&mut f, "Odile Brack", "Odile Brack keeps the tide tables", "personal");
+    let lease = f.add("Odile Brack signed the dock lease", "knowledge", "2026-01-03T00:00:00Z", 0.5, 0.2, "personal");
+    f.connect(&p, &lease);
+    // A semantic row the scorer rejects: the scorer runs inside the Hot cut.
+    f.add("Ferry timetable printed weekly", "knowledge", "2026-01-04T00:00:00Z", 0.5, 0.9, "personal");
+    gf_commit(&f);
+    gf_rebuild(&f, false); // Cold never built: the archive cut fails.
+    let (fact_edge, lease_edge) = (fp_edge(&f, &p, &fact), fp_edge(&f, &p, &lease));
+    let fired = std::cell::Cell::new(false);
+    let score = |documents: &[&str], _: Instant| {
+        if !fired.replace(true) {
+            // Lands after the Hot cut pinned its read and before the archive cut fails.
+            let preview = f.graph.forget_preview(&fact).unwrap();
+            f.graph
+                .forget(memento_domain::dto::Forget {
+                    command_id: "fp-forget".into(),
+                    actor: "owner".into(),
+                    why: "Synthetic forget during a stalled archive cut".into(),
+                    target: fact.clone(),
+                    token: preview["token"].as_str().unwrap().into(),
+                })
+                .unwrap();
+            f.store
+                .write(|tx| {
+                    tx.sql().execute(
+                        "INSERT INTO edge_versions SELECT id,version+1,'gf-c',src,rel,dst,'inactive' FROM edge_versions WHERE id=? ORDER BY version DESC LIMIT 1",
+                        [&lease_edge],
+                    )?;
+                    tx.touch_target(&lease)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        Ok(vec![-10.; documents.len()])
+    };
+    let (rows, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &score);
+    assert!(fired.get(), "the scorer must run inside the Hot cut");
+    let rows = rows.unwrap();
+    assert_eq!(t["status"], "archive_incomplete", "{t}");
+    let anchor = rows.iter().find(|r| r["id"] == p.as_str()).expect("entity still delivered");
+    let text = anchor["text"].as_str().unwrap();
+    let delivered = fp_delivered(&rows);
+    for gone in ["tide tables", fact.as_str(), fact_edge.as_str(), "dock lease", lease_edge.as_str()] {
+        assert!(!delivered.contains(gone), "{gone:?} delivered after forget/retirement: {text}\n{delivered}");
+    }
+}
+
+// #6 (OD2): Cold lag beyond the 512-event foreground admission stays a distinct lag
+// failure in the archive cut too; it is never turned into a partial success.
+#[test]
+fn fix6_archive_cut_lag_stays_a_distinct_failure() {
+    let mut f = Fixture::new();
+    f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    gf_rebuild(&f, true);
+    f.store
+        .write(|tx| {
+            let seq: i64 = tx.sql().query_row("SELECT max(seq) FROM vector_blobs", [], |r| r.get(0))?;
+            for _ in 0..600 {
+                tx.touch_vector(seq, Tier::Cold)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
+    assert!(rows.is_err(), "archive lag became a partial success: {t}");
+    assert_eq!((t["failure"].as_str(), t["failure_tier"].as_str()), (Some("index_lag"), Some("cold")), "{t}");
+}
+
+// #3: the intended name inside the old 64-term window keeps its connected offer when two
+// better-evidenced unrelated names appear later in the prompt (old path never found them).
+#[test]
+fn fix3_late_unrelated_names_never_evict_the_early_named_offer() {
+    let mut f = Fixture::new();
+    let (p, fact) = gf_person_with_fact(&mut f, "Orla Venn", "Orla Venn maintains the kiln rota", "personal");
+    let mut noise = Vec::new();
+    for name in ["Harrow Mill", "Quist Ferry"] {
+        let id = f.add(name, "organization", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+        f.store
+            .write(|tx| {
+                let episode: String = tx.sql().query_row("SELECT episode_id FROM graph_evidence WHERE target=?", [&id], |r| r.get(0))?;
+                for i in 1..6 {
+                    tx.sql().execute(
+                        "INSERT INTO graph_evidence VALUES(?,1,?,0,?,?)",
+                        params![id, episode, i, &name[..i]],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        noise.push(id);
+    }
+    gf_rebuild(&f, true);
+    let query = format!("What should I tell Orla Venn tomorrow? {} log: Harrow Mill Quist Ferry", gf_filler(70));
+    let (rows, t) = gf_recall(&f, &query, "", None, 5 * SECOND);
+    let report = gf_report(&GoalCase { case: "fix3_late_names", entity: Some(p.clone()), connected: vec![fact], forbidden: noise.clone() }, &rows, &t);
+    assert_eq!((report["entity_hit"].as_bool(), report["connected_hit"].as_u64()), (Some(true), Some(1)), "{report}");
+}
+
+// #3 (slot budget): a late unrelated name must not use the context slot the old path gave
+// a recorded connection of an admitted fact.
+#[test]
+fn fix3_late_name_never_takes_a_recorded_connection_slot() {
+    let mut f = Fixture::new();
+    let (p, _) = gf_person_with_fact(&mut f, "Orla Venn", "Orla Venn maintains the kiln rota", "personal");
+    // An admitted fact connected to a second entity the prompt names (old path: recorded_connection).
+    let project = f.add("Lantern Survey", "project", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    let fact = f.add("Survey drones map the estuary every spring", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.9, "personal");
+    f.connect(&fact, &project);
+    let late = f.add("Harrow Mill", "organization", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    gf_rebuild(&f, true);
+    // "Lantern" alone: the project is reached through the fact's recorded connection,
+    // not as an exact name anchor.
+    let base = "Orla Venn asked about the Lantern drones";
+    let request = |query: &str| {
+        let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+        Retrieval::passes(&f.projection, &fp_automatic(query, 6), &fp_vector(), Instant::now() + 5 * SECOND, &score, &RecallTimings::default()).unwrap()
+    };
+    let without = request(base);
+    let ids = |rows: &[Value]| rows.iter().map(|r| r["id"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+    assert!(ids(&without).contains(&p) && ids(&without).contains(&project), "baseline offer: {without:?}");
+    let with = request(&format!("{base} {} Harrow Mill", gf_filler(70)));
+    for id in ids(&without) {
+        assert!(ids(&with).contains(&id), "late name {late} evicted {id}: {:?}", ids(&with));
+    }
+}
+
+// #8: the parked policy runs before slots are allocated: two parked exact anchors never
+// crowd out an admitted current fact at limit 2.
+#[test]
+fn fix8_parked_anchors_never_take_slots_from_a_current_fact() {
+    let mut f = Fixture::new();
+    for (id, name) in [("gf-park-1", "Tamsin Hollow"), ("gf-park-2", "Ivo Marsh")] {
+        gf_candidate(&mut f, id, "entity", "person", name, (None, None), "personal", true);
+    }
+    let fact = f.add("Archive boxes move to the north shed on Friday", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.9, "personal");
+    gf_rebuild(&f, true);
+    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+    let rows = Retrieval::passes(&f.projection, &fp_automatic("Tamsin Hollow and Ivo Marsh: where do archive boxes go", 2), &fp_vector(), Instant::now() + 5 * SECOND, &score, &RecallTimings::default()).unwrap();
+    assert!(rows.iter().any(|r| r["id"] == fact.as_str()), "current fact lost to parked anchors: {rows:?}");
+    assert_eq!(rows.iter().filter(|r| gf_parked(r)).count(), 0, "{rows:?}");
+}
+
+// #8: an unconfirmed name-match hint is not a current fact; it never suppresses the one
+// labelled parked fallback.
+#[test]
+fn fix8_identity_hint_alone_never_suppresses_the_parked_fallback() {
+    let mut f = Fixture::new();
+    gf_candidate(&mut f, "gf-park-1", "entity", "person", "Tamsin Hollow", (None, None), "personal", true);
+    // A current (unparked) pending candidate whose only connection is a name-match hint
+    // to a durable entry the prompt does not name exactly.
+    gf_candidate(&mut f, "gf-pend-1", "entity", "person", "Ivo Marsh", (None, None), "personal", false);
+    let durable = f.add("Ivo Marshall", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    f.store
+        .write(|tx| {
+            tx.sql().execute(
+                "INSERT INTO candidate_entity_matches VALUES('gf-pend-1',?,1,NULL,1,'fixture','synthetic','2026-01-01T00:00:00Z')",
+                [&durable],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    gf_rebuild(&f, true);
+    let (rows, t) = gf_recall(&f, "Tamsin Hollow and Ivo Marsh", "", None, 5 * SECOND);
+    let rows = rows.unwrap();
+    let hinted = rows.iter().any(|r| r["connections"].as_array().is_some_and(|c| c.iter().any(|c| c["basis"] == "candidate_entity_match")));
+    assert!(hinted, "fixture must deliver the hint-only connection: {rows:?} {t}");
+    let parked: Vec<&Value> = rows.iter().filter(|r| gf_parked(r)).collect();
+    assert_eq!(parked.len(), 1, "hint suppressed the parked fallback: {rows:?}");
+    assert!(parked[0]["text"].as_str().unwrap().starts_with("Unverified historical"));
+}
+
+// #11: an error from the Cold query inside the cut's finish step is attributed to Cold.
+#[test]
+fn fix11_cold_query_error_inside_finish_is_attributed_to_cold() {
+    let mut f = Fixture::new();
+    f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    gf_rebuild(&f, true);
+    let deadline = Instant::now() + 300 * std::time::Duration::from_millis(1);
+    let mut timing = memento_ann::SnapshotTiming::default();
+    let result = f.projection.snapshot_hot_timed(
+        true,
+        deadline,
+        &mut timing,
+        |_, _| Ok(()),
+        |_, (), cold| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            cold.search(&fp_vector(), 4, "episode", memento_ann::Pool::Ordinary, None, None)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(timing.failed_tier, Some(Tier::Cold));
+}
