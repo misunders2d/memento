@@ -788,6 +788,7 @@ impl Retrieval {
     ) -> Result<()> {
         let PassInputs { db, request, scope, limit, period, timings, .. } = *inputs;
         let inputs = PassInputs { deadline: soft, ..*inputs };
+        emit.additive = true;
         if request.automatic && emit.output.len() < limit {
             let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids)?;
             let mut or_extra = or_only.clone();
@@ -1275,6 +1276,7 @@ impl Retrieval {
             grouped,
             suggestions,
             media,
+            additive,
         } = emit;
         for mut row in records {
             if output.len() >= limit {
@@ -1286,7 +1288,7 @@ impl Retrieval {
             // Automatic only: the same framing applied to the complete stored assertion.
             let mut full: Option<String> = None;
             if request.automatic {
-                if !Self::frame_automatic(&mut row, &mut full, output, grouped, suggestions, media) {
+                if !Self::frame_automatic(&mut row, &mut full, output, grouped, suggestions, media, !*additive) {
                     continue;
                 }
             } else if request.effort != "cheap" && row["tier"] == "durable" {
@@ -1361,7 +1363,10 @@ impl Retrieval {
         }
         Ok(())
     }
-    // Automatic framing of one row. False skips it: folded into a duplicate or out of category slots.
+    // Automatic framing of one row. False skips it: folded into a duplicate or out of category
+    // slots. Without `fold` (additive rows) a duplicate of an emitted row is skipped and the
+    // emitted row is left exactly as it was.
+    #[allow(clippy::too_many_arguments)]
     fn frame_automatic(
         row: &mut Value,
         full: &mut Option<String>,
@@ -1369,6 +1374,7 @@ impl Retrieval {
         grouped: &mut BTreeMap<String, String>,
         suggestions: &mut i32,
         media: &mut i32,
+        fold: bool,
     ) -> bool {
         let signature = format!(
             "{}\0{}\0{}\0{}",
@@ -1396,6 +1402,9 @@ impl Retrieval {
             .get(&signature)
             .and_then(|id| output.iter().position(|r| key(r) == id))
         {
+            if !fold {
+                return false;
+            }
             let previous = &mut output[index];
             previous["duplicate_ids"]
                 .as_array_mut()
@@ -1903,6 +1912,8 @@ struct Emitter {
     grouped: BTreeMap<String, String>,
     suggestions: i32,
     media: i32,
+    // Set for the additive phase: rows only fill, never fold into or change an emitted row.
+    additive: bool,
 }
 impl Emitter {
     // Exact full-name/alias T1 anchors keep their existing priority and budget.
@@ -1915,6 +1926,7 @@ impl Emitter {
             grouped: BTreeMap::new(),
             suggestions: 0,
             media: 0,
+            additive: false,
         }
     }
 }
