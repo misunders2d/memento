@@ -803,13 +803,24 @@ impl Retrieval {
         // exempt from passage scoring. Automatic lookup records provenance only.
         let mut and_targets = keyword_targets.clone();
         if request.automatic {
+            // J3: only targets automatic recall can admit fill the all-term top-k.
+            let k = (limit * 4).min(100);
+            let mut kept = HashMap::<String, usize>::new();
             for (kind, target, version) in keyword_ids(
                 tx,
                 &literal(&request.query, false),
-                (limit * 4).min(100),
+                AUTOMATIC_LEXICAL_SCAN.max(k),
                 scope,
                 allowed,
             )? {
+                if kept.get(&kind).is_some_and(|n| *n >= k)
+                    || !current_vectors(tx, &kind, &target, version)?
+                        .iter()
+                        .any(|(_, _, flags)| flags["automatic"] == true)
+                {
+                    continue;
+                }
+                *kept.entry(kind.clone()).or_default() += 1;
                 let hit = SearchHit {
                     seq: 0,
                     target,
@@ -1476,33 +1487,23 @@ impl Retrieval {
         automatic: bool,
         hits: &mut Vec<SearchHit>,
     ) -> Result<()> {
-        for (kind, id, version) in keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)? {
-            let mut statement = tx.sql().prepare(
-                "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
-                b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
-            )?;
-            for row in statement.query_map(params![id, kind, version], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })? {
-                let (seq, bytes, generation) = row?;
-                let blob = F32Blob::from_bytes(bytes)?;
-                let flags = eligibility::payload(
-                    tx.sql(),
-                    &memento_ann::ProjectionRow {
-                        seq,
-                        target: id.clone(),
-                        kind: kind.clone(),
-                        version,
-                        embedding: blob.clone(),
-                        current: true,
-                        generation,
-                    },
-                )?;
-                if flags[if automatic { "automatic" } else { "ordinary" }] != true {
+        // J3: automatic discovery reads past ineligible rows (up to AUTOMATIC_LEXICAL_SCAN
+        // per source, in bm25 order) and keeps the first k eligible targets per source, so
+        // rows it can never admit no longer fill its top-k. Ordinary recall is unchanged.
+        let k = (limit * 4).min(100);
+        let scan = if automatic { AUTOMATIC_LEXICAL_SCAN.max(k) } else { k };
+        let mode = if automatic { "automatic" } else { "ordinary" };
+        let mut kept = HashMap::<String, usize>::new();
+        for (kind, id, version) in keyword_ids(tx, query, scan, scope, allowed)? {
+            if kept.get(&kind).is_some_and(|n| *n >= k) {
+                continue;
+            }
+            let vectors = current_vectors(tx, &kind, &id, version)?;
+            if vectors.iter().any(|(_, _, flags)| flags[mode] == true) {
+                *kept.entry(kind.clone()).or_default() += 1;
+            }
+            for (seq, blob, flags) in vectors {
+                if flags[mode] != true {
                     continue;
                 }
                 let values = blob.values();
@@ -1872,6 +1873,49 @@ fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option
         _ => Ok(None),
     }
 }
+/// Most bm25-ordered lexical rows one automatic source read examines for eligibility
+/// (J3): the existing posting maximum of an ordinary lexical read, so the bound per
+/// request is no larger than an ordinary request already reads.
+const AUTOMATIC_LEXICAL_SCAN: usize = 100;
+/// Current vector rows of one lexical target with their query-independent eligibility flags.
+fn current_vectors(
+    tx: &ReadTxn<'_>,
+    kind: &str,
+    id: &str,
+    version: i64,
+) -> Result<Vec<(i64, F32Blob, Value)>> {
+    let mut statement = tx.sql().prepare_cached(
+        "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
+        b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
+    )?;
+    let rows = statement
+        .query_map(params![id, kind, version], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (seq, bytes, generation) in rows {
+        let blob = F32Blob::from_bytes(bytes)?;
+        let flags = eligibility::payload(
+            tx.sql(),
+            &memento_ann::ProjectionRow {
+                seq,
+                target: id.to_owned(),
+                kind: kind.to_owned(),
+                version,
+                embedding: blob.clone(),
+                current: true,
+                generation,
+            },
+        )?;
+        out.push((seq, blob, flags));
+    }
+    Ok(out)
+}
 fn keyword_ids(
     tx: &ReadTxn<'_>,
     query: &str,
@@ -1949,6 +1993,7 @@ mod tests {
     include!("recall_timing_tests.rs");
     include!("score_memo_tests.rs");
     include!("goal_fixture_tests.rs");
+    include!("lexical_eligibility_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

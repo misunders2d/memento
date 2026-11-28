@@ -108,6 +108,18 @@ fn gf_recall(
     scope: Option<&str>,
     budget: std::time::Duration,
 ) -> (Result<Vec<Value>>, Value) {
+    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+    gf_recall_scored(f, query, context, scope, budget, &score)
+}
+// `gf_recall` with a caller-supplied passage scorer.
+fn gf_recall_scored(
+    f: &Fixture,
+    query: &str,
+    context: &str,
+    scope: Option<&str>,
+    budget: std::time::Duration,
+    score: &TextScore<'_>,
+) -> (Result<Vec<Value>>, Value) {
     let mut vector = [0f32; 768];
     vector[0] = 1.;
     let request = RecallRequest {
@@ -119,10 +131,9 @@ fn gf_recall(
         scope: scope.map(str::to_owned),
         ..Default::default()
     };
-    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
     let timings = RecallTimings::default();
     let started = Instant::now();
-    let rows = Retrieval::passes(&f.projection, &request, &vector, started + budget, &score, &timings);
+    let rows = Retrieval::passes(&f.projection, &request, &vector, started + budget, score, &timings);
     let value = timings.json_outcome(&request, started.elapsed(), rows.as_ref().err());
     (rows, value)
 }
@@ -394,6 +405,24 @@ fn gf_cases() -> Vec<Value> {
         let (rows, t) = gf_recall(&f, "What should I tell Orla Venn tomorrow?", "", None, 5 * SECOND);
         out.push(gf_report(&GoalCase { case: "lag_over_512", entity: Some(p), connected: vec![fact], forbidden: vec![] }, &rows, &t));
     }
+    // J3: a lexically matching fact outside the ANN top-n, behind more ineligible
+    // (relation-shaped) rows than the lexical top-k; the scorer rejects the ANN rows.
+    {
+        let mut f = Fixture::new();
+        for i in 0..125 {
+            f.add(&format!("Unrelated harbour note number {i} about tides"), "knowledge", "2026-01-01T00:00:00Z", 0.5, 0.95, "personal");
+        }
+        for i in 0..40 {
+            f.add(&format!("Kiln is related to Barn {i}"), "knowledge", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
+        }
+        let fact = f.add("The kiln firing schedule is pinned inside the barn ledger beside the seed trays", "knowledge", "2026-01-01T00:00:00Z", 0.5, 0.7, "personal");
+        gf_rebuild(&f, true);
+        let score = |documents: &[&str], _: Instant| {
+            Ok(documents.iter().map(|d| if d.starts_with("Unrelated") { -10. } else { 5. }).collect())
+        };
+        let (rows, t) = gf_recall_scored(&f, "kiln", "", None, 5 * SECOND, &score);
+        out.push(gf_report(&GoalCase { case: "lexical_behind_ineligible", entity: None, connected: vec![fact], forbidden: vec![] }, &rows, &t));
+    }
     out
 }
 fn gf_case<'a>(reports: &'a [Value], case: &str) -> &'a Value {
@@ -446,6 +475,9 @@ fn goal_fixture_report() {
     }
     let r = gf_case(&reports, "parked_one");
     assert_eq!(r["entity_hit"], true, "{r}");
+    // J3: a lexical match hidden behind ineligible rows past the top-k is delivered.
+    let r = gf_case(&reports, "lexical_behind_ineligible");
+    assert_eq!((r["ok"].as_bool(), r["status"].as_str(), r["connected_hit"].as_u64()), (Some(true), Some("complete"), Some(1)), "{r}");
     let r = gf_case(&reports, "parked_vs_current_fact");
     assert_eq!(
         (r["parked_delivered"].as_u64(), r["entity_hit"].as_bool(), r["connected_hit"].as_u64()),
