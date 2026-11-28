@@ -672,14 +672,18 @@ async fn health_serving(State(state): State<AppState>) -> std::result::Result<Js
         if let Some(message) = services.startup_error.lock().ok().and_then(|e| *e) {
             return Err(Error::Unavailable(message).into());
         }
-        if services.stopped_thread() {
+        if services.stopped_serving_thread() {
             return Err(Error::Unavailable("Background service stopped; restart required").into());
         }
         indexing_failed = services.index_error.load(std::sync::atomic::Ordering::Acquire);
+        // Cold (Drive archival) faults are reported here, never as a serving failure.
+        let status = services.cold_status();
         drive = json!({
             "connected":services.cold().is_some(),
             "reauthorization_required":services.reauthorization.load(std::sync::atomic::Ordering::Acquire),
-            "archive_incomplete":services.cold_status()?.is_some_and(|s| !s["last_error"].is_null())
+            "archive_incomplete":status.as_ref().map_or(true, |s| s.as_ref().is_some_and(|s| !s["last_error"].is_null())),
+            "cold_worker_stopped":services.stopped_cold_worker(),
+            "cold_status_unavailable":status.is_err()
         });
     }
     let mut result = json!({"status":"ok","processing":"host_runner","indexing_failed":indexing_failed,"drive":drive});

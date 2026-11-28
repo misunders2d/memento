@@ -296,3 +296,76 @@ fn serving_health_is_split_from_drive_and_keeps_existing_probe() {
         assert_eq!(request(state.clone(), "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
     });
 }
+
+// Review-B #10: a Drive stand-in whose upload panics ends the real Cold worker thread.
+struct PanickingCold(memento_maintenance::binding::PublicBinding);
+impl memento_maintenance::cold::ColdStore for PanickingCold {
+    fn binding(&self) -> &memento_maintenance::binding::PublicBinding {
+        &self.0
+    }
+    fn upload(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+        _: &str,
+        _: &Value,
+        _: &mut dyn FnMut(Value) -> Result<()>,
+    ) -> Result<memento_maintenance::cold::ColdObject> {
+        panic!("synthetic cold upload panic")
+    }
+    fn download(&self, _: &str, _: &std::path::Path, _: &str, _: u64) -> Result<()> {
+        Err(Error::Unavailable("synthetic cold store"))
+    }
+    fn list_backups(&self) -> Result<Vec<memento_maintenance::cold::RemoteBackup>> {
+        Ok(vec![])
+    }
+}
+
+// Review-B #10: a Cold-only fault (the real Cold worker thread ended by a panic) leaves
+// serving health up and reports the fault under Drive; `/health` keeps failing as before.
+#[test]
+fn cold_worker_fault_alone_never_fails_serving_health() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = memento_core::Store::open(&data).unwrap();
+        let mut content: &[u8] = b"synthetic cold-bound original";
+        let info = store.blobs().put(&mut content, 64).unwrap();
+        store.write(|tx| { tx.register_blob(&info, "image/png")?; Ok(()) }).unwrap();
+        let backend = Arc::new(PanickingCold(memento_maintenance::binding::PublicBinding {
+            client_id: "synthetic".into(),
+            account: "owner@example.test".into(),
+            folder_id: "synthetic_folder".into(),
+        }));
+        let manager = memento_maintenance::cold::ColdManager::new(store.clone(), backend).unwrap();
+        let cold = memento_maintenance::cold_runtime::ColdRuntime::new(
+            manager,
+            memento_maintenance::cold_runtime::ColdPolicy { after_days: 1, min_bytes: 1, ..Default::default() },
+        )
+        .unwrap();
+        let mut state = AppState::new(store).unwrap();
+        state.recall = Some(Arc::new(StubRecall));
+        let services = Arc::new(crate::runtime::Services::idle());
+        services.install_cold_runtime_for_test(cold.clone());
+        state.services = Some(services.clone());
+        cold.start().unwrap();
+        let began = Instant::now();
+        while !cold.stopped() {
+            assert!(began.elapsed() < Duration::from_secs(10), "cold worker did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(request(state.clone(), "/health").await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let serving = request(state.clone(), "/health/serving").await;
+        assert_eq!(serving.0, StatusCode::OK, "{}", serving.1);
+        assert_eq!(serving.1["drive"]["cold_worker_stopped"], true, "{}", serving.1);
+        assert_eq!(request(state.clone(), "/recall?q=fixture").await.0, StatusCode::OK);
+    });
+}

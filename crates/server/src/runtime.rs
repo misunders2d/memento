@@ -122,6 +122,10 @@ impl Services {
     pub fn projection(&self) -> Option<Arc<Projection>> {
         self.projection.read().ok().and_then(|v| v.clone())
     }
+    #[cfg(test)]
+    pub fn install_cold_runtime_for_test(&self, runtime: Arc<ColdRuntime>) {
+        *self.cold_runtime.lock().unwrap() = Some(runtime);
+    }
     pub fn cold_status(&self) -> Result<Option<Value>> {
         self.cold_runtime
             .lock()
@@ -137,6 +141,10 @@ impl Services {
     /// A registered background thread or the job worker ended before shutdown, usually by panic.
     /// Health stays unhealthy until restart; nothing clears it.
     pub fn stopped_thread(&self) -> bool {
+        self.stopped_serving_thread() || self.stopped_cold_worker()
+    }
+    /// A registered background thread or the job worker ended: serving itself is affected.
+    pub fn stopped_serving_thread(&self) -> bool {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
@@ -148,10 +156,14 @@ impl Services {
             .worker
             .lock()
             .map_or(true, |worker| worker.as_ref().is_some_and(Worker::stopped));
-        let cold = self.cold_runtime.lock().map_or(true, |cold| {
-            cold.as_ref().is_some_and(|cold| cold.stopped())
-        });
-        thread || worker || cold
+        thread || worker
+    }
+    /// The Cold (Drive archival) worker ended; capture, recall and processing still serve.
+    pub fn stopped_cold_worker(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self.cold_runtime.lock().map_or(true, |cold| {
+                cold.as_ref().is_some_and(|cold| cold.stopped())
+            })
     }
     pub fn close(&self) {
         self.request_stop();
