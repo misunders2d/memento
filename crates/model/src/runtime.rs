@@ -205,24 +205,31 @@ pub fn initialize_runtime(path: &Path) -> Result<()> {
 // Rust drops fields in declaration order. All sessions are destroyed before
 // their last Arc<Assets>, including on load failure. No ORT values are exposed
 // by this module, so no borrowed-weight tensor can outlive its owning SessionSet.
+// J7: the foreground set loads only the text session (query encoding never uses media
+// encoders); the background set keeps all three, so media stays background-only.
 struct SessionSet {
     text: Session,
-    vision: Session,
-    audio: Session,
+    vision: Option<Session>,
+    audio: Option<Session>,
     _assets: Arc<Assets>,
 }
 
 impl SessionSet {
-    fn load(assets: Arc<Assets>, text_threads: usize) -> Result<Self> {
+    fn load(assets: Arc<Assets>, text_threads: usize, media: bool) -> Result<Self> {
         let text = Self::session(&assets, 0, text_threads)?;
-        let vision = Self::session(&assets, 1, 1)?;
-        let audio = Self::session(&assets, 2, 1)?;
+        let vision = media.then(|| Self::session(&assets, 1, 1)).transpose()?;
+        let audio = media.then(|| Self::session(&assets, 2, 1)).transpose()?;
         Ok(Self {
             text,
             vision,
             audio,
             _assets: assets,
         })
+    }
+    fn media(session: &mut Option<Session>) -> Result<&mut Session> {
+        session
+            .as_mut()
+            .ok_or(Error::InvalidInput("media encoding runs on the background lane only"))
     }
     fn session(assets: &Assets, index: usize, threads: usize) -> Result<Session> {
         let name = GRAPH_FILES[index].0;
@@ -260,7 +267,7 @@ impl SessionSet {
     }
     fn image(&mut self, image: ImageInput) -> Result<[f32; DIMENSIONS]> {
         let ids = image.text_input();
-        let outputs = self.vision.run(ort::inputs![
+        let outputs = Self::media(&mut self.vision)?.run(ort::inputs![
             "pixel_values"=>Tensor::from_array(([1,image.max_patches,768],image.pixels))?,
             "pixel_position_ids"=>Tensor::from_array(([1,image.max_patches,2],image.position_ids))?
         ])?;
@@ -274,7 +281,7 @@ impl SessionSet {
     }
     fn audio(&mut self, audio: AudioInput) -> Result<[f32; DIMENSIONS]> {
         let ids = audio.text_input();
-        let outputs = self.audio.run(ort::inputs![
+        let outputs = Self::media(&mut self.audio)?.run(ort::inputs![
             "input_features"=>Tensor::from_array(([1,audio.frames,128],audio.features))?,
             "input_features_mask"=>Tensor::from_array(([1,audio.frames],audio.frame_mask))?
         ])?;
@@ -345,7 +352,7 @@ impl EmbeddingModel {
             .unwrap_or_else(|| config.model_dir.join("tokenizer.json"));
         let preprocessor = Preprocessor::load(&tokenizer)?;
         let assets = Arc::new(Assets::load(&config)?);
-        let foreground = Mutex::new(SessionSet::load(assets.clone(), 1)?);
+        let foreground = Mutex::new(SessionSet::load(assets.clone(), 1, false)?);
         // ORT creates each session's intra-op pool threads on the loading
         // thread, and Linux threads inherit that thread's niceness. Loading the
         // background set on a niced thread keeps indexing below interactive work.
@@ -358,7 +365,7 @@ impl EmbeddingModel {
                     unsafe {
                         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                     }
-                    SessionSet::load(assets, threads)
+                    SessionSet::load(assets, threads, true)
                 })?
                 .join()
                 .map_err(|_| Error::InvalidAssets("background session load panicked".into()))?
