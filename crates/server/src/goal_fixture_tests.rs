@@ -92,6 +92,8 @@ fn gf_candidate(
         .unwrap();
 }
 fn gf_rebuild(f: &Fixture, cold: bool) {
+    // The service builds the whole-prompt name index at startup; the fixture does the same.
+    crate::name_index::build_now(&f.store);
     f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
     if cold {
         f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
@@ -131,11 +133,59 @@ fn gf_recall_scored(
         scope: scope.map(str::to_owned),
         ..Default::default()
     };
+    // Differential layer (fix pass 2): the same request with the additive phase off first.
+    let legacy = GF_DIFF.with(std::cell::Cell::get).then(|| {
+        ADDITIVE_OFF.with(|off| off.set(true));
+        let timings = RecallTimings::default();
+        let started = Instant::now();
+        let rows = Retrieval::passes(&f.projection, &request, &vector, started + budget, score, &timings);
+        ADDITIVE_OFF.with(|off| off.set(false));
+        let value = timings.json_outcome(&request, started.elapsed(), rows.as_ref().err());
+        (rows, value)
+    });
     let timings = RecallTimings::default();
     let started = Instant::now();
     let rows = Retrieval::passes(&f.projection, &request, &vector, started + budget, score, &timings);
     let value = timings.json_outcome(&request, started.elapsed(), rows.as_ref().err());
+    if let Some((old, old_t)) = legacy {
+        let reach = |rows: &Result<Vec<Value>>| -> std::collections::BTreeSet<String> {
+            rows.as_ref().map_or_else(|_| Default::default(), |rows| rows.iter().flat_map(|r| {
+                let mut v = gf_connections(r);
+                v.extend(r["id"].as_str().map(str::to_owned));
+                v
+            }).collect())
+        };
+        let (was, now) = (reach(&old), reach(&rows));
+        GF_DIFF_LOG.with(|log| log.borrow_mut().push(json!({
+            "query_chars": query.chars().count(),
+            "legacy_status": old_t["status"], "status": value["status"],
+            "lost": was.difference(&now).collect::<Vec<_>>(),
+            "added": now.difference(&was).count(),
+        })));
+    }
     (rows, value)
+}
+thread_local! {
+    static GF_DIFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GF_DIFF_LOG: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+// Every goal-fixture request run twice, additive phase off (main's selection) then on: the
+// delivered offer (rows and cited connections) and status may only grow.
+#[test]
+fn goal_fixture_differential_additive_never_loses_a_legacy_offer() {
+    GF_DIFF.with(|d| d.set(true));
+    let reports = gf_cases();
+    GF_DIFF.with(|d| d.set(false));
+    let log = GF_DIFF_LOG.with(|log| log.take());
+    assert_eq!(log.len(), reports.len(), "one pair per case");
+    let mut added = 0;
+    for (report, pair) in reports.iter().zip(&log) {
+        println!("GF_DIFF {} {pair}", report["case"]);
+        assert!(pair["lost"].as_array().unwrap().is_empty(), "{} lost a legacy offer: {pair}", report["case"]);
+        assert_eq!(pair["legacy_status"], pair["status"], "{} status changed: {pair}", report["case"]);
+        added += pair["added"].as_u64().unwrap();
+    }
+    assert!(added > 0, "the additive layer must contribute on the past-token-64 and J3 cases");
 }
 fn gf_connections(row: &Value) -> Vec<String> {
     row["connections"]

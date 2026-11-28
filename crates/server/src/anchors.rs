@@ -41,74 +41,122 @@ fn identity(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+/// Main's exact-name anchors (the lookup before J2), unchanged.
 pub fn anchors(
     db: &Connection,
     query: &str,
     limit: usize,
     scope: Option<&str>,
 ) -> Result<Vec<Value>> {
-    anchors_ordered(db, query, limit, scope, true)
+    Ok(legacy(db, query, limit, scope, false)?.anchors)
 }
-/// Exact anchors split for slot allocation (review-B #3, #8). `early` are names the
-/// previous lookup could reach (it delivered them first); `late` are names found only by
-/// whole-prompt matching, which fill only slots and context budget the baseline offer
-/// leaves unused. With `defer_parked`, a parked (unverified historical) anchor never
-/// takes the anchor budget: at most one is held back as the automatic fallback.
-pub struct Named {
-    pub early: Vec<Value>,
-    pub late: Vec<Value>,
+/// Main's exact-name selection, kept exactly (recheck-B #1): the first 64 distinct request
+/// tokens, each source's bm25 top 64, the same ordering, budget and rendering. Whole-prompt
+/// names never change it; they are offered afterwards by [`fill`], into what it left.
+/// `found` is every row that lookup matched; `gate` is how many anchors main rendered, the
+/// count its archive admission decision uses. With `defer_parked` (automatic, J11) a parked
+/// anchor never takes the anchor budget: at most one is held back as the fallback.
+#[derive(Default)]
+pub struct Legacy {
+    pub anchors: Vec<Value>,
     pub parked: Option<Value>,
+    pub gate: usize,
+    pub found: BTreeMap<String, Value>,
 }
-pub fn named(
+pub fn legacy(
     db: &Connection,
     query: &str,
     limit: usize,
     scope: Option<&str>,
     defer_parked: bool,
-) -> Result<Named> {
-    let mut named = Named { early: Vec::new(), late: Vec::new(), parked: None };
-    for (early, anchor) in tagged(db, query, limit, scope, true, defer_parked)? {
-        if defer_parked && anchor["historical"] == true {
-            named.parked.get_or_insert(anchor);
-        } else if early {
-            named.early.push(anchor);
-        } else {
-            named.late.push(anchor);
-        }
-    }
-    Ok(named)
-}
-// `early_first: false` only for the measurement that compares delivery without the bound.
-fn anchors_ordered(
-    db: &Connection,
-    query: &str,
-    limit: usize,
-    scope: Option<&str>,
-    early_first: bool,
-) -> Result<Vec<Value>> {
-    Ok(tagged(db, query, limit, scope, early_first, false)?
-        .into_iter()
-        .map(|(_, anchor)| anchor)
-        .collect())
-}
-// Rendered anchors in delivery order, each tagged with whether the previous lookup could
-// reach it. A deferred parked anchor never counts toward the budget (at most one is kept).
-fn tagged(
-    db: &Connection,
-    query: &str,
-    limit: usize,
-    scope: Option<&str>,
-    early_first: bool,
-    defer_parked: bool,
-) -> Result<Vec<(bool, Value)>> {
+) -> Result<Legacy> {
+    let mut out = Legacy::default();
     let budget = 2.min(limit);
     if budget == 0 {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     let request = tokens(query);
     let found = exact(db, &request, scope)?;
+    out.found = found.clone();
+    let spelled = spellings(found.values());
+    let mut ordered = found.into_values().collect::<Vec<_>>();
+    ordered.sort_by(anchor_order);
+    let mut counted = 0;
+    for (i, item) in ordered
+        .into_iter()
+        .enumerate()
+        .take(budget * 2 + usize::from(defer_parked))
+    {
+        if let Some(anchor) = render(db, &item, scope, &spelled, false)? {
+            // Main renders at most `budget` anchors among its first `budget * 2` rows.
+            if i < budget * 2 && out.gate < budget {
+                out.gate += 1;
+            }
+            if defer_parked && anchor["historical"] == true {
+                out.parked.get_or_insert(anchor);
+                continue;
+            }
+            counted += 1;
+            out.anchors.push(anchor);
+        }
+        if counted == budget {
+            break;
+        }
+    }
+    Ok(out)
+}
+/// Name offers for the additive phase (J2): exact names the whole prompt contains that main's
+/// selection did not deliver (found only past its token/bm25 window, or left over its
+/// budget), in main's anchor order and rendering, at most `want`. Parked entries are never
+/// offered here (J11 holds at most one, chosen by the main selection). The whole-prompt
+/// index is used only when ready; its state is returned for coverage reporting.
+pub fn fill(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    legacy_found: &BTreeMap<String, Value>,
+    skip: &HashSet<String>,
+    want: usize,
+    until: std::time::Instant,
+) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
+    let request = tokens(query);
+    let lookup = crate::name_index::lookup(db, &request, until)?;
+    let mut found = BTreeMap::<String, (Value, bool)>::new();
+    if let crate::name_index::Lookup::Ready(proposed) = &lookup {
+        for (id, row) in resolve(db, &request, scope, proposed)? {
+            found.insert(id, (row, true));
+        }
+    }
+    // Main's own rows keep their spelling and alias label.
+    for (id, row) in legacy_found {
+        found.insert(id.clone(), (row.clone(), false));
+    }
+    let spelled = spellings(found.values().map(|(row, _)| row));
+    let mut ordered = found
+        .into_iter()
+        .filter(|(id, _)| !skip.contains(id))
+        .map(|(_, item)| item)
+        .collect::<Vec<_>>();
+    ordered.sort_by(|a, b| anchor_order(&a.0, &b.0));
+    let mut out = Vec::new();
+    for (item, light) in ordered {
+        if out.len() >= want {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return Err(Error::Unavailable(memento_core::store::READ_DEADLINE));
+        }
+        if let Some(anchor) = render(db, &item, scope, &spelled, light)? {
+            if anchor["historical"] != true {
+                out.push(anchor);
+            }
+        }
+    }
+    Ok((out, lookup))
+}
+fn spellings<'a>(rows: impl Iterator<Item = &'a Value>) -> BTreeMap<(String, String), Vec<String>> {
     let mut spelled: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for row in found.values() {
+    for row in rows {
         spelled
             .entry((
                 row["type"].as_str().unwrap().into(),
@@ -117,108 +165,144 @@ fn tagged(
             .or_default()
             .push(row["id"].as_str().unwrap().into());
     }
-    // Delivery bound for whole-prompt matching (J2 follow-up): a name the previous lookup
-    // could reach (a token among the first 64 distinct prompt tokens) keeps priority, so
-    // names contained later in a long pasted log or code never displace it; later names
-    // still fill any remaining slot. Finding stays whole-prompt; this orders delivery only.
-    let mut seen = HashSet::new();
-    let window = request
-        .iter()
-        .filter(|t| seen.insert(t.as_str()))
-        .take(64)
-        .collect::<HashSet<_>>();
-    let early = |row: &Value| {
-        early_first
-            && tokens(row["alias"].as_str().unwrap_or(row["text"].as_str().unwrap_or("")))
-                .iter()
-                .any(|t| window.contains(&t))
-    };
-    // Priority computed once per row, not per comparison.
-    let mut ordered = found.into_values().map(|row| (early(&row), row)).collect::<Vec<_>>();
-    ordered.sort_by(|(early_a, a), (early_b, b)| {
-        let durable_a = a["tier"] == "durable";
-        let durable_b = b["tier"] == "durable";
-        early_b
-            .cmp(early_a)
-            .then_with(|| durable_b.cmp(&durable_a))
-            .then_with(|| {
-                if durable_a {
-                    b["evidence_count"]
-                        .as_i64()
-                        .unwrap_or(0)
-                        .cmp(&a["evidence_count"].as_i64().unwrap_or(0))
-                } else {
-                    b["source_at"]
-                        .as_f64()
-                        .unwrap_or(f64::NEG_INFINITY)
-                        .total_cmp(&a["source_at"].as_f64().unwrap_or(f64::NEG_INFINITY))
-                }
-            })
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-    });
-    let mut result = Vec::new();
-    let (mut counted, mut parked) = (0, false);
-    for (early, item) in ordered.into_iter().take(budget * 2 + usize::from(defer_parked)) {
-        let same = &spelled[&(
-            item["type"].as_str().unwrap().into(),
-            identity(item["text"].as_str().unwrap()),
-        )];
-        let mut anchor = if item["tier"] == "durable" {
-            durable(db, &summary(db, &item)?, scope)?
+    spelled
+}
+// Main's anchor order: durable first, then evidence count (durable) or latest source time
+// (pending), then id.
+fn anchor_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let durable_a = a["tier"] == "durable";
+    let durable_b = b["tier"] == "durable";
+    durable_b
+        .cmp(&durable_a)
+        .then_with(|| {
+            if durable_a {
+                b["evidence_count"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["evidence_count"].as_i64().unwrap_or(0))
+            } else {
+                b["source_at"]
+                    .as_f64()
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&a["source_at"].as_f64().unwrap_or(f64::NEG_INFINITY))
+            }
+        })
+        .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+}
+// Main's rendering of one found row; `light` rows (whole-prompt index) load the full
+// durable summary first.
+fn render(
+    db: &Connection,
+    item: &Value,
+    scope: Option<&str>,
+    spelled: &BTreeMap<(String, String), Vec<String>>,
+    light: bool,
+) -> Result<Option<Value>> {
+    let same = &spelled[&(
+        item["type"].as_str().unwrap().into(),
+        identity(item["text"].as_str().unwrap()),
+    )];
+    let mut anchor = if item["tier"] == "durable" {
+        if light {
+            durable(db, &summary(db, item)?, scope)?
         } else {
-            pending(db, &item, scope)?
-        };
-        if let Some(ref mut anchor) = anchor {
-            if same.len() > 1 {
-                anchor["same_name_count"] = json!(same.len());
-                anchor["same_name_ids"] = json!(
-                    same.iter()
-                        .filter(|id| Some(id.as_str()) != anchor["id"].as_str())
-                        .collect::<Vec<_>>()
-                );
-                anchor["text"] = json!(format!(
-                    "One of {} separate entries spelled alike; not merged. {}",
-                    same.len(),
-                    anchor["text"].as_str().unwrap()
-                ));
-            }
+            durable(db, item, scope)?
         }
-        if let Some(anchor) = anchor {
-            if defer_parked && anchor["historical"] == true {
-                if !parked {
-                    parked = true;
-                    result.push((early, anchor));
-                }
-                continue;
-            }
-            counted += 1;
-            result.push((early, anchor));
-        }
-        if counted == budget {
-            break;
+    } else {
+        pending(db, item, scope)?
+    };
+    if let Some(ref mut anchor) = anchor {
+        if same.len() > 1 {
+            anchor["same_name_count"] = json!(same.len());
+            anchor["same_name_ids"] = json!(
+                same.iter()
+                    .filter(|id| Some(id.as_str()) != anchor["id"].as_str())
+                    .collect::<Vec<_>>()
+            );
+            anchor["text"] = json!(format!(
+                "One of {} separate entries spelled alike; not merged. {}",
+                same.len(),
+                anchor["text"].as_str().unwrap()
+            ));
         }
     }
-    Ok(result)
+    Ok(anchor)
 }
-/// Whole-name rows by id over the whole prompt (J2): the phrase index proposes every
-/// source row whose name is a contiguous token window of the request, with no token
-/// cap and no ranking before containment; each proposal is then re-read on this cut
-/// under the live visibility, version, merge, forget and scope rules. Node names win
-/// over aliases, aliases over candidates, for the same id.
+/// Whole-name rows by id; the first index to find an id keeps it. Each index
+/// ranks its top 64 by bm25 then id, and only kept rows load summary columns.
 fn exact(
     db: &Connection,
     request: &[String],
     scope: Option<&str>,
 ) -> Result<BTreeMap<String, Value>> {
-    if request.is_empty() {
-        return Ok(BTreeMap::new());
+    let mut found = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let terms = request
+        .iter()
+        .filter(|t| seen.insert((*t).clone()))
+        .take(64)
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        return Ok(found);
     }
-    let proposed = match crate::name_index::lookup(db, request)? {
-        Some(proposed) => proposed,
-        // The startup build is not ready: the previous bounded lookup proposes.
-        None => bounded(db, request, scope)?,
-    };
-    resolve(db, request, scope, &proposed)
+    let matched = terms
+        .into_iter()
+        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
+    let visible = format!(
+        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {entity} AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
+        visible_sql("n.id")
+    );
+    let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
+    let node = format!(
+        "SELECT {},{count},?3 AS alias,'durable' AS tier FROM node_versions n WHERE n.id=?1 AND n.version=?2",
+        records::NODE_SUMMARY
+    );
+    let missing = || Error::Unavailable("Entity name row is unavailable");
+    for row in rows(
+        db,
+        &format!(
+            "SELECT n.id,n.version,substr(n.text,1,240) AS text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {visible} ORDER BY bm25(node_fts),n.id LIMIT 64"
+        ),
+        params![matched, scope],
+    )? {
+        let id = row["id"].as_str().unwrap();
+        if contained(row["text"].as_str().unwrap_or(""), request) && !found.contains_key(id) {
+            let full = one(
+                db,
+                &node,
+                params![id, row["version"].as_i64(), None::<&str>],
+            )?;
+            found.insert(id.to_owned(), full.ok_or_else(missing)?);
+        }
+    }
+    let aliases = format!(
+        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
+    );
+    for row in rows(db, &aliases, params![matched, scope])? {
+        let (id, alias) = (row["id"].as_str().unwrap(), row["alias"].as_str());
+        if contained(alias.unwrap_or(""), request) && !found.contains_key(id) {
+            let full = one(db, &node, params![id, row["version"].as_i64(), alias])?;
+            found.insert(id.to_owned(), full.ok_or_else(missing)?);
+        }
+    }
+    let candidate = "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.id=?1";
+    for row in rows(
+        db,
+        &format!(
+            "SELECT c.id,c.text FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
+        ),
+        params![matched, scope],
+    )? {
+        let id = row["id"].as_str().unwrap();
+        if contained(row["text"].as_str().unwrap_or(""), request) && !found.contains_key(id) {
+            let full = one(db, candidate, [id])?;
+            found.insert(id.to_owned(), full.ok_or_else(missing)?);
+        }
+    }
+    Ok(found)
 }
 fn visible_node() -> String {
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
@@ -226,38 +310,6 @@ fn visible_node() -> String {
         "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {entity} AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
         visible_sql("n.id")
     )
-}
-/// The lookup before J2, as proposals: the first 64 distinct request tokens, each index's
-/// top 64 visible rows by bm25 then id. Used only until the startup index build is ready.
-fn bounded(
-    db: &Connection,
-    request: &[String],
-    scope: Option<&str>,
-) -> Result<Vec<(crate::name_index::Kind, i64)>> {
-    use crate::name_index::Kind;
-    let mut seen = HashSet::new();
-    let matched = request
-        .iter()
-        .filter(|t| seen.insert(t.as_str()))
-        .take(64)
-        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let visible = visible_node();
-    let sources = [
-        (Kind::Node, format!("SELECT n.rowid FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {visible} ORDER BY bm25(node_fts),n.id LIMIT 64")),
-        (Kind::Alias, format!("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT alias_fts.rowid FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64")),
-        (Kind::Candidate, format!("SELECT c.rowid FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64")),
-    ];
-    let mut proposed = Vec::new();
-    for (kind, sql) in sources {
-        let mut statement = db.prepare(&sql)?;
-        let mut found = statement.query(params![matched, scope])?;
-        while let Some(row) = found.next()? {
-            proposed.push((kind, row.get(0)?));
-        }
-    }
-    Ok(proposed)
 }
 /// Re-reads every proposed row on this cut under the live rules; containment is checked
 /// on the live spelling.
@@ -1083,6 +1135,31 @@ mod lesson_slot_tests {
 
 #[cfg(test)]
 mod exact_name_equivalence_tests {
+    // The whole-prompt index path (J2): every row the phrase index proposes, re-read live.
+    pub(super) fn whole(db: &Connection, request: &[String], scope: Option<&str>) -> Result<BTreeMap<String, Value>> {
+        let index = crate::name_index::rebuilt(db)?;
+        resolve(db, request, scope, &crate::name_index::propose(&index, request))
+    }
+    // Main's anchors plus the additive whole-prompt names into the free contexts.
+    pub(super) fn offered(db: &Connection, index: &crate::name_index::NameIndex, prompt: &str) -> Result<Vec<Value>> {
+        let legacy = legacy(db, prompt, 6, None, false)?;
+        let request = tokens(prompt);
+        let mut out = legacy.anchors;
+        let found = resolve(db, &request, None, &crate::name_index::propose(index, &request))?;
+        let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<HashSet<_>>();
+        let spelled = spellings(found.values());
+        let mut ordered = found.into_values().filter(|r| !delivered.contains(r["id"].as_str().unwrap())).collect::<Vec<_>>();
+        ordered.sort_by(anchor_order);
+        for item in ordered {
+            if out.len() >= 2 {
+                break;
+            }
+            if let Some(anchor) = render(db, &item, None, &spelled, true)? {
+                out.push(anchor);
+            }
+        }
+        Ok(out)
+    }
     use super::*;
     use memento_core::Store;
     use std::time::{Duration, Instant};
@@ -1722,7 +1799,7 @@ mod exact_name_equivalence_tests {
                 for query in queries() {
                     for scope in [None, Some("personal"), Some("professional"), Some("absent")] {
                         let before = found_before(db, &query, scope)?;
-                        let after = exact(db, &tokens(&query), scope)?;
+                        let after = whole(db, &tokens(&query), scope)?;
                         for (id, row) in &before {
                             let mut now = after
                                 .get(id)
@@ -1767,19 +1844,21 @@ mod exact_name_equivalence_tests {
                 let tier = |found: &BTreeMap<String, Value>, f: &dyn Fn(&Value) -> bool| {
                     found.values().filter(|r| f(r)).count()
                 };
-                let acme = exact(db, &tokens("Acme"), None)?;
+                let acme = whole(db, &tokens("Acme"), None)?;
                 assert_eq!(
                     tier(&acme, &|r| r["id"].as_str().unwrap().starts_with("acme")),
                     90
                 );
-                let orion = exact(db, &tokens("Orion"), None)?;
+                let orion = whole(db, &tokens("Orion"), None)?;
                 assert_eq!(tier(&orion, &|r| r["alias"] == "Orion"), 80);
                 // 80 Zeta candidates less one promoted and one rejected.
-                let zeta = exact(db, &tokens("Zeta"), None)?;
+                let zeta = whole(db, &tokens("Zeta"), None)?;
                 assert_eq!(tier(&zeta, &|r| r["tier"] == "candidate"), 78);
                 let named = anchors(db, "Acme", 2, None)?;
-                assert_eq!(named[0]["same_name_count"], 90);
-                assert!(exact(db, &tokens("Mila Stone Mila"), None)?["t-tie"]["alias"].is_string());
+                // Main's anchor keeps main's label (its lookup counted 64 same-spelled rows);
+                // the whole-prompt index above finds all 90.
+                assert_eq!(named[0]["same_name_count"], 64);
+                assert!(whole(db, &tokens("Mila Stone Mila"), None)?["t-tie"]["alias"].is_string());
                 Ok(())
             })
             .unwrap();
@@ -1806,7 +1885,7 @@ mod exact_name_equivalence_tests {
                 };
                 let (old, before) = time(&|| anchors_before(db, query, 6, None))?;
                 let (new, after) = time(&|| anchors(db, query, 6, None))?;
-                let (was, now) = (found_before(db, query, None)?, exact(db, &tokens(query), None)?);
+                let (was, now) = (found_before(db, query, None)?, whole(db, &tokens(query), None)?);
                 if was.len() == now.len() {
                     assert_eq!(before, after);
                 } else {
@@ -1834,7 +1913,7 @@ mod name_anchor_scale {
     // containment) with the whole-prompt index on the same data. Measurement only;
     // run explicitly in a release build:
     // cargo test --release -p memento-server --lib -- name_anchor_scale --ignored --nocapture
-    use super::exact_name_equivalence_tests::{anchors_before, found_before};
+    use super::exact_name_equivalence_tests::{anchors_before, found_before, offered, whole};
     use super::*;
     use memento_core::Store;
     use std::time::{Duration, Instant};
@@ -2032,8 +2111,12 @@ mod name_anchor_scale {
                 bounded.sort();
                 assert_eq!(bounded, intended.iter().map(|s| s.to_string()).collect::<Vec<_>>());
                 assert_eq!(bounded, previous);
-                let unbounded = ids(anchors_ordered(db, &prompt, 6, None, false)?);
-                assert!(unbounded.iter().all(|id| !intended.contains(&id.as_str())), "{unbounded:?}");
+                // The whole prompt names the log's entities too, but main's selection already
+                // holds both contexts: the additive phase may offer none of them.
+                let request = tokens(&prompt);
+                assert!(whole(db, &request, None)?.keys().any(|id| !intended.contains(&id.as_str())));
+                let legacy = legacy(db, &prompt, 6, None, true)?;
+                assert_eq!(2usize.saturating_sub(legacy.anchors.len()), 0);
                 Ok(())
             })
             .unwrap();
@@ -2052,17 +2135,17 @@ mod name_anchor_scale {
                 let db = tx.sql();
                 let rss = rss_kib();
                 let at = Instant::now();
-                crate::name_index::lookup(db, &tokens("warm up"))?;
+                let index = crate::name_index::rebuilt(db)?;
                 eprintln!("index first build: {:?}, VmRSS +{} KiB", at.elapsed(), rss_kib().saturating_sub(rss));
                 for (case, prompt, intended) in prompts() {
                     let request = tokens(&prompt);
                     let (_, old_found) = capped(db, &|| found_before(db, &prompt, None));
-                    let new_found = exact(db, &request, None)?;
+                    let new_found = whole(db, &request, None)?;
                     let at = Instant::now();
-                    crate::name_index::lookup(db, &request)?;
+                    crate::name_index::propose(&index, &request);
                     let index_only = at.elapsed();
                     let (old_t, old) = best(db, &|| anchors_before(db, &prompt, 6, None));
-                    let (raw_t, raw) = best(db, &|| anchors_ordered(db, &prompt, 6, None, false));
+                    let (raw_t, raw) = best(db, &|| offered(db, &index, &prompt));
                     let (new_t, new) = best(db, &|| anchors(db, &prompt, 6, None));
                     let show = |v: &Option<Vec<Value>>| match v {
                         None => format!("ABORTED>{CAP:?}"),
@@ -2073,7 +2156,7 @@ mod name_anchor_scale {
                         }
                     };
                     eprintln!(
-                        "{case}: tokens={} found old={} new={} | previous: {} ({old_t:?}) | whole-prompt unbounded: {} ({raw_t:?}) | whole-prompt bounded: {} ({new_t:?}) | index_lookup={index_only:?}",
+                        "{case}: tokens={} found old={} new={} | previous: {} ({old_t:?}) | main + additive names: {} ({raw_t:?}) | main selection: {} ({new_t:?}) | index_lookup={index_only:?}",
                         request.len(),
                         old_found.map_or("ABORTED".into(), |f| f.len().to_string()),
                         new_found.len(),
@@ -2089,6 +2172,7 @@ mod name_anchor_scale {
 #[cfg(test)]
 mod name_index_tests {
     use super::*;
+    use super::exact_name_equivalence_tests::whole;
     use memento_core::Store;
 
     fn seed(db: &Connection, from: usize, to: usize) -> Result<()> {
@@ -2132,11 +2216,11 @@ mod name_index_tests {
         // A renamed node is found only by its current name; its old name is not exposed.
         store
             .read(|tx| {
-                let old = exact(tx.sql(), &tokens("did Name0 Person0 call"), None)?;
+                let old = whole(tx.sql(), &tokens("did Name0 Person0 call"), None)?;
                 assert!(!old.contains_key("ni0105"), "{old:?}");
-                let renamed = exact(tx.sql(), &tokens("did Renamed105 call"), None)?;
+                let renamed = whole(tx.sql(), &tokens("did Renamed105 call"), None)?;
                 assert!(renamed.contains_key("ni0105"));
-                let alias = exact(tx.sql(), &tokens("news on Alias 104 today"), None)?;
+                let alias = whole(tx.sql(), &tokens("news on Alias 104 today"), None)?;
                 assert!(alias.is_empty(), "alias rows without a merge are not names: {alias:?}");
                 Ok(())
             })
@@ -2161,7 +2245,7 @@ mod name_index_tests {
         let filler = (0..120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
         store
             .read(|tx| {
-                let found = exact(tx.sql(), &tokens(&format!("{filler} then ask Quill Ardent")), None)?;
+                let found = whole(tx.sql(), &tokens(&format!("{filler} then ask Quill Ardent")), None)?;
                 assert!(found.contains_key("late"));
                 Ok(())
             })
@@ -2256,7 +2340,7 @@ mod name_index_tests {
                     (format!("notes on {short} please"), false),
                 ] {
                     let before = super::exact_name_equivalence_tests::found_before(db, &prompt, None)?;
-                    let now = exact(db, &tokens(&prompt), None)?;
+                    let now = whole(db, &tokens(&prompt), None)?;
                     assert_eq!(before.contains_key("long"), hit, "previous path: {prompt}");
                     assert_eq!(now.contains_key("long"), hit, "index path: {prompt}");
                 }
@@ -2265,46 +2349,56 @@ mod name_index_tests {
             .unwrap();
     }
 
-    // Startup build (J2 decision): until the background build is ready requests use the
-    // previous bounded lookup; afterwards the whole-prompt index. Each completed build
-    // logs rows, estimated bytes and build time with the tripwire verdict.
+    // #3 (recheck-B): the index is registered before serving and only its background thread
+    // builds it. A request that reaches a database nobody registered, or races the build,
+    // gets `Building` (main's selection alone, reported as reduced coverage) and never
+    // builds; the background build then always runs and logs its tripwire line.
     #[test]
-    fn startup_build_runs_in_background_with_the_previous_lookup_until_ready() {
+    fn requests_racing_the_startup_build_never_build_the_index() {
+        use crate::name_index::{Lookup, build_in_background, lookup, register};
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).unwrap();
+        const N: usize = 20_000;
         store
             .write(|tx| {
                 tx.sql().execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
-                for (id, name) in [("early", "Brisk Otter"), ("late", "Quill Ardent")] {
+                for i in 0..N {
                     tx.sql().execute(
                         "INSERT INTO node_versions VALUES(?1,'1','c0','person',?2,'active',NULL,NULL,NULL,0,'[\"personal\"]')",
-                        [id, name],
+                        params![format!("n{i}"), format!("Brisk{i} Otter")],
                     )?;
                 }
+                tx.sql().execute(
+                    "INSERT INTO node_versions VALUES('late','1','c0','person','Quill Ardent','active',NULL,NULL,NULL,0,'[\"personal\"]')",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
         let filler = (0..120).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
-        let prompt = tokens(&format!("Brisk Otter asked {filler} then ask Quill Ardent"));
+        let prompt = tokens(&format!("{filler} then ask Quill Ardent"));
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // First request before registration: not ready, and it neither builds nor registers.
+        let first = store.read(|tx| lookup(tx.sql(), &prompt, far)).unwrap();
+        assert_eq!(first, Lookup::Building, "a request built the index in the foreground");
+        let uuid = register(&store).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let builder = build_in_background(store.clone(), uuid, stop).unwrap();
+        // Requests racing the real build see `Building` until the build publishes in full.
+        let mut racing = 0;
+        let rows = loop {
+            match store.read(|tx| lookup(tx.sql(), &prompt, far)).unwrap() {
+                Lookup::Building => racing += 1,
+                Lookup::Ready(rows) => break rows,
+                Lookup::Busy => panic!("an uncontended lookup reported busy"),
+            }
+        };
+        builder.join().unwrap();
+        assert!(!rows.is_empty(), "the late name must be proposed once ready");
         store
             .read(|tx| {
-                let db = tx.sql();
-                let previous = resolve(db, &prompt, None, &bounded(db, &prompt, None)?)?;
-                assert!(previous.contains_key("early") && !previous.contains_key("late"), "{previous:?}");
-                // Parallel tests on other databases may replace the slot: retry the mark.
-                let waiting = (0..50).any(|_| {
-                    crate::name_index::mark_building(db).unwrap();
-                    crate::name_index::lookup(db, &prompt).unwrap().is_none()
-                });
-                assert!(waiting, "a request during the startup build must not build or wait");
-                Ok(())
-            })
-            .unwrap();
-        crate::name_index::build_in_background(store.clone()).unwrap().join().unwrap();
-        store
-            .read(|tx| {
-                let found = exact(tx.sql(), &prompt, None)?;
-                assert!(found.contains_key("early") && found.contains_key("late"), "{found:?}");
+                let found = whole(tx.sql(), &prompt, None)?;
+                assert!(found.contains_key("late"), "{found:?}");
                 Ok(())
             })
             .unwrap();
@@ -2313,9 +2407,9 @@ mod name_index_tests {
             .iter()
             .filter_map(|line| line.strip_prefix("name_index_build "))
             .map(|json| serde_json::from_str::<Value>(json).unwrap())
-            .find(|line| line["rows"] == 2)
-            .unwrap_or_else(|| panic!("{lines:?}"));
+            .find(|line| line["rows"] == N + 1)
+            .unwrap_or_else(|| panic!("the background thread did not build: {lines:?}"));
         assert!(built["approx_bytes"].as_u64().unwrap() > 0 && built["build_ms"].is_u64(), "{built}");
-        assert_eq!(built["over_budget"], false);
+        eprintln!("requests that raced the build: {racing}; build line {built}");
     }
 }

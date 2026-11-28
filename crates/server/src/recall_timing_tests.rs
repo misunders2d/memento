@@ -40,7 +40,7 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     let timings = &body["timings"];
     let mut keys: Vec<&str> = timings.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["automatic", "counts", "cuts", "effort", "failure", "failure_tier", "index_caught_up", "limit", "pass", "scope", "stages_us", "status", "total_us"]);
+    assert_eq!(keys, ["additive", "automatic", "counts", "coverage", "cuts", "effort", "failure", "failure_tier", "index_caught_up", "limit", "pass", "scope", "stages_us", "status", "total_us"]);
     assert_eq!((&timings["failure"], &timings["failure_tier"], &timings["status"]), (&Value::Null, &Value::Null, &json!("complete")));
     assert!(body.get("recall_status").is_none() && plain.get("recall_status").is_none());
     assert_eq!(timings["cuts"].as_array().unwrap().len(), 1);
@@ -62,7 +62,9 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     assert!(counts["ann_hits"].as_u64().unwrap() >= 1 && counts["returned"].as_u64().unwrap() >= 1);
     assert!(counts["scorer_calls"].as_u64().unwrap() >= 1 && counts["scored_passages"].as_u64().unwrap() >= 1);
     // Measured stages are disjoint intervals inside their pass wall; the scorer overlaps validation.
-    let outside = ["queue", "embedding", "embedding_lane_wait", "embedding_tokenize", "embedding_inference", "first_pass", "archive_pass", "scorer", "scorer_lock_wait"];
+    let outside = ["queue", "embedding", "embedding_lane_wait", "embedding_tokenize", "embedding_inference", "first_pass", "archive_pass", "scorer", "scorer_lock_wait", "keyword_sql"];
+    // P0: keyword SQL is measured inside the lexical and additive stages.
+    assert!(us(timings, "keyword_sql") <= us(timings, "lexical") + us(timings, "additive"), "{timings}");
     let inside: u64 = STAGES.iter().filter(|s| !outside.contains(*s)).map(|s| us(timings, s)).sum();
     assert!(inside <= us(timings, "first_pass"), "{timings}");
     assert!(us(timings, "scorer") <= us(timings, "validation") + us(timings, "fallback"), "{timings}");

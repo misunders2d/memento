@@ -4,8 +4,9 @@
 //! visibility, current version, merges, forgetting and scope are decided live by
 //! the caller's SQL on its own cut, so a stale phrase is never exposed.
 //!
-//! The service builds it once in the background at startup; until that build is
-//! ready, `lookup` returns `None` and the caller uses the previous bounded lookup.
+//! The service registers it before serving and builds it in the background; until that
+//! build is ready, `lookup` returns `Building` and the caller keeps main's selection
+//! alone (whole-prompt names are additive only) and reports reduced coverage.
 //! Each completed build logs its size and time (`name_index_build`): the tripwire for
 //! moving to a writer-maintained SQLite phrase table.
 use memento_core::{Result, Store};
@@ -99,9 +100,12 @@ impl NameIndex {
     }
     /// Source rows whose whole name appears as a contiguous token window anywhere in
     /// `prompt`; no token cap, no ranking before containment.
-    fn lookup(&self, prompt: &[String]) -> Vec<(Kind, i64)> {
+    fn lookup(&self, prompt: &[String], until: Instant) -> Result<Vec<(Kind, i64)>> {
         let mut found = HashSet::new();
         for (start, token) in prompt.iter().enumerate() {
+            if start % 64 == 0 && Instant::now() >= until {
+                return Err(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE));
+            }
             let Some(names) = self.by_first.get(token) else {
                 continue;
             };
@@ -113,7 +117,7 @@ impl NameIndex {
         }
         let mut found = found.into_iter().collect::<Vec<_>>();
         found.sort();
-        found
+        Ok(found)
     }
     /// Indexed rows (R) and an estimate of the heap they hold: map entries, token
     /// strings and postings.
@@ -151,7 +155,7 @@ fn report(index: &NameIndex, build_ms: u128) {
 pub static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 enum Slot {
-    // The startup build is still reading: callers use the previous bounded lookup.
+    // Registered at service start; the background build owns it until it is ready.
     Building,
     Ready(NameIndex),
 }
@@ -164,54 +168,107 @@ fn locked() -> Result<std::sync::MutexGuard<'static, HashMap<String, Slot>>> {
         .lock()
         .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))
 }
-
-/// Rows (by source and rowid) spelling a whole name contained in `prompt`, read at
-/// the caller's cut. Rows newer than that cut may be proposed; the caller's live
-/// SQL simply does not find them. `None` while the startup build is not ready.
-pub fn lookup(db: &Connection, prompt: &[String]) -> Result<Option<Vec<(Kind, i64)>>> {
-    let uuid = uuid(db)?;
-    let mut indexes = locked()?;
-    // One live database per process: another database replaces the index, never accumulates.
-    if !indexes.contains_key(&uuid) {
-        indexes.clear();
+/// A request's view of the whole-prompt index. Only `Ready` proposes names; otherwise the
+/// caller keeps main's selection alone and reports reduced coverage.
+#[derive(Debug, PartialEq)]
+pub enum Lookup {
+    Ready(Vec<(Kind, i64)>),
+    // Not built yet for this database (startup build running or retrying, or never
+    // registered). A request never builds it.
+    Building,
+    // Another request held the index past this request's deadline.
+    Busy,
+}
+impl Lookup {
+    pub fn coverage(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Building => Some("building"),
+            Self::Busy => Some("busy"),
+        }
     }
-    // Without a startup build for this database (none started, or it failed) the request
-    // builds; an interrupted build keeps its rows and resumes on the next request.
-    let slot = indexes.entry(uuid).or_insert_with(|| Slot::Ready(NameIndex::default()));
-    let Slot::Ready(index) = slot else {
-        return Ok(None);
+}
+/// Rows (by source and rowid) spelling a whole name contained in `prompt`, read at the
+/// caller's cut. Rows newer than that cut may be proposed; the caller's live SQL simply
+/// does not find them. The index lock is waited for only until `until`, and the token
+/// match stops there too; catch-up SQL is bounded by the caller's progress handler.
+pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Lookup> {
+    let uuid = uuid(db)?;
+    let mut indexes = loop {
+        match INDEXES.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(memento_core::Error::Unavailable("Name index requires recovery"));
+            }
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Lookup::Busy),
+        }
+    };
+    let Some(Slot::Ready(index)) = indexes.get_mut(&uuid) else {
+        return Ok(Lookup::Building);
     };
     index.catch_up(db)?;
-    Ok(Some(index.lookup(prompt)))
+    let found = index.lookup(prompt, until)?;
+    Ok(Lookup::Ready(found))
 }
-
-/// Builds this database's index on its own thread and read; requests meanwhile use the
-/// previous bounded lookup. A failed build is dropped and the next request builds.
-pub fn build_in_background(store: Arc<Store>) -> std::io::Result<std::thread::JoinHandle<()>> {
+/// Registers this database's index as building. Called synchronously at service start,
+/// before any request is served, so a request never finds an unregistered slot to build.
+pub fn register(store: &Store) -> Result<String> {
+    let uuid = store.read(|tx| uuid(tx.sql()))?;
+    let mut indexes = locked()?;
+    if !matches!(indexes.get(&uuid), Some(Slot::Ready(_))) {
+        indexes.insert(uuid.clone(), Slot::Building);
+    }
+    Ok(uuid)
+}
+// One full build on its own read; on success the slot becomes ready.
+fn build(store: &Store, uuid: &str) -> Result<()> {
+    let mut index = NameIndex::default();
+    store.read(|tx| index.catch_up(tx.sql()))?;
+    let mut indexes = locked()?;
+    if matches!(indexes.get(uuid), Some(Slot::Building)) {
+        indexes.insert(uuid.to_owned(), Slot::Ready(index));
+    }
+    Ok(())
+}
+/// Builds a registered database's index on its own thread and read; requests meanwhile
+/// keep main's selection and report `building`. A failed build is retried by this thread
+/// (1 s doubling to 60 s) until it succeeds or `stop` is set; requests never build.
+pub fn build_in_background(
+    store: Arc<Store>,
+    uuid: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
     std::thread::Builder::new().name("name-index".into()).spawn(move || {
-        let Ok(uuid) = store.read(|tx| uuid(tx.sql())) else {
-            return;
-        };
-        match locked() {
-            Ok(mut indexes) if !matches!(indexes.get(&uuid), Some(Slot::Ready(_))) => {
-                indexes.retain(|key, _| *key == uuid);
-                indexes.insert(uuid.clone(), Slot::Building);
+        let mut wait = std::time::Duration::from_secs(1);
+        while !stop.load(Ordering::Acquire) {
+            if build(&store, &uuid).is_ok() {
+                return;
             }
-            _ => return,
-        }
-        let mut index = NameIndex::default();
-        let built = store.read(|tx| index.catch_up(tx.sql()));
-        if let Ok(mut indexes) = locked() {
-            if matches!(indexes.get(&uuid), Some(Slot::Building)) {
-                match built {
-                    Ok(()) => indexes.insert(uuid, Slot::Ready(index)),
-                    Err(_) => indexes.remove(&uuid),
-                };
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(b"name_index_build_failed {\"retry\":true}\n");
+            let until = Instant::now() + wait;
+            while Instant::now() < until && !stop.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
         }
     })
 }
+/// Registers and builds synchronously (tests and tools that need the index ready).
+#[cfg(test)]
+pub fn build_now(store: &Store) {
+    let uuid = register(store).unwrap();
+    build(store, &uuid).unwrap();
+}
 
+#[cfg(test)]
+pub fn propose(index: &NameIndex, prompt: &[String]) -> Vec<(Kind, i64)> {
+    index.lookup(prompt, Instant::now() + std::time::Duration::from_secs(3600)).unwrap()
+}
 #[cfg(test)]
 pub fn rebuilt(db: &Connection) -> Result<NameIndex> {
     let mut index = NameIndex::default();
@@ -221,14 +278,6 @@ pub fn rebuilt(db: &Connection) -> Result<NameIndex> {
 #[cfg(test)]
 pub fn incremental(db: &Connection, index: &mut NameIndex) -> Result<()> {
     index.catch_up(db)
-}
-#[cfg(test)]
-pub fn mark_building(db: &Connection) -> Result<()> {
-    let uuid = uuid(db)?;
-    let mut indexes = locked()?;
-    indexes.clear();
-    indexes.insert(uuid, Slot::Building);
-    Ok(())
 }
 #[cfg(test)]
 pub fn normalized(index: &NameIndex) -> Vec<(Vec<String>, Vec<(Kind, i64)>)> {

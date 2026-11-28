@@ -97,8 +97,8 @@ pub struct Services {
     projection: Arc<RwLock<Option<Arc<Projection>>>>,
     worker: Mutex<Option<Worker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    // The one-shot startup name-index build: joined on close (it holds a store handle),
-    // never counted as a stopped serving thread when it finishes.
+    // The startup name-index build (retried until it succeeds or `stop`): joined on close
+    // (it holds a store handle), never counted as a stopped serving thread when it finishes.
     name_index: Mutex<Option<JoinHandle<()>>>,
 }
 impl Services {
@@ -557,12 +557,14 @@ impl Application {
                 .map_err(|_| Error::Unavailable("Background worker is unavailable"))? =
                 Some(worker);
         }
-        // Requests use the previous bounded name lookup until this build is ready.
+        // Registered before serving: until this build is ready, requests keep main's name
+        // selection alone and report `name_index: building`; they never build it.
+        let name_uuid = crate::name_index::register(&name_store)?;
         *services
             .name_index
             .lock()
             .map_err(|_| Error::Unavailable("Service lifecycle is unavailable"))? =
-            Some(crate::name_index::build_in_background(name_store)?);
+            Some(crate::name_index::build_in_background(name_store, name_uuid, services.stop.clone())?);
         Ok(Self {
             state,
             owner,

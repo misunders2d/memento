@@ -613,14 +613,15 @@ impl Retrieval {
         // Entity anchors/connections are recall context, not period-ranked memories.
         let mut clock = Instant::now();
         // Each stage's time is recorded before its error propagates.
+        // Main's name selection, unchanged; whole-prompt names are offered only afterwards.
         let named = if period.is_some() {
-            Ok(anchors::Named { early: Vec::new(), late: Vec::new(), parked: None })
+            Ok(anchors::Legacy::default())
         } else {
-            anchors::named(db, &request.query, limit, scope, request.automatic)
+            anchors::legacy(db, &request.query, limit, scope, request.automatic)
         };
         clock = timings.lap(Stage::NameAnchors, clock);
-        let anchors::Named { early: named, late, parked } = named?;
-        timings.count(Count::Named, named.len() + late.len() + usize::from(parked.is_some()));
+        let anchors::Legacy { anchors: named, parked, gate, found } = named?;
+        timings.count(Count::Named, named.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
         let mut keyword_targets = HashSet::new();
         let n = if request.automatic {
@@ -643,8 +644,11 @@ impl Retrieval {
             score,
             timings,
         };
+        take_keyword_sql();
         let lexical = Self::lexical_discovery(&inputs, allowed, &mut matches, &mut keyword_targets);
         clock = timings.lap(Stage::Lexical, clock);
+        // P0: the FTS keyword SQL inside `lexical`.
+        timings.add(Stage::KeywordSql, take_keyword_sql());
         let (and_targets, or_only, discoveries) = lexical?;
         timings.count(Count::LexicalHits, and_targets.len());
         timings.count(Count::Discovered, discoveries.len());
@@ -680,7 +684,7 @@ impl Retrieval {
             && period.is_none()
             && !meaningful
             && (request.effort != "deep" || request.automatic)
-            && matches.len() + named.len() + late.len() + usize::from(parked.is_some()) < limit;
+            && matches.len() + gate < limit;
         clock = timings.lap(Stage::Validation, clock);
         let fallback = if request.effort == "deep"
             && !request.automatic
@@ -706,45 +710,192 @@ impl Retrieval {
         records.sort_by(order);
         timings.count(Count::Finished, records.len());
         clock = timings.lap(Stage::Finish, clock);
-        let early = named.len();
-        let (mut output, facts) = Self::emit_rows(&inputs, records, named, &and_targets, &or_only)?;
+        let mut emit = Emitter::new(named);
+        Self::emit_rows(&inputs, &mut emit, records, &and_targets, &or_only)?;
         clock = timings.lap(Stage::Rows, clock);
         if period.is_none() {
-            let before = output.len();
+            let before = emit.output.len();
             anchors::add_partials(
                 db,
                 &request.query,
                 vector,
                 scope,
                 TEXT_FLOOR,
-                &facts,
-                &mut output,
+                &emit.facts,
+                &mut emit.output,
                 limit,
             )?;
-            timings.count(Count::PartialAnchors, output.len().saturating_sub(before));
+            timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
         }
-        timings.lap(Stage::PartialAnchors, clock);
-        // Whole-prompt-only names fill only what the baseline offer left: free slots and
-        // the shared two-context budget (exact anchors plus recorded connections).
-        let mut contexts = early
-            + output.iter().filter(|r| r["match"] == "recorded_connection").count();
-        for anchor in late {
-            if contexts >= 2 || output.len() >= limit {
-                break;
-            }
-            if output.iter().any(|r| key(r) == key(&anchor)) {
-                continue;
-            }
-            contexts += 1;
-            output.push(anchor);
-        }
+        clock = timings.lap(Stage::PartialAnchors, clock);
         if request.automatic {
-            cap_parked(db, &mut output, parked, limit)?;
+            cap_parked(db, &mut emit.output, parked, limit)?;
         }
+        // The legacy offer is final here. A Hot result the archive cut replaces gets no
+        // additions (they would only spend the archive cut's time).
+        if additive_enabled() && !(need_archive && !archive) {
+            Self::additive(&inputs, allowed, &mut emit, &found, &or_only);
+            timings.lap(Stage::Additive, clock);
+        }
+        let mut output = emit.output;
         if request.explain {
             Self::explain_positional(&mut output, archive);
         }
         Ok((output, need_archive && !archive))
+    }
+    /// Additive phase (recheck-B #1/#2): after the legacy offer is final, new discoveries
+    /// only fill what it left — result slots still empty and the shared two-context budget,
+    /// counting every final `entity_context` row. J3 rows are eligible lexical targets
+    /// beyond main's window, admitted and scored in their own batch; J2 rows are whole-prompt
+    /// names (and main's own names left over its budget). Nothing here changes a legacy row,
+    /// its order or the archive decision. It runs until half of the remaining time (its SQL
+    /// is interrupted there), and any failure keeps the legacy offer and status.
+    fn additive(
+        inputs: &PassInputs<'_, '_, '_>,
+        allowed: Option<&str>,
+        emit: &mut Emitter,
+        found: &BTreeMap<String, Value>,
+        or_only: &HashSet<String>,
+    ) {
+        let PassInputs { db, deadline, timings, .. } = *inputs;
+        let now = Instant::now();
+        let soft = now + deadline.saturating_duration_since(now) / 2;
+        db.progress_handler(1000, Some(move || Instant::now() >= soft));
+        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, soft);
+        // The cut's own bound again.
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        if let Err(error) = outcome {
+            timings.additive_failed(crate::recall_timings::failure_class(&error));
+        }
+    }
+    fn additive_rows(
+        inputs: &PassInputs<'_, '_, '_>,
+        allowed: Option<&str>,
+        emit: &mut Emitter,
+        found: &BTreeMap<String, Value>,
+        or_only: &HashSet<String>,
+        soft: Instant,
+    ) -> Result<()> {
+        let PassInputs { db, request, scope, limit, period, timings, .. } = *inputs;
+        let inputs = PassInputs { deadline: soft, ..*inputs };
+        if request.automatic && emit.output.len() < limit {
+            let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids)?;
+            let mut or_extra = or_only.clone();
+            or_extra.extend(extras.keys().cloned());
+            validate_text_passages(
+                db,
+                &mut extras,
+                limit - emit.output.len(),
+                soft,
+                inputs.score,
+                &or_extra,
+                request.explain,
+            )?;
+            let mut records = Self::finish_rows(&inputs, extras)?;
+            records.sort_by(order);
+            let before = emit.output.len();
+            emit.contexts = contexts(&emit.output);
+            Self::emit_rows(&inputs, emit, records, &HashSet::new(), &or_extra)?;
+            timings.count(Count::AdditiveRows, emit.output.len() - before);
+        }
+        if period.is_some() {
+            return Ok(());
+        }
+        let free = 2usize.saturating_sub(contexts(&emit.output)).min(limit.saturating_sub(emit.output.len()));
+        let delivered = emit.output.iter().map(|r| key(r).to_owned()).collect::<HashSet<_>>();
+        let (names, lookup) = anchors::fill(db, &request.query, scope, found, &delivered, free, soft)?;
+        if let Some(coverage) = lookup.coverage() {
+            timings.name_coverage(coverage);
+        }
+        for anchor in names {
+            if contexts(&emit.output) >= 2 || emit.output.len() >= limit {
+                break;
+            }
+            emit.emitted_ids.insert(key(&anchor).to_owned());
+            emit.output.push(anchor);
+            timings.count(Count::AdditiveNames, 1);
+        }
+        Ok(())
+    }
+    /// J3 (additive): eligible automatic lexical targets main's OR window (k per source)
+    /// could not reach because ineligible rows filled it, admitted by the automatic cosine
+    /// floor as main admits OR discoveries.
+    fn lexical_extras(
+        inputs: &PassInputs<'_, '_, '_>,
+        allowed: Option<&str>,
+        skip: &HashSet<String>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let PassInputs { tx, db, request, scope, limit, vector, deadline, timings, .. } = *inputs;
+        let (hits, capped) =
+            Self::discover_beyond(tx, &literal(&request.query, true), limit, scope, allowed, vector, deadline)?;
+        timings.add(Stage::KeywordSql, take_keyword_sql());
+        timings.count(Count::LexicalScanCapped, capped);
+        let mut out = BTreeMap::new();
+        for hit in hits {
+            let cosine = hit.cosine;
+            let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
+            let id = key(&record).to_owned();
+            if skip.contains(&id)
+                || (cosine as f64) < floor(&record, true)
+                || !automatic_allowed(db, &record)?
+            {
+                continue;
+            }
+            let semantic = (cosine as f64) >= floor(&record, false);
+            records::merge(
+                &mut record,
+                json!({"cosine":cosine,"score":cosine as f64+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
+            );
+            out.entry(id).or_insert(record);
+        }
+        Ok(out)
+    }
+    /// The rows after main's automatic OR window: each source's next rows in bm25 order up
+    /// to `AUTOMATIC_LEXICAL_SCAN`, at most k eligible targets per source, one hit per target
+    /// (its best eligible vector). Also returns how many sources ended their scan at the bound
+    /// short of k eligible targets (`lexical_scan_capped`).
+    fn discover_beyond(
+        tx: &ReadTxn<'_>,
+        query: &str,
+        limit: usize,
+        scope: Option<&str>,
+        allowed: Option<&str>,
+        vector: &[f32; 768],
+        deadline: Instant,
+    ) -> Result<(Vec<SearchHit>, usize)> {
+        let k = (limit * 4).min(100);
+        let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
+        let mut seen = HashMap::<String, usize>::new();
+        let mut kept = HashMap::<String, usize>::new();
+        let mut hits = Vec::new();
+        for (kind, id, version) in keyword_ids(tx, query, scan, scope, allowed)? {
+            check(deadline)?;
+            let position = seen.entry(kind.clone()).or_default();
+            *position += 1;
+            // Main's window: discovered (or found ineligible) by the legacy pass already.
+            if *position <= k || kept.get(&kind).is_some_and(|n| *n >= k) {
+                continue;
+            }
+            let mut best: Option<(i64, f32)> = None;
+            for (seq, blob, flags) in current_vectors(tx, &kind, &id, version)? {
+                if flags["automatic"] != true {
+                    continue;
+                }
+                if let Some(cosine) = cosine(&blob, vector) {
+                    if best.is_none_or(|(_, b)| cosine > b) {
+                        best = Some((seq, cosine));
+                    }
+                }
+            }
+            let Some((seq, cosine)) = best else { continue };
+            *kept.entry(kind.clone()).or_default() += 1;
+            hits.push(SearchHit { seq, target: id, kind, version, cosine });
+        }
+        let capped = seen
+            .iter()
+            .filter(|(kind, n)| **n >= scan && kept.get(*kind).copied().unwrap_or(0) < k)
+            .count();
+        Ok((hits, capped))
     }
     // All-term literal admission, then OR discovery: (AND targets, OR-only targets, discovered hits).
     fn lexical_discovery(
@@ -779,24 +930,13 @@ impl Retrieval {
         // exempt from passage scoring. Automatic lookup records provenance only.
         let mut and_targets = keyword_targets.clone();
         if request.automatic {
-            // J3: only targets automatic recall can admit fill the all-term top-k.
-            let k = (limit * 4).min(100);
-            let mut kept = HashMap::<String, usize>::new();
             for (kind, target, version) in keyword_ids(
                 tx,
                 &literal(&request.query, false),
-                AUTOMATIC_LEXICAL_SCAN.max(k),
+                (limit * 4).min(100),
                 scope,
                 allowed,
             )? {
-                if kept.get(&kind).is_some_and(|n| *n >= k)
-                    || !current_vectors(tx, &kind, &target, version)?
-                        .iter()
-                        .any(|(_, _, flags)| flags["automatic"] == true)
-                {
-                    continue;
-                }
-                *kept.entry(kind.clone()).or_default() += 1;
                 let hit = SearchHit {
                     seq: 0,
                     target,
@@ -1098,14 +1238,15 @@ impl Retrieval {
         }
         Ok(records)
     }
-    // Emits ranked rows after the name anchors; returns the output and its meaningful facts.
+    // Emits ranked rows after what `emit` holds (the name anchors first); records the
+    // meaningful facts. The additive phase continues the same state.
     fn emit_rows(
         inputs: &PassInputs<'_, '_, '_>,
+        emit: &mut Emitter,
         records: Vec<Value>,
-        named: Vec<Value>,
         and_targets: &HashSet<String>,
         or_only: &HashSet<String>,
-    ) -> Result<(Vec<Value>, Vec<Value>)> {
+    ) -> Result<()> {
         let PassInputs {
             db,
             request,
@@ -1114,16 +1255,15 @@ impl Retrieval {
             limit,
             ..
         } = *inputs;
-        let mut facts = Vec::new();
-        // Exact full-name/alias T1 anchors keep their existing priority and budget.
-        let mut emitted_ids = named
-            .iter()
-            .map(|v| key(v).to_owned())
-            .collect::<HashSet<_>>();
-        let mut contexts = named.len();
-        let mut output = named;
-        let mut grouped = BTreeMap::<String, usize>::new();
-        let (mut suggestions, mut media) = (0, 0);
+        let Emitter {
+            output,
+            facts,
+            emitted_ids,
+            contexts,
+            grouped,
+            suggestions,
+            media,
+        } = emit;
         for mut row in records {
             if output.len() >= limit {
                 break;
@@ -1134,14 +1274,7 @@ impl Retrieval {
             // Automatic only: the same framing applied to the complete stored assertion.
             let mut full: Option<String> = None;
             if request.automatic {
-                if !Self::frame_automatic(
-                    &mut row,
-                    &mut full,
-                    &mut output,
-                    &mut grouped,
-                    &mut suggestions,
-                    &mut media,
-                ) {
+                if !Self::frame_automatic(&mut row, &mut full, output, grouped, suggestions, media) {
                     continue;
                 }
             } else if request.effort != "cheap" && row["tier"] == "durable" {
@@ -1193,7 +1326,7 @@ impl Retrieval {
             // Retain the admitted fact before spending any shared slot on its connections.
             output.push(row);
             for (_, base) in connections {
-                if contexts == 2 || output.len() == limit {
+                if *contexts >= 2 || output.len() >= limit {
                     break;
                 }
                 if emitted_ids.contains(key(&base))
@@ -1209,19 +1342,19 @@ impl Retrieval {
                     anchor["score"] = basis["score"].clone();
                     anchor["cosine"] = basis["cosine"].clone();
                     emitted_ids.insert(key(&anchor).to_owned());
-                    contexts += 1;
+                    *contexts += 1;
                     output.push(anchor);
                 }
             }
         }
-        Ok((output, facts))
+        Ok(())
     }
     // Automatic framing of one row. False skips it: folded into a duplicate or out of category slots.
     fn frame_automatic(
         row: &mut Value,
         full: &mut Option<String>,
-        output: &mut Vec<Value>,
-        grouped: &mut BTreeMap<String, usize>,
+        output: &mut [Value],
+        grouped: &mut BTreeMap<String, String>,
         suggestions: &mut i32,
         media: &mut i32,
     ) -> bool {
@@ -1245,8 +1378,13 @@ impl Retrieval {
                 .to_owned()
             }
         );
-        if let Some(index) = grouped.get(&signature) {
-            let previous = &mut output[*index];
+        // Duplicates fold into the emitted row with the same signature, found by id (rows
+        // can be removed or reordered between the legacy and additive emissions).
+        if let Some(index) = grouped
+            .get(&signature)
+            .and_then(|id| output.iter().position(|r| key(r) == id))
+        {
+            let previous = &mut output[index];
             previous["duplicate_ids"]
                 .as_array_mut()
                 .unwrap()
@@ -1282,7 +1420,7 @@ impl Retrieval {
             }
             *media += 1;
         }
-        grouped.insert(signature, output.len());
+        grouped.insert(signature, key(row).to_owned());
         row["duplicate_ids"] = json!([]);
         *full = row
             .as_object_mut()
@@ -1463,23 +1601,33 @@ impl Retrieval {
         automatic: bool,
         hits: &mut Vec<SearchHit>,
     ) -> Result<()> {
-        // J3: automatic discovery reads past ineligible rows (up to AUTOMATIC_LEXICAL_SCAN
-        // per source, in bm25 order) and keeps the first k eligible targets per source, so
-        // rows it can never admit no longer fill its top-k. Ordinary recall is unchanged.
-        let k = (limit * 4).min(100);
-        let scan = if automatic { AUTOMATIC_LEXICAL_SCAN.max(k) } else { k };
-        let mode = if automatic { "automatic" } else { "ordinary" };
-        let mut kept = HashMap::<String, usize>::new();
-        for (kind, id, version) in keyword_ids(tx, query, scan, scope, allowed)? {
-            if kept.get(&kind).is_some_and(|n| *n >= k) {
-                continue;
-            }
-            let vectors = current_vectors(tx, &kind, &id, version)?;
-            if vectors.iter().any(|(_, _, flags)| flags[mode] == true) {
-                *kept.entry(kind.clone()).or_default() += 1;
-            }
-            for (seq, blob, flags) in vectors {
-                if flags[mode] != true {
+        for (kind, id, version) in keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)? {
+            let mut statement = tx.sql().prepare(
+                "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
+                b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
+            )?;
+            for row in statement.query_map(params![id, kind, version], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (seq, bytes, generation) = row?;
+                let blob = F32Blob::from_bytes(bytes)?;
+                let flags = eligibility::payload(
+                    tx.sql(),
+                    &memento_ann::ProjectionRow {
+                        seq,
+                        target: id.clone(),
+                        kind: kind.clone(),
+                        version,
+                        embedding: blob.clone(),
+                        current: true,
+                        generation,
+                    },
+                )?;
+                if flags[if automatic { "automatic" } else { "ordinary" }] != true {
                     continue;
                 }
                 let values = blob.values();
@@ -1732,6 +1880,57 @@ fn cap_parked(
     });
     Ok(())
 }
+// Emission state shared by the legacy rows and, after them, the additive rows: the same
+// slot, two-context, category and duplicate-folding budgets.
+struct Emitter {
+    output: Vec<Value>,
+    facts: Vec<Value>,
+    emitted_ids: HashSet<String>,
+    contexts: usize,
+    // Signature -> id of the emitted row its duplicates fold into.
+    grouped: BTreeMap<String, String>,
+    suggestions: i32,
+    media: i32,
+}
+impl Emitter {
+    // Exact full-name/alias T1 anchors keep their existing priority and budget.
+    fn new(named: Vec<Value>) -> Self {
+        Self {
+            emitted_ids: named.iter().map(|v| key(v).to_owned()).collect(),
+            contexts: named.len(),
+            output: named,
+            facts: Vec::new(),
+            grouped: BTreeMap::new(),
+            suggestions: 0,
+            media: 0,
+        }
+    }
+}
+fn contexts(rows: &[Value]) -> usize {
+    rows.iter().filter(|r| r["category"] == "entity_context").count()
+}
+fn cosine(blob: &F32Blob, vector: &[f32; 768]) -> Option<f32> {
+    let values = blob.values();
+    let dot = values.iter().zip(vector).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
+    let norm = values.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt()
+        * vector.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+    (norm > 0.).then(|| (dot / norm).clamp(-1., 1.) as f32)
+}
+// Test-only switch for the differential harness: off = main's selection alone.
+#[cfg(test)]
+thread_local! {
+    static ADDITIVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn additive_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !ADDITIVE_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 fn source_label(row: &Value) -> String {
     row["source_occurred_at"]
         .as_str()
@@ -1917,6 +2116,25 @@ fn keyword_ids(
     if query.is_empty() {
         return Ok(Vec::new());
     }
+    let at = Instant::now();
+    let out = keyword_rows(tx, query, limit, scope, allowed);
+    KEYWORD_SQL.with(|t| t.set(t.get() + at.elapsed()));
+    out
+}
+thread_local! {
+    // FTS keyword SQL time on this request thread since the last `take_keyword_sql`.
+    static KEYWORD_SQL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+fn take_keyword_sql() -> Duration {
+    KEYWORD_SQL.with(|t| t.replace(Duration::ZERO))
+}
+fn keyword_rows(
+    tx: &ReadTxn<'_>,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    allowed: Option<&str>,
+) -> Result<Vec<(String, String, i64)>> {
     let db = tx.sql();
     // A period restricts lexical admission before its bm25 LIMIT, as for ANN.
     let within = |column: &str| {
@@ -1986,6 +2204,8 @@ mod tests {
     include!("goal_fixture_tests.rs");
     include!("lexical_eligibility_tests.rs");
     include!("fix_pass_tests.rs");
+    include!("differential_cases.rs");
+    include!("fix_pass2_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

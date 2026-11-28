@@ -41,12 +41,16 @@ keys!(
     SearchCold = "search_cold",
     NameAnchors = "name_anchors",
     Lexical = "lexical",
+    // Inside `lexical` and `additive`: FTS keyword SQL (bm25 top-k reads) only.
+    KeywordSql = "keyword_sql",
     Hydration = "hydration",
     Validation = "validation",
     Fallback = "fallback",
     Finish = "finish",
     Rows = "rows",
     PartialAnchors = "partial_anchors",
+    // After the legacy offer: J3 lexical rows beyond main's window and whole-prompt names.
+    Additive = "additive",
     Scorer = "scorer",
     ScorerLockWait = "scorer_lock_wait",
 );
@@ -71,6 +75,11 @@ keys!(
     // Passages not sent to the scorer: scored earlier in this request, or a repeat of
     // another passage in the same batch.
     ScorerMemoHits = "scorer_memo_hits",
+    // Rows the additive phase added: J3 lexical rows, whole-prompt name anchors.
+    AdditiveRows = "additive_rows",
+    AdditiveNames = "additive_names",
+    // Lexical sources whose bounded scan ended short of k eligible targets.
+    LexicalScanCapped = "lexical_scan_capped",
     Returned = "returned",
     QueryChars = "query_chars",
     ContextChars = "context_chars",
@@ -88,6 +97,10 @@ pub struct RecallTimings {
     failure_tier: Cell<Option<&'static str>>,
     // A successful response that is knowingly partial: (status, failure class of the missing part).
     incomplete: Cell<Option<(&'static str, &'static str)>>,
+    // Additive-phase failure class; the legacy offer and status were kept.
+    additive_failed: Cell<Option<&'static str>>,
+    // Whole-prompt name index state when it could not propose names (`building`, `busy`).
+    name_coverage: Cell<Option<&'static str>>,
 }
 impl Default for RecallTimings {
     fn default() -> Self {
@@ -99,6 +112,8 @@ impl Default for RecallTimings {
             cuts: Default::default(),
             failure_tier: Cell::new(None),
             incomplete: Cell::new(None),
+            additive_failed: Cell::new(None),
+            name_coverage: Cell::new(None),
         }
     }
 }
@@ -172,6 +187,18 @@ impl RecallTimings {
     pub fn incomplete(&self, status: &'static str, class: &'static str) {
         self.incomplete.set(Some((status, class)));
     }
+    /// The additive phase failed; the legacy offer and its status stand.
+    pub fn additive_failed(&self, class: &'static str) {
+        self.additive_failed.set(Some(class));
+    }
+    /// Whole-prompt names were not proposed: only main's name selection ran.
+    pub fn name_coverage(&self, state: &'static str) {
+        self.name_coverage.set(Some(state));
+    }
+    /// Reduced coverage of a returned result, for the response (`None` when full).
+    pub fn coverage(&self) -> Option<Value> {
+        self.name_coverage.get().map(|state| json!({"name_index": state}))
+    }
     /// `complete`, or the partial status set by `incomplete`.
     pub fn status(&self) -> &'static str {
         self.incomplete.get().map_or("complete", |(status, _)| status)
@@ -243,6 +270,8 @@ impl RecallTimings {
             "stages_us": stages,
             "counts": counts,
             "cuts": self.cuts.borrow().clone(),
+            "additive": {"failed": self.additive_failed.get()},
+            "coverage": self.coverage(),
         })
     }
 }

@@ -888,15 +888,20 @@ async fn recall(
         let value = timings.json_outcome(&query, started.elapsed(), memories.as_ref().err());
         recall_timings::log(&value, memories.is_ok());
         let partial = timings.incomplete_class().map(|class| (timings.status(), class));
-        Ok((memories, query.explain.then_some(value), partial))
+        Ok((memories, query.explain.then_some(value), partial, timings.coverage()))
     })
     .await?;
-    let (memories, timings, partial) = memories;
+    let (memories, timings, partial, coverage) = memories;
     let mut body = json!({"client_revision":revision,"memories":memories.map_err(ApiError)?});
     // Additive: a knowingly partial result says so; clients must not present it as complete.
     if let Some((status, class)) = partial {
         body["recall_status"] = json!(status);
         body["recall_failure"] = json!(class);
+    }
+    // Additive: reduced name coverage (e.g. the whole-prompt index is still building).
+    // Main's selection ran in full, so the status is unchanged.
+    if let Some(coverage) = coverage {
+        body["recall_coverage"] = coverage;
     }
     if let Some(timings) = timings {
         body["timings"] = timings;
