@@ -3854,16 +3854,13 @@ fn failing_extraction_preparation_never_starves_later_work() {
             batch_size: 16,
         })
     };
-    let mut outcomes = vec![format!(
-        "{:?}",
-        claim(Some(Compaction {
+    let mut outcomes = vec![];
+    let mut delivered = None;
+    for attempt in 0..4 {
+        let claimed = claim((attempt == 0).then(|| Compaction {
             source: "contract".into(),
             conversation_id: "other".into(),
-        }))
-    )];
-    let mut delivered = None;
-    for _ in 0..3 {
-        let claimed = claim(None);
+        }));
         outcomes.push(format!("{claimed:?}"));
         if let Ok(claimed) = claimed {
             if let Some(work) = claimed["work"].as_array().and_then(|work| work.first()) {
@@ -3893,4 +3890,131 @@ fn failing_extraction_preparation_never_starves_later_work() {
         .as_str()
         .unwrap()
         .contains("brass hinges"));
+}
+
+// Review-B #9: a fresh completion commits its receipt and the job in one transaction;
+// a failing second writer transaction afterwards must not turn that into an API error.
+#[test]
+fn completion_never_reports_error_after_its_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let f = Fixture::new();
+    f.seed();
+    let work = f.claim("contract", "thread", Some(vec!["extract".into()]))["work"][0].clone();
+    let id = work["id"].as_str().unwrap().to_string();
+    let output = json!({"windows":work["input"]["windows"].as_array().unwrap().iter().map(|window| json!({
+        "id":window["id"],
+        "candidates":if window["text"].as_str().unwrap().contains(FACT) {vec![draft(FACT,"knowledge",false)]} else {vec![]}
+    })).collect::<Vec<_>>()});
+    // Test-only fault: once armed, every writer commit after the first is rolled back.
+    let (armed, commits) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (hook_armed, hook_commits) = (armed.clone(), commits.clone());
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().commit_hook(Some(move || {
+                hook_armed.load(Ordering::SeqCst) && hook_commits.fetch_add(1, Ordering::SeqCst) >= 1
+            }));
+            Ok(())
+        })
+        .unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let result = f.complete(&work, output);
+    armed.store(false, Ordering::SeqCst);
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().commit_hook(None::<fn() -> bool>);
+            Ok(())
+        })
+        .unwrap();
+    let receipts = f.stored::<i64>(&format!("SELECT count(*) FROM graph_commits WHERE command_id='extract/{id}'"));
+    let state = f.stored::<String>(&format!("SELECT state FROM jobs WHERE id='{id}'"));
+    assert_eq!((receipts, state.as_str()), (1, "done"), "the authority commit itself must succeed");
+    let result = result.unwrap_or_else(|e| panic!("committed completion reported as error ({} writer commits): {e:?}", commits.load(Ordering::SeqCst)));
+    assert_eq!(result["candidate_count"], 1);
+}
+
+// Review-B #9: the consolidation twin of the extraction rollback fixture.
+#[test]
+fn consolidation_completion_fault_rolls_back_receipt_with_its_job() {
+    let f = Fixture::new();
+    f.seed();
+    f.extract("contract", "thread", FACT, "knowledge", false);
+    let work = f.consolidate_work();
+    let id = work["id"].as_str().unwrap().to_string();
+    let output = json!({"actions":[action(&work["input"]["candidates"][0],"remember")]});
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().execute_batch(
+                "CREATE TRIGGER synthetic_consolidation_fault BEFORE UPDATE OF state ON jobs WHEN NEW.state='done' \
+                 AND NEW.kind='consolidate' BEGIN SELECT RAISE(ABORT,'synthetic completion fault'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.complete(&work, output.clone()).is_err());
+    let receipts = |f: &Fixture| f.stored::<i64>(&format!("SELECT count(*) FROM graph_commits WHERE command_id='consolidate/{id}'"));
+    assert_eq!(receipts(&f), 0, "consolidation receipt committed without its completion");
+    assert_eq!(f.stored::<String>(&format!("SELECT state FROM jobs WHERE id='{id}'")), "leased");
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='knowledge'"), 0);
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().execute_batch("DROP TRIGGER synthetic_consolidation_fault")?;
+            Ok(())
+        })
+        .unwrap();
+    let result = f.complete(&work, output.clone()).unwrap();
+    assert_eq!(result["candidate_count"], 1);
+    assert_eq!((receipts(&f), f.stored::<String>(&format!("SELECT state FROM jobs WHERE id='{id}'"))), (1, "done".into()));
+    assert!(matches!(f.complete(&work, output), Err(Error::Conflict(_))));
+    assert_eq!(receipts(&f), 1);
+}
+
+// Review-B #9: a job whose preparation fails is set aside within the same claim pass,
+// uncharged and without backoff, so the next eligible job is delivered by that claim.
+#[test]
+fn failing_preparation_is_set_aside_uncharged_within_the_claim_pass() {
+    let f = Fixture::new();
+    f.seed();
+    let first = f.claim("contract", "thread", Some(vec!["extract".into()]))["work"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.graph
+        .store
+        .write(|tx| {
+            tx.sql().execute(
+                "UPDATE jobs SET payload=json_set(payload,'$.windows','corrupt'),state='pending',owner=NULL,\
+                    lease_until=NULL WHERE id=?",
+                [&first],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = f.stored::<String>(&format!("SELECT attempts||':'||available_at FROM jobs WHERE id='{first}'"));
+    f.capture("two", "other", "The relay cabinet uses brass hinges.", "user", "contract", json!({}), "2026-10-18T13:00:00Z");
+    let claimed = f.processing.claim(Claim {
+        agent: "fixture".into(),
+        timezone_name: "UTC".into(),
+        compaction: Some(Compaction { source: "contract".into(), conversation_id: "other".into() }),
+        exclude: vec![],
+        consolidate_now: false,
+        kinds: Some(vec!["extract".into()]),
+        consolidation_start: None,
+        consolidation_end: None,
+        continuous: false,
+        batch_size: 16,
+    });
+    let claimed = claimed.unwrap_or_else(|e| panic!("claim pass stopped at the failing preparation: {e:?}"));
+    let work = &claimed["work"][0];
+    assert_ne!(work["id"], first.as_str(), "{claimed}");
+    assert!(work["input"]["windows"][0]["text"].as_str().unwrap().contains("brass hinges"));
+    assert_eq!(
+        f.stored::<String>(&format!("SELECT state||':'||attempts||':'||available_at FROM jobs WHERE id='{first}'")),
+        format!("pending:{before}"),
+        "undelivered preparation charged an attempt or backoff"
+    );
+    assert!(f.stored::<Option<String>>(&format!("SELECT error FROM jobs WHERE id='{first}'")).is_some(), "failure must stay visible");
 }

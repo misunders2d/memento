@@ -588,6 +588,9 @@ impl Processing {
         let mut work = vec![];
         // A failed response must not strand the leases it already prepared.
         let mut held = vec![];
+        // Jobs whose preparation failed in this pass; the pass moves on to the next one.
+        let mut excluded = command.exclude.clone();
+        let mut prepared_error = None;
         let withhold = |held: &[crate::jobs::Job]| {
             for job in held {
                 let _ = self.queue.unclaim(job);
@@ -604,7 +607,7 @@ impl Processing {
             loop {
                 let Some(job) = self
                     .queue
-                    .claim(&[kind.into()], &command.exclude)
+                    .claim(&[kind.into()], &excluded)
                     .inspect_err(|_| withhold(&held))?
                 else {
                     break;
@@ -780,14 +783,24 @@ impl Processing {
                         held.push(job);
                         break;
                     }
+                    Err(error) if kind == "extract" => {
+                        // An undelivered extraction is set aside for this pass without an
+                        // attempt or backoff, its error kept visible (its job key fences the
+                        // cursor); the pass continues with the next eligible job.
+                        let _ = self
+                            .queue
+                            .set_aside(&job, crate::jobs::error_category(&error));
+                        excluded.push(job.id.clone());
+                        prepared_error.get_or_insert(error);
+                        continue;
+                    }
                     Err(error) => {
-                        // Extraction retries with backoff (its job key fences the cursor);
-                        // a consolidation batch fails so its candidates are rebatched.
+                        // A consolidation batch fails so its candidates are rebatched.
                         let _ = self.queue.fail(
                             &job,
                             crate::jobs::JobFailure {
                                 category: crate::jobs::error_category(&error),
-                                retryable: kind == "extract",
+                                retryable: false,
                                 retry_after: None,
                             },
                         );
@@ -795,6 +808,12 @@ impl Processing {
                         return Err(error);
                     }
                 }
+            }
+        }
+        // Nothing deliverable: the preparation failure stays the caller's error.
+        if work.is_empty() {
+            if let Some(error) = prepared_error {
+                return Err(error);
             }
         }
         // Post-scheduling count of what this caller could claim now, using the queue's
@@ -872,6 +891,17 @@ impl Processing {
         let mut lap = std::time::Instant::now();
         let (job, context) = self.leased(&command.id, &command.owner)?;
         crate::work_timing::lap("complete_leased", &mut lap);
+        // A receipt that exists before this call identifies a replay: only then may an
+        // older release's receipt still need its job completed. A fresh commit completes
+        // its job in the same transaction, so success never needs a second write.
+        let replay = self.graph.store.read(|tx| {
+            Ok(one(
+                tx.sql(),
+                "SELECT 1 AS present FROM graph_commits WHERE command_id=?",
+                [format!("{}/{}", job.kind, job.id)],
+            )?
+            .is_some())
+        })?;
         let result = if job.kind == "extract" {
             self.extractor.apply(
                 &job,
@@ -893,11 +923,13 @@ impl Processing {
         };
         match result {
             Ok(result) => {
-                // The commit already completed the job; this only finishes a job whose
-                // receipt an older release committed without completing it.
-                lap = std::time::Instant::now();
-                self.queue.complete_receipt(&job, &result)?;
-                crate::work_timing::lap("complete_queue", &mut lap);
+                if replay {
+                    // Identified receipt replay: finish a job whose receipt an older
+                    // release committed without completing it.
+                    lap = std::time::Instant::now();
+                    self.queue.complete_receipt(&job, &result)?;
+                    crate::work_timing::lap("complete_queue", &mut lap);
+                }
                 Ok(result)
             }
             Err(error) => {

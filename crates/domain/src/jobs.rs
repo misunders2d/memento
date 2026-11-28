@@ -236,6 +236,18 @@ impl Queue {
             Ok(())
         })
     }
+    /// An undelivered lease whose preparation failed: back to pending with its attempt
+    /// refunded and no backoff, the error class kept visible on the job.
+    pub fn set_aside(&self, job: &Job, category: &str) -> Result<()> {
+        self.graph.store.write(|tx| {
+            tx.sql().execute(
+                "UPDATE jobs SET state='pending',owner=NULL,lease_until=NULL,attempts=max(attempts-1,0),error=? \
+                    WHERE id=? AND state='leased' AND owner=?",
+                params![category, job.id, job.owner],
+            )?;
+            Ok(())
+        })
+    }
     pub fn fail(&self, job: &Job, failure: JobFailure) -> Result<()> {
         let delay = failure.retry_after.unwrap_or_else(|| {
             Duration::from_secs(
