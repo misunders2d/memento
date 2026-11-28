@@ -828,42 +828,26 @@ impl Retrieval {
         Ok(())
     }
     /// J3 (additive): eligible automatic lexical targets main's OR window (k per source)
-    /// could not reach because ineligible rows filled it, admitted by the automatic cosine
-    /// floor as main admits OR discoveries.
+    /// could not reach because ineligible rows filled it. The rows after that window, in bm25
+    /// order up to `AUTOMATIC_LEXICAL_SCAN` per source, each scored by its best current
+    /// automatic vector; a row counts toward the k per source only once it passes the
+    /// automatic cosine floor and live eligibility and was not already delivered (recheck2-B
+    /// #2), so sub-floor or ineligible rows never spend the quota. Also counts sources whose
+    /// scan ended at the bound short of k admitted targets (`lexical_scan_capped`).
     fn lexical_extras(
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
         skip: &HashSet<String>,
     ) -> Result<BTreeMap<String, Value>> {
-        let PassInputs { tx, db, request, scope, limit, vector, deadline, timings, .. } = *inputs;
-        let (hits, capped) =
-            Self::discover_beyond(tx, &literal(&request.query, true), limit, scope, allowed, vector, deadline)?;
+        let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
+        let query = literal(&request.query, true);
+        let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip);
         timings.add(Stage::KeywordSql, take_keyword_sql());
+        let (rows, capped) = found?;
         timings.count(Count::LexicalScanCapped, capped);
-        let mut out = BTreeMap::new();
-        for hit in hits {
-            let cosine = hit.cosine;
-            let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
-            let id = key(&record).to_owned();
-            if skip.contains(&id)
-                || (cosine as f64) < floor(&record, true)
-                || !automatic_allowed(db, &record)?
-            {
-                continue;
-            }
-            let semantic = (cosine as f64) >= floor(&record, false);
-            records::merge(
-                &mut record,
-                json!({"cosine":cosine,"score":cosine as f64+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
-            );
-            out.entry(id).or_insert(record);
-        }
-        Ok(out)
+        Ok(rows.into_iter().map(|(_, record)| (key(&record).to_owned(), record)).collect())
     }
-    /// The rows after main's automatic OR window: each source's next rows in bm25 order up
-    /// to `AUTOMATIC_LEXICAL_SCAN`, at most k eligible targets per source, one hit per target
-    /// (its best eligible vector). Also returns how many sources ended their scan at the bound
-    /// short of k eligible targets (`lexical_scan_capped`).
+    #[allow(clippy::too_many_arguments)]
     fn discover_beyond(
         tx: &ReadTxn<'_>,
         query: &str,
@@ -872,13 +856,16 @@ impl Retrieval {
         allowed: Option<&str>,
         vector: &[f32; 768],
         deadline: Instant,
-    ) -> Result<(Vec<SearchHit>, usize)> {
+        skip: &HashSet<String>,
+    ) -> Result<(Vec<(SearchHit, Value)>, usize)> {
+        let db = tx.sql();
         let k = (limit * 4).min(100);
         let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
+        let rows = keyword_ids(tx, query, scan, scope, allowed)?;
         let mut seen = HashMap::<String, usize>::new();
         let mut kept = HashMap::<String, usize>::new();
-        let mut hits = Vec::new();
-        for (kind, id, version) in keyword_ids(tx, query, scan, scope, allowed)? {
+        let mut out = Vec::<(SearchHit, Value)>::new();
+        for (kind, id, version) in rows {
             check(deadline)?;
             let position = seen.entry(kind.clone()).or_default();
             *position += 1;
@@ -898,14 +885,29 @@ impl Retrieval {
                 }
             }
             let Some((seq, cosine)) = best else { continue };
-            *kept.entry(kind.clone()).or_default() += 1;
-            hits.push(SearchHit { seq, target: id, kind, version, cosine });
+            let hit = SearchHit { seq, target: id, kind: kind.clone(), version, cosine };
+            let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
+            let target = key(&record);
+            if skip.contains(target)
+                || out.iter().any(|(_, r)| key(r) == target)
+                || (cosine as f64) < floor(&record, true)
+                || !automatic_allowed(db, &record)?
+            {
+                continue;
+            }
+            *kept.entry(kind).or_default() += 1;
+            let semantic = (cosine as f64) >= floor(&record, false);
+            records::merge(
+                &mut record,
+                json!({"cosine":cosine,"score":cosine as f64+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
+            );
+            out.push((hit, record));
         }
         let capped = seen
             .iter()
             .filter(|(kind, n)| **n >= scan && kept.get(*kind).copied().unwrap_or(0) < k)
             .count();
-        Ok((hits, capped))
+        Ok((out, capped))
     }
     // All-term literal admission, then OR discovery: (AND targets, OR-only targets, discovered hits).
     fn lexical_discovery(

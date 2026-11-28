@@ -1,6 +1,7 @@
 // J3: automatic lexical discovery applies eligibility before its top-k. `discover` is main's
 // (identical to the verbatim copy below for both modes); the additive `discover_beyond`
-// adds only eligible targets main's top-k hid behind ineligible rows. Parked candidates
+// adds only eligible targets main's top-k hid behind ineligible rows (cosine floor and live
+// eligibility applied before a row counts toward k). Parked candidates
 // stay searchable.
 // Verbatim pre-J3 Retrieval::discover.
 #[allow(clippy::too_many_arguments)]
@@ -119,7 +120,8 @@ fn j3_discover(f: &Fixture, query: &str, automatic: bool, before: bool) -> Vec<(
         if automatic {
             // Main's discovery, then the additive rows beyond its window.
             let far = Instant::now() + std::time::Duration::from_secs(60);
-            hits.extend(Retrieval::discover_beyond(tx, &literal(query, true), 6, None, None, &vector, far)?.0);
+            let beyond = Retrieval::discover_beyond(tx, &literal(query, true), 6, None, None, &vector, far, &HashSet::new())?;
+            hits.extend(beyond.0.into_iter().map(|(hit, _)| hit));
         }
         Ok(())
     }).unwrap();
