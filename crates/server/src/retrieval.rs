@@ -109,7 +109,6 @@ fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
         .then_with(|| number(b, "_feedback", 0.).total_cmp(&number(a, "_feedback", 0.)))
         .then_with(|| key(a).cmp(key(b)))
 }
-#[cfg(test)]
 fn effective_query(request: &RecallRequest) -> String {
     if request.automatic {
         automatic_query(&request.query, &request.context)
@@ -306,45 +305,34 @@ impl Retrieval {
         request: &RecallRequest,
         deadline: Instant,
         timings: &RecallTimings,
-    ) -> Result<([f32; 768], String)> {
+    ) -> Result<[f32; 768]> {
+        let text = effective_query(request);
         let mut timing = memento_embedding::QueryTiming::default();
-        // J1: an automatic query embeds a token-bounded text; the cut is tokenizer work.
-        let cut = Instant::now();
-        let text = if request.automatic {
-            bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS)
-                .map_err(|_| Error::Unavailable("Native query encoding failed"))?
-        } else {
-            request.query.clone()
-        };
-        let cut = cut.elapsed();
         // A busy foreground lane is waited for only until the request deadline.
         let vector = self
             .model
             .encode_query_until(&text, Some(deadline), &mut timing);
-        timing.tokenize += cut;
         timings.embedding(&timing);
-        let vector = vector.map_err(|e| match e {
+        vector.map_err(|e| match e {
             memento_embedding::Error::Deadline => {
                 Error::Unavailable("Native query encoding deadline expired")
             }
             _ => Error::Unavailable("Native query encoding failed"),
-        })?;
-        Ok((vector, text))
+        })
     }
-    /// `query` is the text the vector encodes (J1); the passage scorer reads the same text.
     pub fn recall_vector(
         &self,
         request: &RecallRequest,
-        query: &str,
         vector: &[f32; 768],
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
+        let query = effective_query(request);
         let score = |documents: &[&str], until: Instant| {
             let mut waited = Duration::ZERO;
             let logits = self
                 .text_reranker
-                .score(query, documents, until, &mut waited);
+                .score(&query, documents, until, &mut waited);
             timings.add(Stage::ScorerLockWait, waited);
             logits
         };
@@ -1873,11 +1861,11 @@ impl Recall for Retrieval {
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
         let at = Instant::now();
-        let encoded = self.encode(request, deadline, timings);
+        let vector = self.encode(request, deadline, timings);
         timings.lap(Stage::Embedding, at);
-        let (vector, query) = encoded?;
+        let vector = vector?;
         check(deadline)?;
-        self.recall_vector(request, &query, &vector, deadline, timings)
+        self.recall_vector(request, &vector, deadline, timings)
     }
     fn ready(&self) -> bool {
         self.projection.ready(Tier::Hot)
@@ -2002,43 +1990,13 @@ fn source_label(row: &Value) -> String {
         .map(|s| format!(" (source {})", &s[..s.len().min(10)]))
         .unwrap_or_default()
 }
-// A short or referring automatic message that needs its preceding turn to mean anything.
-fn follows_up(query: &str, context: &str) -> bool {
+fn automatic_query(query: &str, context: &str) -> String {
     static FOLLOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:and\b|what about\b|how about\b|continue\b|go on\b|а\b|как насчет\b|что насчет\b)|^(?:what|how|why|when|where|which)\b.{0,100}\b(?:it|that|this|those|them|same)\b|^(?:does|do|can|could|would|should|is|are|will)\s+(?:it|that|this|those|they|them)\b|^(?:please )?(?:do|use|apply|repeat) (?:it|that|this|the same)\b").unwrap()
     });
-    !context.trim().is_empty() && (query.split_whitespace().count() <= 2 || FOLLOW.is_match(query))
-}
-/// J1: EmbeddingGemma tokens an automatic query embeds (task prefix excluded). Chosen by
-/// the real-encoder cap fixture (`j1_query_cap_fixture`).
-const AUTO_QUERY_TOKENS: usize = 96;
-/// J1: the most recent context tokens a follow-up keeps as its antecedent.
-const ANTECEDENT_TOKENS: usize = 16;
-/// J1: the automatic query text the encoder and the passage scorer see. Today's text
-/// (message, plus the previous message for a follow-up) is unchanged when it fits in `cap`
-/// tokens. Otherwise the message keeps its first quarter and last three quarters of the
-/// budget (the tail usually carries the intent), and a follow-up's previous message keeps
-/// the budget the message leaves, at least `ANTECEDENT_TOKENS`. Anchors and lexical
-/// discovery keep the full prompt.
-fn bounded_automatic_query(
-    model: &EmbeddingModel,
-    query: &str,
-    context: &str,
-    cap: usize,
-) -> memento_embedding::Result<String> {
-    let legacy = automatic_query(query, context);
-    let fitted = model.bounded(&legacy, cap / 4, cap - cap / 4)?;
-    if fitted == legacy || !follows_up(query, context) {
-        return Ok(fitted);
-    }
-    let budget = cap.saturating_sub(ANTECEDENT_TOKENS).max(1);
-    let message = model.bounded(query, budget / 4, budget - budget / 4)?;
-    let left = cap.saturating_sub(model.tokens(&message)?).max(ANTECEDENT_TOKENS);
-    let antecedent = model.bounded(context.trim(), left / 4, left - left / 4)?;
-    Ok(format!("{message}\nRecent conversation:\n{antecedent}"))
-}
-fn automatic_query(query: &str, context: &str) -> String {
-    if follows_up(query, context) {
+    if !context.trim().is_empty()
+        && (query.split_whitespace().count() <= 2 || FOLLOW.is_match(query))
+    {
         format!("{query}\nRecent conversation:\n{}", context.trim())
             .chars()
             .take(4096)
@@ -2301,7 +2259,6 @@ mod tests {
     include!("fix_pass_tests.rs");
     include!("differential_cases.rs");
     include!("fix_pass2_tests.rs");
-    include!("j1_fixture_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,
@@ -2330,21 +2287,6 @@ mod tests {
             date: &str,
             importance: f64,
             cosine: f32,
-            scope: &str,
-        ) -> String {
-            let mut vector = [0f32; 768];
-            vector[0] = cosine;
-            vector[1] = (1. - cosine * cosine).sqrt();
-            self.add_vector(text, kind, date, importance, &vector, scope)
-        }
-        // `add` with an explicit (e.g. real-encoder) vector.
-        fn add_vector(
-            &mut self,
-            text: &str,
-            kind: &str,
-            date: &str,
-            importance: f64,
-            vector: &[f32; 768],
             scope: &str,
         ) -> String {
             self.seq += 1;
@@ -2380,6 +2322,9 @@ mod tests {
                 )
                 .unwrap();
             let id = key(&node).to_owned();
+            let mut vector = [0f32; 768];
+            vector[0] = cosine;
+            vector[1] = (1. - cosine * cosine).sqrt();
             let seq = self.seq;
             self.store
                 .write(|tx| {
@@ -2390,7 +2335,7 @@ mod tests {
                         target: id.clone(),
                         kind: VectorKind::Node,
                         version: 1,
-                        embedding: F32Blob::from_values(vector)?,
+                        embedding: F32Blob::from_values(&vector)?,
                         current: true,
                         tier: Tier::Hot,
                     })?;

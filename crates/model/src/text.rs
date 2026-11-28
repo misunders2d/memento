@@ -77,59 +77,6 @@ impl TextProcessor {
         })
     }
 
-    /// J1: `text` unchanged when its body has at most `head + tail` tokens; otherwise its
-    /// first `head` and last `tail` tokens (cut at the pinned tokenizer's character offsets)
-    /// joined by " … ". Long pastes are pre-sliced by characters first, so tokenization
-    /// cost stays bounded by the cap, not by the paste.
-    pub fn bounded(&self, text: &str, head: usize, tail: usize) -> Result<String> {
-        let keep = head + tail;
-        // A token spans at most a few dozen characters; 32 per token covers either end.
-        let span = 32 * keep.max(1);
-        let chars = text.chars().count();
-        let sliced: String = if chars > 2 * span {
-            let first: String = text.chars().take(span).collect();
-            let last: String = text.chars().skip(chars - span).collect();
-            format!("{first} … {last}")
-        } else {
-            text.to_owned()
-        };
-        let encoded = self
-            .tokenizer
-            .encode_char_offsets(sliced.as_str(), false)
-            .map_err(|e| Error::Tokenizer(e.to_string()))?;
-        let offsets = encoded.get_offsets();
-        if offsets.len() <= keep {
-            return Ok(if chars <= 2 * span { text.to_owned() } else { sliced });
-        }
-        let boundaries: Vec<usize> = sliced
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(std::iter::once(sliced.len()))
-            .collect();
-        let length = boundaries.len() - 1;
-        let n = offsets.len();
-        // Character boundaries: the head ends where token `head` starts; the tail starts at
-        // token `n - tail`.
-        let head_end = if head == 0 { 0 } else { offsets.get(head).map_or(length, |o| o.0).min(length) };
-        let tail_start = if tail == 0 { length } else { offsets[n.saturating_sub(tail)].0.min(length) };
-        let first = sliced[..boundaries[head_end]].trim_end();
-        let last = sliced[boundaries[tail_start.max(head_end)]..].trim_start();
-        Ok(match (first.is_empty(), last.is_empty()) {
-            (true, _) => last.to_owned(),
-            (_, true) => first.to_owned(),
-            _ => format!("{first} … {last}"),
-        })
-    }
-
-    /// Tokens in `text`, special tokens excluded.
-    pub fn tokens(&self, text: &str) -> Result<usize> {
-        Ok(self
-            .tokenizer
-            .encode_char_offsets(text, false)
-            .map_err(|e| Error::Tokenizer(e.to_string()))?
-            .len())
-    }
-
     pub fn chunks(&self, text: &str, size: usize, overlap: usize) -> Result<Vec<TextChunk>> {
         if size == 0 || overlap >= size {
             return Err(Error::InvalidInput(

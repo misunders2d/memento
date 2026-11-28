@@ -417,14 +417,6 @@ impl EmbeddingModel {
     pub fn encode_audio(&self, samples: &[f32], sample_rate: u32) -> Result<[f32; DIMENSIONS]> {
         self.background().encode_audio(samples, sample_rate)
     }
-    /// J1: `text` cut to its first `head` and last `tail` tokens (unchanged when it fits).
-    pub fn bounded(&self, text: &str, head: usize, tail: usize) -> Result<String> {
-        self.core.preprocessor.bounded(text, head, tail)
-    }
-    /// Tokens in `text`, special tokens excluded.
-    pub fn tokens(&self, text: &str) -> Result<usize> {
-        self.core.preprocessor.tokens(text)
-    }
     pub fn chunks(&self, text: &str, size: usize, overlap: usize) -> Result<Vec<TextChunk>> {
         self.core.preprocessor.chunks(text, size, overlap)
     }
