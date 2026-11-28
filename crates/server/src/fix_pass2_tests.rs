@@ -218,17 +218,27 @@ fn additive_overrun_under_a_heavy_name_bucket_keeps_the_legacy_offer() {
     let query = format!("What should I tell Orla Venn? {} {}", dc_filler(70), vec!["quist"; 128].join(" "));
     let request = RecallRequest { query, effort: "cheap".into(), limit: 6, automatic: true, ..Default::default() };
     let score = |documents: &[&str], _: Instant| Ok(documents.iter().map(|_| 1.).collect());
-    let budget = std::time::Duration::from_millis(500);
+    // Deadline slack for a loaded test host (test only): the legacy offer's own cost is
+    // measured first with the additive phase off, and the budget is at least four times it.
+    ADDITIVE_OFF.with(|off| off.set(true));
+    let started = Instant::now();
+    let legacy = Retrieval::passes(&f.projection, &request, &fp_vector(), started + 30 * SECOND, &score, &RecallTimings::default());
+    let legacy_cost = started.elapsed();
+    ADDITIVE_OFF.with(|off| off.set(false));
+    legacy.expect("legacy offer without the additive phase");
+    let budget = std::time::Duration::from_millis(500).max(4 * legacy_cost);
     let timings = RecallTimings::default();
     let started = Instant::now();
     let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), started + budget, &score, &timings);
     let elapsed = started.elapsed();
     let value = timings.json_outcome(&request, elapsed, rows.as_ref().err());
-    println!("OVERRUN elapsed_ms={} {value}", elapsed.as_millis());
+    println!("OVERRUN legacy_ms={} budget_ms={} elapsed_ms={} {value}", legacy_cost.as_millis(), budget.as_millis(), elapsed.as_millis());
     let rows = rows.unwrap_or_else(|e| panic!("legacy offer discarded after {elapsed:?}: {e} {value}"));
     assert!(rows.iter().any(|r| r["id"] == person.as_str()), "{rows:?}");
     assert!(rows.iter().any(|r| r["id"] == fact.as_str() || r["connections"].as_array().is_some_and(|c| c.iter().any(|c| c["id"] == fact.as_str()))), "{rows:?}");
     assert_eq!(value["status"], "complete", "{value}");
+    // The heavy bucket still overran the additive phase's own bound: the overrun is exercised.
+    assert_eq!(value["additive"]["failed"], "deadline", "{value}");
     assert!(elapsed < budget, "{elapsed:?}");
 }
 // recheck2-B #8 measurement (no status change): how often reduced coverage fires on a
