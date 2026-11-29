@@ -313,3 +313,31 @@ fn coverage_frequency(variant: &str, high: f32, every: u32) {
         json!({"variant": variant, "facts": n, "prompts": prompts.len(), "lexical_scan_capped": capped, "name_index": name_index, "rows": rows})
     );
 }
+// Debate 2 item 3 fallback: the J3 early skip of already-delivered node/candidate rows is
+// identical output (rows, order, connections, status, additive outcome) to the read-then-skip
+// order on every differential and goal-fixture case; prints how many reads it avoided.
+#[test]
+fn j3_early_skip_of_delivered_rows_is_identical_output() {
+    let mut trimmed = 0;
+    for case in dc_cases() {
+        let view = |rows: &Result<Vec<Value>>, t: &RecallTimings| {
+            let v = t.json_outcome(&RecallRequest { automatic: true, ..Default::default() }, std::time::Duration::ZERO, rows.as_ref().err());
+            // Stable fields only: decay and scores move with the clock between the two runs.
+            let rows = rows.as_ref().ok().map(|rows| rows.iter().map(|r| json!({
+                "id": r["id"], "text": r["text"], "match": r["match"], "category": r["category"],
+                "historical": r["historical"], "connections": gf_connections(r),
+            })).collect::<Vec<_>>());
+            json!({"rows": rows, "status": v["status"], "additive": v["additive"], "counts": v["counts"]})
+        };
+        J3_TRIM_OFF.with(|o| o.set(true));
+        let (old, t_old) = dc_run(&case);
+        J3_TRIM_OFF.with(|o| o.set(false));
+        J3_TRIMMED.with(|n| n.set(0));
+        let (new, t_new) = dc_run(&case);
+        let n = J3_TRIMMED.with(std::cell::Cell::get);
+        trimmed += n;
+        assert_eq!(view(&old, &t_old), view(&new, &t_new), "{}", case.case);
+        println!("J3TRIM {} skipped_reads={n}", case.case);
+    }
+    println!("J3TRIM total skipped_reads={trimmed}");
+}

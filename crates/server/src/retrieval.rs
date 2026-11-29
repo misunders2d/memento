@@ -944,6 +944,17 @@ impl Retrieval {
             if *position <= k || kept.get(&kind).is_some_and(|n| *n >= k) {
                 continue;
             }
+            // A node or candidate row is keyed by its own id: one already delivered, or kept
+            // above, would be skipped after the vector read and hydration below, so skip it
+            // before them (same rows, same quota).
+            if matches!(kind.as_str(), "node" | "candidate")
+                && j3_trim_enabled()
+                && (skip.contains(&id) || out.iter().any(|(_, r)| key(r) == id))
+            {
+                #[cfg(test)]
+                J3_TRIMMED.with(|n| n.set(n.get() + 1));
+                continue;
+            }
             let mut best: Option<(i64, f32)> = None;
             for (seq, blob, flags) in current_vectors(tx, &kind, &id, version)? {
                 if flags["automatic"] != true {
@@ -2033,6 +2044,19 @@ thread_local! {
     static ADDITIVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Fault injection: every archive cut on this thread fails as a Cold stall.
     static COLD_STALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // J3 early skip of delivered rows: off = the read-then-skip order; count of skipped rows.
+    static J3_TRIM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static J3_TRIMMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn j3_trim_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !J3_TRIM_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 fn additive_enabled() -> bool {
     #[cfg(test)]
