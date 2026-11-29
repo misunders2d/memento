@@ -118,6 +118,9 @@ pub struct Legacy {
     /// in this store, held back so they take a context only after the facts, their recorded
     /// connections and partial names (in anchor order).
     pub common: Vec<Value>,
+    /// The rarity threshold max(16, active/100) if the common-word check read the population;
+    /// the partial lookup on the same read snapshot reuses it instead of counting again.
+    pub threshold: Option<i64>,
 }
 /// Debate 2 item 4b: a one-token entity name that is a common word here, by the partial
 /// lookup's rarity rule (more than max(16, active/100) eligible nodes carry the token).
@@ -197,6 +200,7 @@ pub fn legacy(
             break;
         }
     }
+    out.threshold = threshold;
     Ok(out)
 }
 /// Name offers for the additive phase (J2): exact names the whole prompt contains that main's
@@ -828,6 +832,7 @@ fn partials(
     vector: &[f32; 768],
     scope: Option<&str>,
     floor: f64,
+    seed: Option<i64>,
 ) -> Result<Vec<Partial>> {
     use rusqlite::OptionalExtension;
     // Item 4a: a possessive "'s" is not a name word here either.
@@ -923,7 +928,8 @@ fn partials(
     // Lazy (debate 2 item 2): a df probe capped at 17 settles every token with df <= 16 (rare
     // at any population); only a token past it needs the population count, read at most once
     // on this cut, and then the probe capped at threshold + 1 as before.
-    let mut threshold: Option<i64> = None;
+    // `seed`: the same snapshot's threshold when the common-word check already counted it.
+    let mut threshold: Option<i64> = seed;
     let df = |token: &str, cap: i64| -> Result<i64> {
         let at = Instant::now();
         let df = db.query_row(
@@ -1049,6 +1055,7 @@ pub fn add_partials(
     facts: &[Value],
     output: &mut Vec<Value>,
     limit: usize,
+    threshold: Option<i64>,
 ) -> Result<()> {
     let budget = 2.min(limit);
     let contexts = |rows: &[Value]| {
@@ -1059,7 +1066,7 @@ pub fn add_partials(
     if budget == 0 || contexts(output) >= budget {
         return Ok(());
     }
-    let candidates = partials(db, query, vector, scope, floor)?;
+    let candidates = partials(db, query, vector, scope, floor, threshold)?;
     let placing = Instant::now();
     let placed = place(db, scope, facts, output, limit, budget, candidates);
     note(Stage::PartialPlace, placing);
@@ -2452,7 +2459,7 @@ pub(crate) mod name_sql_scale {
         let legacy = legacy(db, prompt, 6, None, true)?;
         let at = timings.lap(crate::recall_timings::Stage::NameAnchors, at);
         let mut output = legacy.anchors.clone();
-        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6)?;
+        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6, legacy.threshold)?;
         let at = timings.lap(crate::recall_timings::Stage::PartialAnchors, at);
         let mut checks = Vec::new();
         let mut aliases = None;

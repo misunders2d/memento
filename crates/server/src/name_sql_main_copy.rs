@@ -476,8 +476,16 @@ pub(super) mod equivalence {
                 // Item 4a intentionally drops a possessive "s" from partial-name tokens.
                 for floor in [-1.0, 0.0].into_iter().filter(|_| super::without_possessive(prompt) == *prompt) {
                     let main = partial_view(partials_main(db, prompt, &query, *scope, floor)?);
-                    let new = partial_view(partials(db, prompt, &query, *scope, floor)?);
+                    let new = partial_view(partials(db, prompt, &query, *scope, floor, None)?);
                     assert_eq!(main, new, "partials {prompt:?} {scope:?} {floor}");
+                }
+                // The threshold the common-word check read on this snapshot seeds the partial
+                // lookup without changing its output.
+                let seed = legacy(db, prompt, 6, *scope, true)?.threshold;
+                for floor in [-1.0, 0.0] {
+                    let seeded = partial_view(partials(db, prompt, &query, *scope, floor, seed)?);
+                    let fresh = partial_view(partials(db, prompt, &query, *scope, floor, None)?);
+                    assert_eq!(seeded, fresh, "seeded partials {prompt:?} {scope:?} {floor} seed={seed:?}");
                 }
                 compared += 1;
             }
