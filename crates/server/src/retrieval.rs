@@ -663,6 +663,8 @@ impl Retrieval {
             request.limit
         };
         // Entity anchors/connections are recall context, not period-ranked memories.
+        // Nested SQL-family clocks of this thread belong to this cut from here on.
+        timings.absorb_notes(true);
         let mut clock = Instant::now();
         // Each stage's time is recorded before its error propagates.
         // Main's name selection, unchanged; whole-prompt names are offered only afterwards.
@@ -672,6 +674,7 @@ impl Retrieval {
             anchors::legacy(db, &request.query, limit, scope, request.automatic)
         };
         clock = timings.lap(Stage::NameAnchors, clock);
+        timings.absorb_notes(false);
         let anchors::Legacy { anchors: named, parked, gate, found } = named?;
         timings.count(Count::Named, named.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
@@ -765,6 +768,7 @@ impl Retrieval {
         let mut emit = Emitter::new(named);
         Self::emit_rows(&inputs, &mut emit, records, &and_targets, &or_only)?;
         clock = timings.lap(Stage::Rows, clock);
+        timings.absorb_notes(false);
         if period.is_none() {
             let before = emit.output.len();
             anchors::add_partials(
@@ -780,6 +784,7 @@ impl Retrieval {
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
         }
         clock = timings.lap(Stage::PartialAnchors, clock);
+        timings.absorb_notes(false);
         // The legacy offer is final here. A held parked anchor that may still be placed (no
         // current offer yet) keeps its slot and context reserved from the additions.
         let held = parked.filter(|_| request.automatic);
@@ -792,6 +797,7 @@ impl Retrieval {
         if additive_enabled() && !(need_archive && !archive) {
             Self::additive(&inputs, allowed, &mut emit, &found, &or_only, reserve);
             timings.lap(Stage::Additive, clock);
+            timings.absorb_notes(false);
         }
         // J11 parked policy over every rendered row, legacy and additive alike, with the held
         // fallback chosen only now that all current offers are known.
@@ -1364,6 +1370,7 @@ impl Retrieval {
                 )?);
             }
             let mut connections = Vec::new();
+            let related = Instant::now();
             if row["tier"] == "durable" && period.is_none() && records::meaningful(db, &row)? {
                 for endpoint in records::related(db, key(&row), 1, scope)? {
                     if !records::entity_type(db, endpoint["type"].as_str().unwrap_or(""))? {
@@ -1388,6 +1395,7 @@ impl Retrieval {
                     connections.push((endpoint, base));
                 }
             }
+            crate::recall_timings::note(Stage::ConnectionRelated, related);
             if request.automatic {
                 Self::render_automatic(db, &mut row, full, &connections)?;
             }
@@ -1414,7 +1422,10 @@ impl Retrieval {
                 }
                 let mut rendered = base.clone();
                 rendered.as_object_mut().unwrap().remove("name");
-                if let Some(mut anchor) = anchors::from_connection(db, &rendered, scope)? {
+                let at = Instant::now();
+                let anchor = anchors::from_connection(db, &rendered, scope);
+                crate::recall_timings::note(Stage::ConnectionRender, at);
+                if let Some(mut anchor) = anchor? {
                     anchor["match"] = json!("recorded_connection");
                     anchor["basis_memory_id"] = basis["id"].clone();
                     anchor["score"] = basis["score"].clone();

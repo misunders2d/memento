@@ -5,12 +5,20 @@ use memento_core::{Error, Result};
 use memento_domain::unicode::{name_contained as contained, name_tokens as tokens};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use crate::recall_timings::{Stage, note};
 use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
 /// Existing tokenizer, shared by full-name anchors and grounded one-hop subject admission.
 pub fn contains_name(name: &str, text: &str) -> bool {
     contained(name, &tokens(text))
 }
 pub fn connection_name_matches(db: &Connection, item: &Value, query: &str) -> Result<bool> {
+    let at = Instant::now();
+    let matched = connection_name_matches_inner(db, item, query);
+    note(Stage::ConnectionCheck, at);
+    matched
+}
+fn connection_name_matches_inner(db: &Connection, item: &Value, query: &str) -> Result<bool> {
     let request = tokens(query);
     let overlaps = |name: &str| {
         tokens(name_head(name))
@@ -25,15 +33,19 @@ pub fn connection_name_matches(db: &Connection, item: &Value, query: &str) -> Re
         return Ok(true);
     }
     // The same reviewed merge lineage as T1; aliases never create or merge identities here.
+    let at = Instant::now();
     let mut aliases = db.prepare("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT a.text FROM alias_fts a JOIN canonical c ON c.source=a.id WHERE c.target=?")?;
+    let mut matched = false;
     for alias in aliases.query_map([item["id"].as_str().unwrap()], |row| {
         row.get::<_, String>(0)
     })? {
         if overlaps(&alias?) {
-            return Ok(true);
+            matched = true;
+            break;
         }
     }
-    Ok(false)
+    note(Stage::ConnectionAlias, at);
+    Ok(matched)
 }
 fn identity(text: &str) -> String {
     text.to_lowercase()
@@ -88,7 +100,10 @@ pub fn legacy(
         .enumerate()
         .take(budget * 2 + usize::from(defer_parked))
     {
-        if let Some(anchor) = render(db, &item, scope, &spelled, false)? {
+        let at = Instant::now();
+        let rendered = render(db, &item, scope, &spelled, false);
+        note(Stage::NamesRender, at);
+        if let Some(anchor) = rendered? {
             // J11 (the one named exception to main's selection): a held parked anchor is set
             // aside before slots are allocated, so it takes neither a slot nor the archive-
             // admission count from a current offer.
@@ -265,13 +280,16 @@ fn exact(
         records::NODE_SUMMARY
     );
     let missing = || Error::Unavailable("Entity name row is unavailable");
-    for row in rows(
+    let at = Instant::now();
+    let posted = rows(
         db,
         &format!(
             "SELECT n.id,n.version,substr(n.text,1,240) AS text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {visible} ORDER BY bm25(node_fts),n.id LIMIT 64"
         ),
         params![matched, scope],
-    )? {
+    );
+    let mut at = note(Stage::NamesPosting, at);
+    for row in posted? {
         let id = row["id"].as_str().unwrap();
         if contained(row["text"].as_str().unwrap_or(""), request) && !found.contains_key(id) {
             let full = one(
@@ -282,30 +300,37 @@ fn exact(
             found.insert(id.to_owned(), full.ok_or_else(missing)?);
         }
     }
+    at = note(Stage::NamesLoad, at);
     let aliases = format!(
         "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
     );
-    for row in rows(db, &aliases, params![matched, scope])? {
+    let posted = rows(db, &aliases, params![matched, scope]);
+    at = note(Stage::NamesAlias, at);
+    for row in posted? {
         let (id, alias) = (row["id"].as_str().unwrap(), row["alias"].as_str());
         if contained(alias.unwrap_or(""), request) && !found.contains_key(id) {
             let full = one(db, &node, params![id, row["version"].as_i64(), alias])?;
             found.insert(id.to_owned(), full.ok_or_else(missing)?);
         }
     }
+    at = note(Stage::NamesLoad, at);
     let candidate = "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.id=?1";
-    for row in rows(
+    let posted = rows(
         db,
         &format!(
             "SELECT c.id,c.text FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
         ),
         params![matched, scope],
-    )? {
+    );
+    at = note(Stage::NamesPosting, at);
+    for row in posted? {
         let id = row["id"].as_str().unwrap();
         if contained(row["text"].as_str().unwrap_or(""), request) && !found.contains_key(id) {
             let full = one(db, candidate, [id])?;
             found.insert(id.to_owned(), full.ok_or_else(missing)?);
         }
     }
+    note(Stage::NamesLoad, at);
     Ok(found)
 }
 fn visible_node() -> String {
@@ -771,14 +796,17 @@ fn partials(
         entry.1.extend(overlap);
         entry.2 |= pure_name;
     };
-    for row in rows(
+    let at = Instant::now();
+    let posted = rows(
         db,
         &format!(
             "SELECT {},n.text AS name,{count},NULL AS alias,'durable' AS tier FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {eligible} ORDER BY bm25(node_fts),n.id LIMIT 64",
             records::NODE_SUMMARY
         ),
         params![matched, scope],
-    )? {
+    );
+    note(Stage::PartialPosting, at);
+    for row in posted? {
         let name = row["name"].as_str().unwrap().to_owned();
         collect(row, &name);
     }
@@ -786,28 +814,37 @@ fn partials(
         "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT {},n.text AS name,{count},alias_fts.text AS alias,'durable' AS tier FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {eligible} ORDER BY bm25(alias_fts),n.id LIMIT 64",
         records::NODE_SUMMARY
     );
-    for row in rows(db, &aliases, params![matched, scope])? {
+    let at = Instant::now();
+    let posted = rows(db, &aliases, params![matched, scope]);
+    note(Stage::PartialAlias, at);
+    for row in posted? {
         let alias = row["alias"].as_str().unwrap().to_owned();
         collect(row, &alias);
     }
-    for row in rows(
+    let at = Instant::now();
+    let posted = rows(
         db,
         &format!(
             "SELECT c.id,1 AS version,c.type,c.text,c.text AS name,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
         ),
         params![matched, scope],
-    )? {
+    );
+    note(Stage::PartialPosting, at);
+    for row in posted? {
         let name = row["name"].as_str().unwrap().to_owned();
         collect(row, &name);
     }
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let active_count: i64 = db.query_row(
+    let at = Instant::now();
+    let active_count = db.query_row(
         &format!("SELECT count(*) FROM node_versions n WHERE {active}"),
         params![Option::<i64>::None, scope],
-        |r| r.get(0),
-    )?;
+        |r| r.get::<_, i64>(0),
+    );
+    note(Stage::PartialPopulation, at);
+    let active_count = active_count?;
     let threshold = 16.max(active_count / 100);
     let mut rarity = BTreeMap::new();
     let query_norm = vector
@@ -822,18 +859,23 @@ fn partials(
     for (_, (mut item, overlap, pure_name)) in found {
         let id = item["id"].as_str().unwrap();
         let version = item["version"].as_i64().unwrap();
-        if legacy_only(db, id, version)? {
+        let at = Instant::now();
+        let only = legacy_only(db, id, version);
+        note(Stage::PartialVectors, at);
+        if only? {
             continue;
         }
         let mut rare = Vec::new();
         for token in &overlap {
             if !rarity.contains_key(token) {
-                let df: i64 = db.query_row(
+                let at = Instant::now();
+                let df = db.query_row(
                     &format!("SELECT count(*) FROM (SELECT n.id FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} LIMIT ?3)"),
                     params![quoted(token), scope, threshold + 1],
-                    |r| r.get(0),
-                )?;
-                rarity.insert(token.clone(), df <= threshold);
+                    |r| r.get::<_, i64>(0),
+                );
+                note(Stage::PartialDf, at);
+                rarity.insert(token.clone(), df? <= threshold);
             }
             if rarity[token] {
                 rare.push(token.clone());
@@ -848,9 +890,11 @@ fn partials(
         } else {
             "candidate"
         };
+        let at = Instant::now();
         let bytes: Option<Vec<u8>> = db
             .query_row("SELECT b.embedding FROM vector_items i JOIN vector_blobs b ON b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1 ORDER BY i.seq LIMIT 1", params![id, kind, version], |r| r.get(0))
             .optional()?;
+        note(Stage::PartialVectors, at);
         let Some(bytes) = bytes else { continue };
         let values = memento_core::F32Blob::from_bytes(bytes)?.values();
         let norm = values
@@ -918,6 +962,26 @@ pub fn add_partials(
         return Ok(());
     }
     let candidates = partials(db, query, vector, scope, floor)?;
+    let placing = Instant::now();
+    let placed = place(db, scope, facts, output, limit, budget, candidates);
+    note(Stage::PartialPlace, placing);
+    placed
+}
+// Corroboration, placement and rendering of the qualified partial candidates.
+fn place(
+    db: &Connection,
+    scope: Option<&str>,
+    facts: &[Value],
+    output: &mut Vec<Value>,
+    limit: usize,
+    budget: usize,
+    candidates: Vec<Partial>,
+) -> Result<()> {
+    let contexts = |rows: &[Value]| {
+        rows.iter()
+            .filter(|r| r["category"] == "entity_context")
+            .count()
+    };
     let mut spelled = BTreeMap::<(String, String), Vec<String>>::new();
     for candidate in &candidates {
         spelled

@@ -53,7 +53,60 @@ keys!(
     Additive = "additive",
     Scorer = "scorer",
     ScorerLockWait = "scorer_lock_wait",
+    // Name-SQL families (debate 2 item 2), nested: noted by `note` on the request thread.
+    // Inside `name_anchors`: main's exact names. Node/candidate postings, the alias
+    // merge-chain read, the summary loads of contained rows, and rendering.
+    NamesPosting = "names_posting",
+    NamesAlias = "names_alias",
+    NamesLoad = "names_load",
+    NamesRender = "names_render",
+    // Inside `partial_anchors`: node/candidate postings, the alias merge-chain read, the
+    // eligible-population count, the per-token df probes, the keyed vector reads, and
+    // corroboration/placement/rendering.
+    PartialPosting = "partial_posting",
+    PartialAlias = "partial_alias",
+    PartialPopulation = "partial_population",
+    PartialDf = "partial_df",
+    PartialVectors = "partial_vectors",
+    PartialPlace = "partial_place",
+    // Inside `rows` (and `additive` for its J3 rows): one-hop endpoint reads, the
+    // recorded-connection name check (its alias merge-chain read separately), rendering.
+    ConnectionRelated = "connection_related",
+    ConnectionCheck = "connection_check",
+    ConnectionAlias = "connection_alias",
+    ConnectionRender = "connection_render",
 );
+/// Stages noted on this thread since the last [`RecallTimings::absorb_notes`].
+const NESTED: &[Stage] = &[
+    Stage::NamesPosting,
+    Stage::NamesAlias,
+    Stage::NamesLoad,
+    Stage::NamesRender,
+    Stage::PartialPosting,
+    Stage::PartialAlias,
+    Stage::PartialPopulation,
+    Stage::PartialDf,
+    Stage::PartialVectors,
+    Stage::PartialPlace,
+    Stage::ConnectionRelated,
+    Stage::ConnectionCheck,
+    Stage::ConnectionAlias,
+    Stage::ConnectionRender,
+];
+thread_local! {
+    // Nested SQL-family time on this request thread (the `keyword_sql` pattern): code that
+    // has no `RecallTimings` notes here, and the pipeline absorbs it after its stage.
+    static NOTES: [Cell<Duration>; STAGES.len()] = std::array::from_fn(|_| Cell::new(Duration::ZERO));
+}
+/// Adds the time since `since` to a nested stage of this thread and returns now.
+pub fn note(stage: Stage, since: Instant) -> Instant {
+    let now = Instant::now();
+    NOTES.with(|n| {
+        let cell = &n[stage as usize];
+        cell.set(cell.get() + (now - since));
+    });
+    now
+}
 keys!(
     Count,
     COUNTS,
@@ -110,8 +163,8 @@ pub struct RecallTimings {
 impl Default for RecallTimings {
     fn default() -> Self {
         Self {
-            stages: Default::default(),
-            counts: Default::default(),
+            stages: std::array::from_fn(|_| Cell::new(Duration::ZERO)),
+            counts: std::array::from_fn(|_| Cell::new(0)),
             pass: Cell::new("none"),
             caught_up: Cell::new(false),
             cuts: Default::default(),
@@ -148,6 +201,17 @@ pub fn failure_class(error: &memento_core::Error) -> &'static str {
     }
 }
 impl RecallTimings {
+    /// Moves this thread's noted nested-stage time into these clocks (`drain` discards it).
+    pub fn absorb_notes(&self, drain: bool) {
+        NOTES.with(|n| {
+            for stage in NESTED {
+                let noted = n[*stage as usize].replace(Duration::ZERO);
+                if !drain {
+                    self.add(*stage, noted);
+                }
+            }
+        });
+    }
     pub fn add(&self, stage: Stage, elapsed: Duration) {
         let cell = &self.stages[stage as usize];
         cell.set(cell.get() + elapsed);

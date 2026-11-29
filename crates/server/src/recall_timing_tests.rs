@@ -104,7 +104,15 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     assert!(counts["ann_hits"].as_u64().unwrap() >= 1 && counts["returned"].as_u64().unwrap() >= 1);
     assert!(counts["scorer_calls"].as_u64().unwrap() >= 1 && counts["scored_passages"].as_u64().unwrap() >= 1);
     // Measured stages are disjoint intervals inside their pass wall; the scorer overlaps validation.
-    let outside = ["queue", "embedding", "embedding_lane_wait", "embedding_tokenize", "embedding_inference", "first_pass", "archive_pass", "scorer", "scorer_lock_wait", "keyword_sql"];
+    let outside = ["queue", "embedding", "embedding_lane_wait", "embedding_tokenize", "embedding_inference", "first_pass", "archive_pass", "scorer", "scorer_lock_wait", "keyword_sql",
+        "names_posting", "names_alias", "names_load", "names_render", "partial_posting", "partial_alias", "partial_population", "partial_df", "partial_vectors", "partial_place",
+        "connection_related", "connection_check", "connection_alias", "connection_render"];
+    // Debate 2 item 2: the name-SQL families are nested in their stages.
+    let nested = |names: &[&str]| names.iter().map(|s| us(timings, s)).sum::<u64>();
+    assert!(nested(&["names_posting", "names_alias", "names_load", "names_render"]) <= us(timings, "name_anchors"), "{timings}");
+    assert!(nested(&["partial_posting", "partial_alias", "partial_population", "partial_df", "partial_vectors", "partial_place"]) <= us(timings, "partial_anchors"), "{timings}");
+    assert!(nested(&["connection_related", "connection_check", "connection_render"]) <= us(timings, "rows") + us(timings, "additive"), "{timings}");
+    assert!(us(timings, "connection_alias") <= us(timings, "connection_check"), "{timings}");
     // P0: keyword SQL is measured inside the lexical and additive stages.
     assert!(us(timings, "keyword_sql") <= us(timings, "lexical") + us(timings, "additive"), "{timings}");
     let inside: u64 = STAGES.iter().filter(|s| !outside.contains(*s)).map(|s| us(timings, s)).sum();
