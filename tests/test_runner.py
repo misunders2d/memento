@@ -304,6 +304,17 @@ def test_codex_cannot_substitute_readonly_sandbox_for_tools_disabled(tmp_path):
         runner.preset_flags('codex', tmp_path)
 
 
+def test_omp_overlay_disables_side_models_that_would_see_evidence(tmp_path):
+    flags = runner.preset_flags('omp', tmp_path)
+    overlay = runner.decode(Path(flags[flags.index('--config') + 1]).read_bytes())
+    # User settings enabled an advisor with read/grep/recall tools and a small-model
+    # stop classifier; both received the evidence in OMP 19.3.0 qualification.
+    assert overlay['advisor'] == {'enabled': False}
+    assert overlay['features'] == {'unexpectedStopDetection': 'none'}
+    assert overlay['retry'] == {'modelFallback': False, 'usageAwareFallback': False}
+    assert overlay['memory'] == {'backend': 'off'} and overlay['extensions'] == []
+
+
 def test_claude_natively_validates_consolidation_but_not_extraction(monkeypatch):
     from pydantic import ValidationError
     from memento.consolidation import Plan

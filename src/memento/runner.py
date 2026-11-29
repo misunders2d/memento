@@ -191,8 +191,17 @@ def preset_flags(preset, directory, schema=None):
                 '--no-context-files', '--no-approve', '--system-prompt', SYSTEM]
     if preset == 'omp':
         overlay = Path(directory) / 'safety.json'
+        # User settings can pair side models that also receive the evidence: the
+        # advisor (with read/grep/recall tools) and the "smart" unexpected-stop
+        # classifier. Memory/autolearn/compaction could add more model calls, and
+        # retry fallback would silently swap the launcher's model.
         overlay.write_bytes(encode({'disabledProviders': OMP_SOURCES,
-                                   'extensions': [], 'mcp': {'enableProjectConfig': False}}))
+                                   'extensions': [], 'mcp': {'enableProjectConfig': False},
+                                   'advisor': {'enabled': False},
+                                   'features': {'unexpectedStopDetection': 'none'},
+                                   'memory': {'backend': 'off'}, 'autolearn': {'enabled': False},
+                                   'compaction': {'enabled': False}, 'prewalk': {'enabled': False},
+                                   'retry': {'modelFallback': False, 'usageAwareFallback': False}}))
         return ['--print', '--mode', 'json', '--no-session', '--no-tools', '--no-lsp',
                 '--no-extensions', '--no-skills', '--no-rules', '--no-title',
                 '--config', str(overlay), '--system-prompt', SYSTEM]
