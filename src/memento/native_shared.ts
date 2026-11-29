@@ -285,17 +285,20 @@ export function installNative(api: NativeAPI, Type: typeof SchemaType, harness: 
   function applyRecall(result: RecordValue): void {
     if (typeof result.update_notice === "string" && result.update_notice) console.error(result.update_notice);
     if (result.error) warnRecall(); else if (!result.pending) recallWarned = false;
-    // A partial result is consumed here even when its notice did not fit the context budget.
-    if (typeof result.incomplete === "string" && result.incomplete)
-      console.error(`Memento recall incomplete (${result.incomplete.slice(0, 64)}); memory context may be partial.`);
-    // Reduced search coverage (status unchanged): a warning, never context.
-    if (typeof result.coverage === "string" && result.coverage)
-      console.error(`Memento recall coverage reduced (${result.coverage.slice(0, 64)}).`);
     if (typeof result.query === "string") query = result.query;
     // Keep complete conditional suggestions together under the bridge budget.
-    const source = [typeof result.update_notice === "string" ? result.update_notice : "",
-                    typeof result.context === "string" ? result.context : ""].filter(Boolean).join("\n");
+    const context = typeof result.context === "string" ? result.context : "";
+    const source = [typeof result.update_notice === "string" ? result.update_notice : "", context]
+      .filter(Boolean).join("\n");
     cache = Buffer.byteLength(source, "utf8") <= 1500 ? source : "";
+    // A partial result is consumed here even when its notice did not fit the context budget.
+    // The routine early pass (semantic_pending) stays quiet only when its notice is in the
+    // delivered context (a partial offer's nonempty context always carries it) and nothing
+    // failed; every other partial state, and a pending notice that did not fit, still warns.
+    // Reduced search coverage is metadata only (owner decision A3): no client warning.
+    if (typeof result.incomplete === "string" && result.incomplete
+        && !(result.incomplete === "semantic_pending" && !result.error && context && cache.includes(context)))
+      console.error(`Memento recall incomplete (${result.incomplete.slice(0, 64)}); memory context may be partial.`);
     shown = Array.isArray(result.shown) ? result.shown.filter((id: unknown): id is string =>
       typeof id === "string" && cache.includes(id)) : [];
   }

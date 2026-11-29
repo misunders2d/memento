@@ -970,7 +970,8 @@ def recall_fetch(config, request, timeout, *, early=False):
     status = result.get('recall_status')
     partial = status if isinstance(status, str) and status != 'complete' else None
     # Reduced search coverage with an unchanged status (name index building, lexical scan
-    # capped): carried as metadata and warned about, never as context bytes or incomplete.
+    # capped): carried as metadata only (owner decision A3), never as context bytes,
+    # incomplete or a client warning; the service logs it in recall_timing.
     coverage = result.get('recall_coverage')
     coverage = (', '.join(f'{key}={value}' for key, value in sorted(coverage.items())
                           if isinstance(key, str) and isinstance(value, (str, int)))[:64]
@@ -996,8 +997,10 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
                      (' [excerpt]' if excerpt != query else '') + '. Check applicability to the current request.')
     partial = result.get('incomplete')
     if partial == 'semantic_pending':
-        lines.append('Recall partial (semantic_pending): name and keyword matches only; the full '
-                     'semantic search is still running and may add context later.')
+        # The early pass: names and keywords over the whole prompt plus a semantic search
+        # of the bounded (shortened) query; the full-prompt request of this demand follows.
+        lines.append('Recall partial (semantic_pending): names, keywords and a shortened-query search '
+                     'only; the full-prompt search may add context later.')
     elif partial:
         # Never presented as complete recall, even with no item that fits. A notice that
         # does not fit the budget delivers no context at all (items without it would read
@@ -1746,8 +1749,6 @@ def codex_late(spool, data):
                     # Consumed even when no notice fit the late budget: never silent.
                     print('Memento recall incomplete (' + result['incomplete'] + '); memory context may be partial.',
                           file=sys.stderr)
-                if isinstance(result.get('coverage'), str):
-                    print('Memento recall coverage reduced (' + result['coverage'] + ').', file=sys.stderr)
                 context = '\n'.join(part for part in (result.get('update_notice'), result.get('context')) if part)
                 return ({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': context}}
                         if context else {})

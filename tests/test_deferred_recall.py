@@ -1,5 +1,6 @@
 """Deferred recall reuses one request at supported native delivery boundaries."""
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 import os
 import selectors
@@ -553,6 +554,92 @@ process.stdin.destroy();
             process.communicate(timeout=3)
 
 
+@pytest.mark.parametrize('harness', ['pi', 'omp'])
+def test_real_extension_warns_only_for_states_whose_notice_is_not_in_delivered_context(client, tmp_path, harness):
+    # Debate 2 item 1: a routine early offer whose `semantic_pending` notice is in the
+    # delivered context prints no stderr warning; reduced coverage never warns (owner
+    # decision A3); a real incomplete result still warns, also when its notice is shown;
+    # a full request that fails after the early offer still warns (unavailable + partial).
+    node = shutil.which('node')
+    if not node or int(subprocess.check_output([node, '--version'], text=True).lstrip('v').split('.')[0]) < 23:
+        pytest.skip('Requires Node >=23 TypeScript stripping')
+    fact = dict(id='anchor', version=1, category='entity_context', text='Odile Brack [person; personal] No recorded connections.')
+    gates = {name: threading.Event() for name in ('long paste', 'failing paste')}
+    client.gates.extend(gates.values())
+    client.routes[('long paste', 'early')] = None, early_reply(ORLA)
+    client.routes['long paste'] = gates['long paste'], {'memories': [ORLA, INVOICE]}
+    client.routes['covered topic'] = None, {'memories': [fact], 'recall_status': 'complete',
+        'recall_coverage': {'name_index': 'building', 'lexical_scan_capped': 2}}
+    client.routes['partial topic'] = None, {'memories': [fact], 'recall_status': 'archive_incomplete'}
+    client.routes[('failing paste', 'early')] = None, early_reply(ORLA)
+    client.routes['failing paste'] = gates['failing paste'], {'error': 'synthetic failure'}
+    prompts = ['long paste', 'covered topic', 'partial topic', 'failing paste']
+    source = Path(bridge.__file__).with_name('native_shared.ts')
+    observer = tmp_path / 'warnings.mjs'
+    observer.write_text('import {installNative} from ' + json.dumps(source.as_uri()) + ';\n' + '''
+import {createInterface} from 'node:readline';
+const input=createInterface({input:process.stdin})[Symbol.asyncIterator]();
+const handlers=new Map();
+const api={on:(name,fn)=>handlers.set(name,fn),registerFlag:()=>{},getFlag:()=>process.env.MEMENTO_CONFIG,registerTool:()=>{}};
+const Type=new Proxy({},{get:()=>()=>({})});
+installNative(api,Type,process.env.TEST_HARNESS);
+const ctx={cwd:process.cwd(),sessionManager:{getSessionId:()=>"native-warnings",getSessionFile:()=>undefined,getEntries:()=>[]}};
+const text=(result)=>result?.messages?.at(-1)?.content?.[0]?.text??"";
+await handlers.get("session_start")({},ctx);
+for (const prompt of JSON.parse(process.env.TEST_PROMPTS)) {
+  console.error(`<<${prompt}>>`);
+  await handlers.get("before_agent_start")({prompt,messages:[]},ctx);
+  console.log(JSON.stringify({prompt,context:text(await handlers.get("context")({messages:[]},ctx))}));
+  await input.next();
+  console.error(`<<${prompt} late>>`);
+  console.log(JSON.stringify({prompt,late:text(await handlers.get("context")({messages:[]},ctx))}));
+  await input.next();
+}
+await handlers.get("session_shutdown")({},ctx);
+process.stdin.destroy();
+''')
+    environment = {**os.environ, 'MEMENTO_CONFIG': client.spool.config_path, 'TEST_PROMPTS': json.dumps(prompts),
+        'MEMENTO_BRIDGE': str(Path(bridge.__file__).resolve()), 'MEMENTO_PYTHON': sys.executable, 'TEST_HARNESS': harness}
+    environment.pop('MEMENTO_PROCESSING', None)
+    process = subprocess.Popen([node, str(observer)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, cwd=tmp_path, env=environment)
+    def line():
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            assert selector.select(timeout=8), 'Native callback exceeded its test bound'
+        return json.loads(process.stdout.readline())
+    shown = {}
+    try:
+        for prompt in prompts:
+            shown[prompt] = line()['context']
+            if prompt in gates:
+                gates[prompt].set()  # The full request ends; the next context callback claims it.
+                wait_for(lambda: 'ready' in bridge.recall_state(client.spool, 'native-warnings'))
+            process.stdin.write('next\n')
+            process.stdin.flush()
+            shown[prompt + ' late'] = line()['late']
+            process.stdin.write('next\n')
+            process.stdin.flush()
+        _, stderr = process.communicate(timeout=5)
+        assert process.returncode == 0, stderr
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.communicate(timeout=3)
+    warnings = dict(zip(*[iter(re.split(r'<<(.+?)>>\n?', stderr)[1:])] * 2))
+    assert 'Recall partial (semantic_pending)' in shown['long paste'] and '[memory:orla]' in shown['long paste']
+    assert '[memory:invoice]' in shown['long paste late'], shown
+    assert not warnings['long paste'] and not warnings['long paste late'], warnings
+    assert '[memory:anchor]' in shown['covered topic'] and not warnings['covered topic'], warnings
+    assert 'Recall incomplete (archive_incomplete)' in shown['partial topic']
+    assert 'Memento recall incomplete (archive_incomplete)' in warnings['partial topic'], warnings
+    # The early offer itself stays quiet; the failed full request warns on both surfaces.
+    assert '[memory:orla]' in shown['failing paste'] and not warnings['failing paste'], warnings
+    assert 'not refreshed' in shown['failing paste late'], shown
+    assert 'passive recall is unavailable' in warnings['failing paste late'].lower(), warnings
+    assert 'Memento recall incomplete (semantic_pending)' in warnings['failing paste late'], warnings
+
+
 def test_index_behind_result_is_delivered_as_partial(client, monkeypatch):
     # OD2: with the semantic index lagging, the service returns indexed + live keyword/name rows
     # labelled `index_behind`; the agent always sees the partial notice, also with no item.
@@ -605,7 +692,8 @@ def test_reduced_coverage_travels_as_metadata_never_as_context_or_incomplete(cli
 
 
 @pytest.mark.parametrize('budget', [400, 10])
-def test_codex_late_reduced_coverage_reaches_the_warning_surface(client, monkeypatch, capsys, budget):
+def test_codex_late_reduced_coverage_stays_metadata_without_a_warning(client, monkeypatch, capsys, budget):
+    # Owner decision A3 (debate 2 item 1): coverage stays in HTTP/timing metadata only.
     monkeypatch.setattr(bridge, 'RECALL_WAIT', .01)
     gate = threading.Event()
     client.gates.append(gate)
@@ -624,8 +712,9 @@ def test_codex_late_reduced_coverage_reaches_the_warning_surface(client, monkeyp
     output = bridge.codex_late(client.spool, dict(session_id='lc', turn_id='lc-turn', hook_event_name='UserPromptSubmit'))
     context = output.get('hookSpecificOutput', {}).get('additionalContext', '')
     warned = capsys.readouterr().err
-    assert 'Memento recall coverage reduced (name_index=building).' in warned, (output, warned)
+    assert 'coverage reduced' not in warned.lower() and 'recall incomplete' not in warned.lower(), (output, warned)
     assert 'coverage reduced' not in context.lower() and 'incomplete' not in context.lower()
+    assert budget < 100 or '[memory:late-anchor]' in context
 
 
 def test_partial_notice_respects_budget_and_partial_state_travels_separately(client, monkeypatch):
