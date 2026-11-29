@@ -1347,6 +1347,7 @@ impl Retrieval {
             suggestions,
             media,
             additive,
+            connection_aliases,
         } = emit;
         for mut row in records {
             if output.len() >= limit {
@@ -1416,7 +1417,7 @@ impl Retrieval {
                     break;
                 }
                 if emitted_ids.contains(key(&base))
-                    || !anchors::connection_name_matches(db, &base, &request.query)?
+                    || !anchors::connection_name_matches(db, &base, &request.query, connection_aliases)?
                 {
                     continue;
                 }
@@ -1997,6 +1998,8 @@ struct Emitter {
     media: i32,
     // Set for the additive phase: rows only fill, never fold into or change an emitted row.
     additive: bool,
+    // Recorded-connection alias spellings, read once per cut on first need.
+    connection_aliases: Option<anchors::ConnectionAliases>,
 }
 impl Emitter {
     // Exact full-name/alias T1 anchors keep their existing priority and budget.
@@ -2010,6 +2013,7 @@ impl Emitter {
             suggestions: 0,
             media: 0,
             additive: false,
+            connection_aliases: None,
         }
     }
 }

@@ -12,13 +12,27 @@ use std::time::Instant;
 pub fn contains_name(name: &str, text: &str) -> bool {
     contained(name, &tokens(text))
 }
-pub fn connection_name_matches(db: &Connection, item: &Value, query: &str) -> Result<bool> {
+/// Alias spellings per merge target over the reviewed merge lineage (as T1). Read at most once
+/// per cut, the first time a recorded-connection check needs aliases (debate 2 item 2): the
+/// same merge-chain query main ran for every checked endpoint, on the same snapshot.
+pub type ConnectionAliases = std::collections::HashMap<String, Vec<String>>;
+pub fn connection_name_matches(
+    db: &Connection,
+    item: &Value,
+    query: &str,
+    aliases: &mut Option<ConnectionAliases>,
+) -> Result<bool> {
     let at = Instant::now();
-    let matched = connection_name_matches_inner(db, item, query);
+    let matched = connection_name_matches_inner(db, item, query, aliases);
     note(Stage::ConnectionCheck, at);
     matched
 }
-fn connection_name_matches_inner(db: &Connection, item: &Value, query: &str) -> Result<bool> {
+fn connection_name_matches_inner(
+    db: &Connection,
+    item: &Value,
+    query: &str,
+    aliases: &mut Option<ConnectionAliases>,
+) -> Result<bool> {
     let request = tokens(query);
     let overlaps = |name: &str| {
         tokens(name_head(name))
@@ -32,20 +46,23 @@ fn connection_name_matches_inner(db: &Connection, item: &Value, query: &str) -> 
     ) {
         return Ok(true);
     }
-    // The same reviewed merge lineage as T1; aliases never create or merge identities here.
-    let at = Instant::now();
-    let mut aliases = db.prepare("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT a.text FROM alias_fts a JOIN canonical c ON c.source=a.id WHERE c.target=?")?;
-    let mut matched = false;
-    for alias in aliases.query_map([item["id"].as_str().unwrap()], |row| {
-        row.get::<_, String>(0)
-    })? {
-        if overlaps(&alias?) {
-            matched = true;
-            break;
-        }
+    if aliases.is_none() {
+        // The same reviewed merge lineage as T1; aliases never create or merge identities here.
+        let at = Instant::now();
+        let read = (|| -> Result<ConnectionAliases> {
+            let mut map = ConnectionAliases::new();
+            let mut statement = db.prepare("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT c.target,a.text FROM alias_fts a JOIN canonical c ON c.source=a.id")?;
+            for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+                let (target, text) = row?;
+                map.entry(target).or_default().push(text);
+            }
+            Ok(map)
+        })();
+        note(Stage::ConnectionAlias, at);
+        *aliases = Some(read?);
     }
-    note(Stage::ConnectionAlias, at);
-    Ok(matched)
+    let named = aliases.as_ref().unwrap().get(item["id"].as_str().unwrap());
+    Ok(named.is_some_and(|names| names.iter().any(|alias| overlaps(alias))))
 }
 fn identity(text: &str) -> String {
     text.to_lowercase()
@@ -270,8 +287,9 @@ fn exact(
         .collect::<Vec<_>>()
         .join(" OR ");
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
+    // The entity-type test first (debate 2 item 2): same predicate, facts rejected cheaply.
     let visible = format!(
-        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {entity} AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
+        "{entity} AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
         visible_sql("n.id")
     );
     let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
@@ -301,8 +319,10 @@ fn exact(
         }
     }
     at = note(Stage::NamesLoad, at);
+    // Seeded from the matching alias rows (debate 2 item 2): only their sources can join the
+    // final read, so the merge chains walked are exactly the ones main's whole-table walk kept.
     let aliases = format!(
-        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
+        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
     );
     let posted = rows(db, &aliases, params![matched, scope]);
     at = note(Stage::NamesAlias, at);
@@ -336,7 +356,7 @@ fn exact(
 fn visible_node() -> String {
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
     format!(
-        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {entity} AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
+        "{entity} AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
         visible_sql("n.id")
     )
 }
@@ -769,8 +789,10 @@ fn partials(
         visible_sql("n.id")
     );
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
+    // The entity-type test first (debate 2 item 2): most FTS matches are facts, rejected
+    // before the per-row version and visibility subqueries; same predicate, same rows.
     let eligible = format!(
-        "{active} AND {entity} AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id)"
+        "{entity} AND {active} AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id)"
     );
     let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
     let mut found = BTreeMap::<String, (Value, HashSet<String>, bool)>::new();
@@ -810,8 +832,9 @@ fn partials(
         let name = row["name"].as_str().unwrap().to_owned();
         collect(row, &name);
     }
+    // Seeded from the matching alias rows, as in `exact` (debate 2 item 2).
     let aliases = format!(
-        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT {},n.text AS name,{count},alias_fts.text AS alias,'durable' AS tier FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {eligible} ORDER BY bm25(alias_fts),n.id LIMIT 64",
+        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT {},n.text AS name,{count},alias_fts.text AS alias,'durable' AS tier FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {eligible} ORDER BY bm25(alias_fts),n.id LIMIT 64",
         records::NODE_SUMMARY
     );
     let at = Instant::now();
@@ -837,15 +860,21 @@ fn partials(
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let at = Instant::now();
-    let active_count = db.query_row(
-        &format!("SELECT count(*) FROM node_versions n WHERE {active}"),
-        params![Option::<i64>::None, scope],
-        |r| r.get::<_, i64>(0),
-    );
-    note(Stage::PartialPopulation, at);
-    let active_count = active_count?;
-    let threshold = 16.max(active_count / 100);
+    // A token is rare when at most `threshold` = max(16, active/100) eligible nodes carry it.
+    // Lazy (debate 2 item 2): a df probe capped at 17 settles every token with df <= 16 (rare
+    // at any population); only a token past it needs the population count, read at most once
+    // on this cut, and then the probe capped at threshold + 1 as before.
+    let mut threshold: Option<i64> = None;
+    let df = |token: &str, cap: i64| -> Result<i64> {
+        let at = Instant::now();
+        let df = db.query_row(
+            &format!("SELECT count(*) FROM (SELECT n.id FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} LIMIT ?3)"),
+            params![quoted(token), scope, cap],
+            |r| r.get::<_, i64>(0),
+        );
+        note(Stage::PartialDf, at);
+        Ok(df?)
+    };
     let mut rarity = BTreeMap::new();
     let query_norm = vector
         .iter()
@@ -868,14 +897,24 @@ fn partials(
         let mut rare = Vec::new();
         for token in &overlap {
             if !rarity.contains_key(token) {
-                let at = Instant::now();
-                let df = db.query_row(
-                    &format!("SELECT count(*) FROM (SELECT n.id FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} LIMIT ?3)"),
-                    params![quoted(token), scope, threshold + 1],
-                    |r| r.get::<_, i64>(0),
-                );
-                note(Stage::PartialDf, at);
-                rarity.insert(token.clone(), df? <= threshold);
+                const FLOOR: i64 = 16;
+                let rare = if df(token, FLOOR + 1)? <= FLOOR {
+                    true
+                } else {
+                    if threshold.is_none() {
+                        let at = Instant::now();
+                        let active_count = db.query_row(
+                            &format!("SELECT count(*) FROM node_versions n WHERE {active}"),
+                            params![Option::<i64>::None, scope],
+                            |r| r.get::<_, i64>(0),
+                        );
+                        note(Stage::PartialPopulation, at);
+                        threshold = Some(FLOOR.max(active_count? / 100));
+                    }
+                    let threshold = threshold.unwrap();
+                    threshold > FLOOR && df(token, threshold + 1)? <= threshold
+                };
+                rarity.insert(token.clone(), rare);
             }
             if rarity[token] {
                 rare.push(token.clone());
@@ -1986,12 +2025,15 @@ mod name_anchor_scale {
     use memento_core::Store;
     use std::time::{Duration, Instant};
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
-        fn next(&mut self, n: usize) -> usize {
+        pub(super) fn next(&mut self, n: usize) -> usize {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((self.0 >> 33) as usize) % n
         }
+    }
+    pub(super) fn build_scale(store: &Store, nodes: usize, aliases: usize) {
+        build(store, nodes, aliases)
     }
     // Common technical words that occur in pasted logs and code; each is also a
     // well-evidenced concept/tool entity name, the realistic source of broad matches.
@@ -2007,7 +2049,7 @@ mod name_anchor_scale {
         "unit test", "pull request", "error handling", "connection pool", "rate limit",
         "health check", "cargo test", "memory leak",
     ];
-    fn word(rng: &mut Rng) -> String {
+    pub(super) fn word(rng: &mut Rng) -> String {
         const SYL: [&str; 24] = [
             "ka", "lo", "mi", "ren", "sa", "tu", "vel", "dor", "an", "is", "or", "bel", "qua", "zen",
             "fi", "mar", "go", "lin", "tra", "eko", "ul", "ny", "pe", "rho",
@@ -2230,6 +2272,215 @@ mod name_anchor_scale {
                         new_found.len(),
                         show(&old), show(&raw), show(&new)
                     );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[path = "name_sql_main_copy.rs"]
+mod name_sql_main_copy;
+#[cfg(test)]
+pub(crate) mod name_sql_scale {
+    // Debate 2 item 2 (measure first): the name-SQL families on a production-shaped store.
+    // The J2 scale fixture (120k entity nodes, 32k merge aliases) plus prose facts that share
+    // the owner prompts' function words ("what", "s", "my", "is", "our", "name"), possessive
+    // person names ("Tess's husband" shape), common-word concept/tool names and keyed
+    // vectors for the entities a partial lookup can reach. Synthetic names only.
+    // cargo test --release -p memento-server --lib -- name_sql_scale --ignored --nocapture
+    use super::name_anchor_scale::{COMMON, build_scale, word, Rng};
+    use super::*;
+    use crate::recall_timings::RecallTimings;
+    use memento_core::Store;
+    use std::time::{Duration, Instant};
+
+    const FUNCTION: [&str; 24] = [
+        "the", "user", "s", "is", "in", "our", "my", "what", "who", "name", "company", "son",
+        "husband", "team", "about", "with", "for", "on", "and", "asked", "said", "uses", "works", "quick",
+    ];
+    const ROLES: [&str; 6] = ["husband", "wife", "son", "friend", "manager", "sister"];
+    pub(crate) fn extra(store: &Store, facts: usize) {
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                let mut rng = Rng(17);
+                let mut node = db.prepare("INSERT INTO node_versions VALUES(?1,1,'c0',?2,?3,'active',NULL,NULL,NULL,0,'[\"personal\"]')")?;
+                for i in 0..facts {
+                    let mut words = Vec::new();
+                    for _ in 0..10 + rng.next(16) {
+                        words.push(match rng.next(4) {
+                            0 => COMMON[rng.next(COMMON.len())].to_string(),
+                            1 => format!("{}'s", word(&mut rng)),
+                            _ => FUNCTION[rng.next(FUNCTION.len())].to_string(),
+                        });
+                    }
+                    node.execute(params![format!("f{i:06}"), "knowledge", words.join(" ") + "."])?;
+                }
+                for i in 0..400 {
+                    let name = format!("{}'s {}", word(&mut rng), ROLES[i % ROLES.len()]);
+                    node.execute(params![format!("p{i:04}"), "person", name])?;
+                }
+                for (id, kind, name) in [("o-recall", "concept", "Recall"), ("o-xrecall", "tool", "x_recall"), ("o-bernard", "person", "Bernard"), ("o-bkelly", "person", "Bernard Kelly"), ("o-company", "concept", "Company"), ("o-name", "concept", "Name"), ("o-test", "concept", "Test")] {
+                    node.execute(params![id, kind, name])?;
+                }
+                // Merge chains (depth 2 and 3): reviewed aliases whose source was itself merged.
+                let mut merged = db.prepare("INSERT INTO node_versions VALUES(?1,1,'c0','person',?2,'merged',NULL,NULL,?3,0,'[\"personal\"]')")?;
+                for i in 0..1500 {
+                    let first = format!("mc{i:05}");
+                    let into = format!("a{:06}", i * 13 % 30_000);
+                    let alias = if i % 5 == 0 { COMMON[i % COMMON.len()].to_string() } else { word(&mut rng) };
+                    merged.execute(params![first, alias, into])?;
+                    db.execute("INSERT INTO entity_merges VALUES(?,?,'c0')", params![first, into])?;
+                    db.execute("INSERT INTO alias_fts(id,text) VALUES(?,?)", params![first, alias])?;
+                    if i % 3 == 0 {
+                        let second = format!("md{i:05}");
+                        let alias = word(&mut rng);
+                        merged.execute(params![second, alias, first])?;
+                        db.execute("INSERT INTO entity_merges VALUES(?,?,'c0')", params![second, first])?;
+                        db.execute("INSERT INTO alias_fts(id,text) VALUES(?,?)", params![second, alias])?;
+                    }
+                }
+                // Keyed vectors only where a partial lookup can arrive (multi-token names with a
+                // shared word), like the production current-vector rows.
+                let mut item = db.prepare("INSERT INTO vector_items(target,kind,version) VALUES(?1,'node',1)")?;
+                let mut blob = db.prepare("INSERT INTO vector_blobs(seq,embedding,current,generation,tier) VALUES(?1,?2,1,0,'hot')")?;
+                let ids = db.prepare("SELECT id FROM node_versions WHERE id GLOB 'b*' OR id GLOB 'p*' OR id GLOB 'w*' OR id GLOB 'o-*'")?
+                    .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in ids {
+                    item.execute([&id])?;
+                    let seq = db.last_insert_rowid();
+                    let values = (0..768).map(|_| rng.next(2001) as f32 / 1000. - 1.).collect::<Vec<f32>>();
+                    blob.execute(params![seq, values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    pub(crate) fn owner_prompts() -> Vec<(&'static str, String)> {
+        let mut out = vec![
+            ("son_plain", "what's my son's name?".to_string()),
+            ("bernard_plain", "who is Bernard in our company?".to_string()),
+            ("son_mixed", "quick test, x_recall works? what's my son's name? don't use explicit recall".to_string()),
+            ("bernard_mixed", "quick test, Recall works? who is Bernard in our company? don't use explicit recall".to_string()),
+        ];
+        for (case, prompt, _) in super::name_anchor_scale::prompts() {
+            if matches!(case, "short_named" | "question_then_log" | "code_then_question") {
+                out.push((case, prompt));
+            }
+        }
+        out
+    }
+    pub(crate) fn query_vector() -> [f32; 768] {
+        let mut rng = Rng(3);
+        std::array::from_fn(|_| rng.next(2001) as f32 / 1000. - 1.)
+    }
+    // Endpoints a recorded-connection check meets: merge targets (aliases), plain people.
+    pub(crate) fn endpoints(db: &Connection) -> Result<Vec<Value>> {
+        rows(db, "SELECT id,text AS name FROM (SELECT DISTINCT n.id,n.text FROM entity_merges m JOIN node_versions n ON n.id=m.target ORDER BY n.id LIMIT 8) UNION ALL SELECT id,text AS name FROM (SELECT id,text FROM node_versions WHERE id GLOB 'p*' ORDER BY id LIMIT 4)", [])
+    }
+    const FAMILIES: [&str; 18] = [
+        "name_anchors", "names_posting", "names_alias", "names_load", "names_render",
+        "partial_anchors", "partial_posting", "partial_alias", "partial_population", "partial_df", "partial_vectors", "partial_place",
+        "rows", "connection_check", "connection_alias", "connection_related", "connection_render", "returned",
+    ];
+    // One request's three families, timed by the nested clocks; `returned` = rows produced.
+    pub(crate) fn run(db: &Connection, prompt: &str, vector: &[f32; 768], ends: &[Value]) -> Result<(BTreeMap<&'static str, u64>, Value)> {
+        let timings = RecallTimings::default();
+        timings.absorb_notes(true);
+        let at = Instant::now();
+        let legacy = legacy(db, prompt, 6, None, true)?;
+        let at = timings.lap(crate::recall_timings::Stage::NameAnchors, at);
+        let mut output = legacy.anchors.clone();
+        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6)?;
+        let at = timings.lap(crate::recall_timings::Stage::PartialAnchors, at);
+        let mut checks = Vec::new();
+        let mut aliases = None;
+        for end in ends {
+            checks.push(connection_name_matches(db, end, prompt, &mut aliases)?);
+        }
+        timings.lap(crate::recall_timings::Stage::Rows, at);
+        timings.absorb_notes(false);
+        let stages = timings.json(&crate::RecallRequest::default(), Duration::ZERO)["stages_us"].clone();
+        let mut out = BTreeMap::new();
+        for family in FAMILIES {
+            out.insert(family, stages[family].as_u64().unwrap_or(0));
+        }
+        let identity = json!({"legacy": legacy.anchors, "parked": legacy.parked, "gate": legacy.gate,
+                              "found": legacy.found, "partials": output, "checks": checks});
+        out.insert("returned", output.len() as u64);
+        Ok((out, identity))
+    }
+    #[test]
+    #[ignore = "scale measurement; run explicitly in a release build"]
+    fn name_sql_family_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let at = Instant::now();
+        // NAME_SQL_NODES=43000 gives ~77k entity names (nodes + merge aliases + extras).
+        let nodes = std::env::var("NAME_SQL_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
+        build_scale(&store, nodes, 30_000);
+        let facts = std::env::var("NAME_SQL_FACTS").ok().and_then(|v| v.parse().ok()).unwrap_or(150_000);
+        extra(&store, facts);
+        let names: i64 = store.read(|tx| Ok(tx.sql().query_row("SELECT count(*) FROM node_versions WHERE type<>'knowledge'", [], |r| r.get(0))?)).unwrap();
+        eprintln!("NAME_SQL fixture built in {:?} ({facts} facts, {names} entity names)", at.elapsed());
+        let vector = query_vector();
+        let samples = std::env::var("NAME_SQL_SAMPLES").ok().and_then(|v| v.parse().ok()).unwrap_or(5usize);
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let ends = endpoints(db)?;
+                // Byte-identical to the frozen main copies on this store first.
+                let prompts = owner_prompts().into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+                let at = Instant::now();
+                super::name_sql_main_copy::equivalence::compare(db, &prompts, &[None])?;
+                eprintln!("NAME_SQL equivalence vs main: identical on {} prompts ({:?})", prompts.len(), at.elapsed());
+                for (case, prompt) in owner_prompts() {
+                    let mut runs = Vec::new();
+                    let mut identity = None;
+                    for _ in 0..samples {
+                        let (row, id) = run(db, &prompt, &vector, &ends)?;
+                        if let Some(previous) = &identity {
+                            assert_eq!(previous, &id, "{case}: output must not vary between samples");
+                        }
+                        identity = Some(id);
+                        runs.push(row);
+                    }
+                    let median = |k: &str| {
+                        let mut v = runs.iter().map(|r| r[k]).collect::<Vec<_>>();
+                        v.sort_unstable();
+                        v[v.len() / 2]
+                    };
+                    let line = FAMILIES.iter().map(|k| format!("{k}={}", median(k))).collect::<Vec<_>>().join(" ");
+                    // Before: the frozen main copies of the same three families, same store, same run.
+                    let mut before = [Vec::new(), Vec::new(), Vec::new()];
+                    for _ in 0..samples {
+                        use super::name_sql_main_copy::*;
+                        let at = Instant::now();
+                        legacy_main(db, &prompt, 6, None, true)?;
+                        before[0].push(at.elapsed().as_micros() as u64);
+                        let at = Instant::now();
+                        partials_main(db, &prompt, &vector, None, -1.0)?;
+                        before[1].push(at.elapsed().as_micros() as u64);
+                        let at = Instant::now();
+                        for end in &ends {
+                            connection_name_matches_main(db, end, &prompt)?;
+                        }
+                        before[2].push(at.elapsed().as_micros() as u64);
+                    }
+                    let before = before.map(|mut v| {
+                        v.sort_unstable();
+                        v[v.len() / 2]
+                    });
+                    eprintln!("NAME_SQL_MAIN {case} median_us name_anchors={} partial_anchors={} rows={}", before[0], before[1], before[2]);
+                    let digest = format!("{:016x}", {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        identity.unwrap().to_string().hash(&mut h);
+                        h.finish()
+                    });
+                    eprintln!("NAME_SQL {case} median_us {line} output={digest}");
                 }
                 Ok(())
             })
