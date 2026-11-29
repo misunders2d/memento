@@ -118,3 +118,56 @@ fn rb_f3_unrelated_growth_only_returns_names_to_main_order() {
     }
     assert_eq!(held(&f), 0, "threshold 18 at ~1,820 nodes: 17 incidental uses no longer hold it back");
 }
+// B3: the incidental-use count reads one fixed window for every threshold, so unrelated
+// growth can never newly hold back a name. Scan order: 17 exact "Rosé", 55 folded "Rose",
+// then 2 more exact "Rosé" (19 exact). A window scaled by the threshold (4 x (t+1)) read 17
+// at ~1,700 nodes and 19 after 100 more unrelated rows, newly holding the name back.
+#[test]
+fn rb_b3_unrelated_growth_never_newly_holds_back_a_name() {
+    let mut f = Fixture::new();
+    f.add("Rosé", "organization", "2020-01-01T00:00:00Z", 0.5, 0.3, "personal");
+    gf_commit(&f);
+    let node = |f: &Fixture, id: String, text: String| gf_node(f, &id, "knowledge", &text, "active", None, "personal");
+    for i in 0..17 {
+        node(&f, format!("rb3-exact-{i}"), format!("Rosé tasting notes {i}"));
+    }
+    for i in 0..55 {
+        node(&f, format!("rb3-fold-{i}"), format!("Rose bushes need water on row {i}"));
+    }
+    for i in 0..2 {
+        node(&f, format!("rb3-late-{i}"), format!("Rosé shipment {i}"));
+    }
+    let held = |f: &Fixture| f.store.read(|tx| Ok(crate::anchors::legacy(tx.sql(), "Rosé", 6, None, true)?.common.len())).unwrap();
+    let mut filler = 0;
+    let mut grow = |f: &Fixture, to: usize| {
+        while filler < to {
+            node(f, format!("rb3-fill-{filler}"), format!("unrelated filler line {filler}"));
+            filler += 1;
+        }
+    };
+    let mut seen = Vec::new();
+    for to in [1_600, 1_700, 1_800, 2_100] {
+        grow(&f, to);
+        seen.push(held(&f));
+    }
+    assert!(seen.windows(2).all(|w| w[1] <= w[0]), "growth never newly holds back the name: {seen:?}");
+    assert_eq!(seen.last(), Some(&0), "19 exact uses stay below threshold 21 at ~2,180 nodes: {seen:?}");
+}
+
+// B3: a long prompt names the reviewed alias "Studio Fern" past the first 64 distinct
+// tokens the exact lookup probes. The alias view is then incomplete, so "May" keeps main's
+// exact priority; the short control without the alias still holds the common word back.
+#[test]
+fn rb_b3_incomplete_alias_view_keeps_exact_priority() {
+    let mut f = Fixture::new();
+    let may = f.add("May", "organization", "2020-01-01T00:00:00Z", 0.5, 0.3, "personal");
+    gf_merge(&f, "rb3-may-fern", &may, Some("Studio Fern"));
+    for i in 0..20 {
+        f.add(&format!("Rain may arrive late on route {i}"), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal");
+    }
+    let filler = (0..70).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    let long = format!("May {filler} Studio Fern");
+    let held = |q: &str| f.store.read(|tx| Ok(crate::anchors::legacy(tx.sql(), q, 6, None, true)?.common.len())).unwrap();
+    assert_eq!(held("When does May open?"), 1, "control: common word held back");
+    assert_eq!(held(&long), 0, "alias past the probed tokens: exact priority kept");
+}

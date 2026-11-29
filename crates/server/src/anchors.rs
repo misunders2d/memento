@@ -162,13 +162,16 @@ fn common_name(
     );
     let linked = "EXISTS(SELECT 1 FROM edge_versions e WHERE e.src=n.id AND e.dst=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id)) OR EXISTS(SELECT 1 FROM edge_versions e WHERE e.dst=n.id AND e.src=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id))";
     let id = item["id"].as_str().unwrap_or("");
-    // Incidental df up to `cap`: folded FTS hits are read in a bounded window (4 x cap) and
-    // only exact-spelling rows count, so a long run of folded variants can only lower it.
+    // Incidental df up to `cap`: folded FTS hits are read in one fixed window (`SCAN`, the same
+    // for every threshold, review B3) and only exact-spelling rows count. Unrelated growth then
+    // only raises the threshold and never changes the count, so it can only return a name to
+    // main's order; a long run of folded variants can only lower the count.
+    const SCAN: i64 = 4096;
     let df = |cap: i64| -> Result<i64> {
         let mut statement = db.prepare(&format!(
             "SELECT n.text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} AND n.id<>?3 AND NOT ({linked}) LIMIT ?4"
         ))?;
-        let mut rows = statement.query(params![quoted(token), scope, id, cap.saturating_mul(4)])?;
+        let mut rows = statement.query(params![quoted(token), scope, id, SCAN])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
             if tokens(&row.get::<_, String>(0)?).contains(token) {
@@ -204,7 +207,8 @@ pub fn legacy(
     }
     let request = tokens(query);
     let mut aliases = BTreeMap::new();
-    let found = exact(db, &request, scope, &mut aliases)?;
+    let mut partial_view = false;
+    let found = exact(db, &request, scope, &mut aliases, &mut partial_view)?;
     out.found = found.clone();
     let spelled = spellings(found.values());
     let mut ordered = found.into_values().collect::<Vec<_>>();
@@ -231,7 +235,7 @@ pub fn legacy(
             if i < budget * 2 && out.gate < budget {
                 out.gate += 1;
             }
-            if defer_parked && common_name(db, &item, scope, &mut threshold, aliases.get(item["id"].as_str().unwrap_or("")))? {
+            if defer_parked && !partial_view && common_name(db, &item, scope, &mut threshold, aliases.get(item["id"].as_str().unwrap_or("")))? {
                 out.common.push(anchor);
                 continue;
             }
@@ -377,6 +381,7 @@ fn exact(
     request: &[String],
     scope: Option<&str>,
     named_aliases: &mut BTreeMap<String, Vec<String>>,
+    partial_view: &mut bool,
 ) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -385,6 +390,9 @@ fn exact(
         .filter(|t| seen.insert((*t).clone()))
         .take(64)
         .collect::<Vec<_>>();
+    // Review B3: the named-alias view is complete only if every distinct request token was
+    // probed and the alias read was not cut at its 64-row cap.
+    *partial_view = request.iter().collect::<HashSet<_>>().len() > 64;
     if terms.is_empty() {
         return Ok(found);
     }
@@ -431,9 +439,10 @@ fn exact(
     let aliases = format!(
         "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
     );
-    let posted = rows(db, &aliases, params![matched, scope]);
+    let posted = rows(db, &aliases, params![matched, scope])?;
     at = note(Stage::NamesAlias, at);
-    for row in posted? {
+    *partial_view |= posted.len() >= 64;
+    for row in posted {
         let (id, alias) = (row["id"].as_str().unwrap(), row["alias"].as_str());
         if contained(alias.unwrap_or(""), request) {
             named_aliases.entry(id.to_owned()).or_default().push(alias.unwrap_or("").to_owned());
