@@ -33,9 +33,11 @@ fn connection_name_matches_inner(
     query: &str,
     aliases: &mut Option<ConnectionAliases>,
 ) -> Result<bool> {
-    let request = tokens(query);
+    // Debate 2 item 4a: a possessive "'s" is not a word of its own, so "what's my son's"
+    // shares no token with "Mira's husband"; a standalone one-letter word still counts.
+    let request = tokens(&without_possessive(query));
     let overlaps = |name: &str| {
-        tokens(name_head(name))
+        tokens(&without_possessive(name_head(name)))
             .iter()
             .any(|token| request.contains(token))
     };
@@ -63,6 +65,26 @@ fn connection_name_matches_inner(
     }
     let named = aliases.as_ref().unwrap().get(item["id"].as_str().unwrap());
     Ok(named.is_some_and(|names| names.iter().any(|alias| overlaps(alias))))
+}
+/// Drops a possessive "'s" / "’s" ending a word (it would tokenize as a lone "s").
+fn without_possessive(text: &str) -> String {
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let possessive = matches!(chars[i], '\'' | '\u{2019}')
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && matches!(chars.get(i + 1), Some('s' | 'S'))
+            && chars.get(i + 2).is_none_or(|c| !c.is_alphanumeric() && *c != '_');
+        if possessive {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 fn identity(text: &str) -> String {
     text.to_lowercase()
@@ -92,6 +114,37 @@ pub struct Legacy {
     pub parked: Option<Value>,
     pub gate: usize,
     pub found: BTreeMap<String, Value>,
+    /// Automatic only (debate 2 item 4b): exact anchors whose one-token name is a common word
+    /// in this store, held back so they take a context only after the facts, their recorded
+    /// connections and partial names (in anchor order).
+    pub common: Vec<Value>,
+}
+/// Debate 2 item 4b: a one-token entity name that is a common word here, by the partial
+/// lookup's rarity rule (more than max(16, active/100) eligible nodes carry the token).
+fn common_name(db: &Connection, item: &Value, scope: Option<&str>, threshold: &mut Option<i64>) -> Result<bool> {
+    let name = tokens(name_head(item["text"].as_str().unwrap_or("")));
+    let [token] = name.as_slice() else { return Ok(false) };
+    const FLOOR: i64 = 16;
+    let active = format!(
+        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
+        visible_sql("n.id")
+    );
+    let df = |cap: i64| -> Result<i64> {
+        Ok(db.query_row(
+            &format!("SELECT count(*) FROM (SELECT n.id FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} LIMIT ?3)"),
+            params![quoted(token), scope, cap],
+            |r| r.get::<_, i64>(0),
+        )?)
+    };
+    if df(FLOOR + 1)? <= FLOOR {
+        return Ok(false);
+    }
+    if threshold.is_none() {
+        let count = db.query_row(&format!("SELECT count(*) FROM node_versions n WHERE {active}"), params![Option::<i64>::None, scope], |r| r.get::<_, i64>(0))?;
+        *threshold = Some(FLOOR.max(count / 100));
+    }
+    let threshold = threshold.unwrap();
+    Ok(threshold <= FLOOR || df(threshold + 1)? > threshold)
 }
 pub fn legacy(
     db: &Connection,
@@ -112,6 +165,7 @@ pub fn legacy(
     let mut ordered = found.into_values().collect::<Vec<_>>();
     ordered.sort_by(anchor_order);
     let mut counted = 0;
+    let mut threshold = None;
     for (i, item) in ordered
         .into_iter()
         .enumerate()
@@ -131,6 +185,10 @@ pub fn legacy(
             // Main renders at most `budget` anchors among its first `budget * 2` rows.
             if i < budget * 2 && out.gate < budget {
                 out.gate += 1;
+            }
+            if defer_parked && common_name(db, &item, scope, &mut threshold)? {
+                out.common.push(anchor);
+                continue;
             }
             counted += 1;
             out.anchors.push(anchor);
@@ -772,7 +830,8 @@ fn partials(
     floor: f64,
 ) -> Result<Vec<Partial>> {
     use rusqlite::OptionalExtension;
-    let query_tokens = tokens(query);
+    // Item 4a: a possessive "'s" is not a name word here either.
+    let query_tokens = tokens(&without_possessive(query));
     let request = query_tokens
         .iter()
         .take(64)
@@ -797,7 +856,7 @@ fn partials(
     let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
     let mut found = BTreeMap::<String, (Value, HashSet<String>, bool)>::new();
     let mut collect = |row: Value, name: &str| {
-        let name = tokens(name_head(name));
+        let name = tokens(&without_possessive(name_head(name)));
         if name.len() < 2 {
             return;
         }
@@ -2730,5 +2789,37 @@ mod name_index_tests {
             .unwrap_or_else(|| panic!("the background thread did not build: {lines:?}"));
         assert!(built["approx_bytes"].as_u64().unwrap() > 0 && built["build_ms"].is_u64(), "{built}");
         eprintln!("requests that raced the build: {racing}; build line {built}");
+    }
+}
+
+#[cfg(test)]
+mod possessive_tests {
+    use super::*;
+    use memento_core::Store;
+    // Debate 2 item 4a: a possessive "s" no longer makes a recorded connection's name overlap
+    // the prompt; one-letter, CJK, Cyrillic and genuine possessive-name prompts still match.
+    #[test]
+    fn possessive_s_is_not_a_name_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let check = |name: &str, query: &str| {
+                    connection_name_matches(db, &json!({"id": "x", "name": name}), query, &mut None).unwrap()
+                };
+                assert!(!check("Mira's husband", "what's my son's name?"));
+                assert!(!check("Mira’s husband", "what’s my son’s name?"));
+                assert!(check("Mira's husband", "what does Mira's husband do?"));
+                assert!(check("Mira's husband", "is Mira here?"));
+                assert!(check("Q", "what does Q do in the release?"));
+                assert!(check("S", "what does S sign?"));
+                assert!(check("東", "who is 東?"));
+                assert!(check("Ира Лапина", "Кто такая Ира?"));
+                assert!(check("Pip Arlen", "what's Pip's school?"));
+                assert_eq!(without_possessive("it's Ana's and James' x_s's"), "it Ana and James' x_s");
+                Ok(())
+            })
+            .unwrap();
     }
 }

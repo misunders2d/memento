@@ -675,7 +675,7 @@ impl Retrieval {
         };
         clock = timings.lap(Stage::NameAnchors, clock);
         timings.absorb_notes(false);
-        let anchors::Legacy { anchors: named, parked, gate, found } = named?;
+        let anchors::Legacy { anchors: named, parked, gate, found, common } = named?;
         timings.count(Count::Named, named.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
         let mut keyword_targets = HashSet::new();
@@ -782,6 +782,16 @@ impl Retrieval {
                 limit,
             )?;
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
+        }
+        // Debate 2 item 4b: common-word exact names take a context only now, after the facts,
+        // their recorded connections and partial names.
+        for anchor in common {
+            if contexts(&emit.output) >= 2 || emit.output.len() >= limit {
+                break;
+            }
+            if emit.emitted_ids.insert(key(&anchor).to_owned()) {
+                emit.output.push(anchor);
+            }
         }
         clock = timings.lap(Stage::PartialAnchors, clock);
         timings.absorb_notes(false);
@@ -2378,6 +2388,7 @@ mod tests {
     include!("differential_cases.rs");
     include!("fix_pass2_tests.rs");
     include!("j1_deadline_tests.rs");
+    include!("replica_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

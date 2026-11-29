@@ -464,10 +464,17 @@ pub(super) mod equivalence {
                 for defer in [false, true] {
                     let main = legacy_main(db, prompt, 6, *scope, defer)?;
                     let new = legacy(db, prompt, 6, *scope, defer)?;
+                    // Item 4b intentionally holds back common-word names on automatic requests;
+                    // the SQL cuts stay byte-identical wherever none is held back.
+                    if !new.common.is_empty() {
+                        assert!(defer, "common-word names are held back on automatic requests only");
+                        continue;
+                    }
                     let view = |l: &Legacy| json!({"anchors": l.anchors, "parked": l.parked, "gate": l.gate, "found": l.found});
                     assert_eq!(view(&main), view(&new), "legacy {prompt:?} {scope:?} {defer}");
                 }
-                for floor in [-1.0, 0.0] {
+                // Item 4a intentionally drops a possessive "s" from partial-name tokens.
+                for floor in [-1.0, 0.0].into_iter().filter(|_| super::without_possessive(prompt) == *prompt) {
                     let main = partial_view(partials_main(db, prompt, &query, *scope, floor)?);
                     let new = partial_view(partials(db, prompt, &query, *scope, floor)?);
                     assert_eq!(main, new, "partials {prompt:?} {scope:?} {floor}");
