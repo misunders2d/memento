@@ -313,3 +313,48 @@ fn coverage_frequency(variant: &str, high: f32, every: u32) {
         json!({"variant": variant, "facts": n, "prompts": prompts.len(), "lexical_scan_capped": capped, "name_index": name_index, "rows": rows})
     );
 }
+// Debate 2 item 3 (A3): the additive phase stops at the client's wait only for a request
+// still inside it. Matched runs of one productive-J3 request: no client wait (today's
+// bound), a wait far ahead (fast), a wait just ahead (near cutoff) and a wait already
+// passed (late). B's gate: no delivered evidence lost, on time or late.
+fn a3_run(wait: Option<i64>) -> (Vec<String>, Value) {
+    let mut case = dc_cases().into_iter().find(|c| c.case == "refill_after_rejection_beyond_window").unwrap();
+    case.f.add("The glaze firing temperature is logged after each run", "knowledge", "2026-01-02T00:00:00Z", 0.5, 0.9, "personal");
+    let f = &case.f;
+    f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+    f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+    dc_prepare(f);
+    let timings = RecallTimings::default();
+    // The wait is placed relative to the last main-offer scoring batch, i.e. just before
+    // the additive phase starts; the J3 batch then takes 150 ms of scoring.
+    let score = |documents: &[&str], _: Instant| {
+        if documents.iter().any(|d| d.contains("firing schedule")) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        } else if let Some(ms) = wait {
+            let now = Instant::now();
+            timings.wait_until(if ms >= 0 { now + std::time::Duration::from_millis(ms as u64) } else { now - std::time::Duration::from_millis(-ms as u64) });
+        }
+        Ok(documents.iter().map(|d| if d.contains("Noisy") { -10. } else { 1. }).collect())
+    };
+    let request = RecallRequest { query: case.query.clone(), effort: "cheap".into(), limit: 6, automatic: true, ..Default::default() };
+    let started = Instant::now();
+    let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), started + 15 * SECOND, &score, &timings).unwrap();
+    let value = timings.json_outcome(&request, started.elapsed(), None);
+    let mut ids = rows.iter().flat_map(|r| {
+        let mut v = r["connections"].as_array().map(|c| c.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default();
+        v.push(r["text"].as_str().unwrap_or("").to_string());
+        v
+    }).collect::<Vec<_>>();
+    ids.sort();
+    (ids, value)
+}
+#[test]
+fn a3_client_wait_cap_matched_runs() {
+    let (today, t0) = a3_run(None);
+    assert!(today.iter().any(|t| t.contains("firing schedule")), "the J3 row must be productive today: {today:?}");
+    for (label, wait) in [("fast", Some(5_000)), ("near_cutoff", Some(20)), ("already_late", Some(-1))] {
+        let (rows, value) = a3_run(wait);
+        let lost = today.iter().filter(|t| !rows.contains(t)).collect::<Vec<_>>();
+        println!("A3 {label} lost={lost:?} status={} additive={} today_status={}", value["status"], value["additive"], t0["status"]);
+    }
+}

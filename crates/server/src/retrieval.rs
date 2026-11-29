@@ -827,7 +827,13 @@ impl Retrieval {
     ) {
         let PassInputs { db, deadline, timings, .. } = *inputs;
         let now = Instant::now();
-        let soft = now + deadline.saturating_duration_since(now) / 2;
+        let half = now + deadline.saturating_duration_since(now) / 2;
+        // A request still inside the client's wait stops its additions there, so the offer
+        // can arrive in that wait; a request already past it keeps half of the remaining time.
+        let soft = match timings.client_wait() {
+            Some(wait) if now < wait => half.min(wait),
+            _ => half,
+        };
         // SQL and any lock wait inside the phase stop at its own bound.
         db.progress_handler(1000, Some(move || Instant::now() >= soft));
         let outer = memento_core::store::wait_deadline(Some(soft));
