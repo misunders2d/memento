@@ -473,18 +473,24 @@ pub(super) mod equivalence {
                     let view = |l: &Legacy| json!({"anchors": l.anchors, "parked": l.parked, "gate": l.gate, "found": l.found});
                     assert_eq!(view(&main), view(&new), "legacy {prompt:?} {scope:?} {defer}");
                 }
-                // Item 4a intentionally drops a possessive "s" from partial-name tokens.
-                for floor in [-1.0, 0.0].into_iter().filter(|_| super::without_possessive(prompt) == *prompt) {
+                // Explicit recall keeps main's partial-name tokens on every prompt (review B F4);
+                // automatic recall (item 4a) drops a possessive "s", so it is compared only where
+                // the prompt has none.
+                for floor in [-1.0, 0.0] {
                     let main = partial_view(partials_main(db, prompt, &query, *scope, floor)?);
-                    let new = partial_view(partials(db, prompt, &query, *scope, floor, None)?);
-                    assert_eq!(main, new, "partials {prompt:?} {scope:?} {floor}");
+                    let explicit = partial_view(partials(db, prompt, &query, *scope, floor, None, false)?);
+                    assert_eq!(main, explicit, "explicit partials {prompt:?} {scope:?} {floor}");
+                    if super::without_possessive(prompt) == *prompt {
+                        let automatic = partial_view(partials(db, prompt, &query, *scope, floor, None, true)?);
+                        assert_eq!(main, automatic, "automatic partials {prompt:?} {scope:?} {floor}");
+                    }
                 }
                 // The threshold the common-word check read on this snapshot seeds the partial
                 // lookup without changing its output.
                 let seed = legacy(db, prompt, 6, *scope, true)?.threshold;
                 for floor in [-1.0, 0.0] {
-                    let seeded = partial_view(partials(db, prompt, &query, *scope, floor, seed)?);
-                    let fresh = partial_view(partials(db, prompt, &query, *scope, floor, None)?);
+                    let seeded = partial_view(partials(db, prompt, &query, *scope, floor, seed, true)?);
+                    let fresh = partial_view(partials(db, prompt, &query, *scope, floor, None, true)?);
                     assert_eq!(seeded, fresh, "seeded partials {prompt:?} {scope:?} {floor} seed={seed:?}");
                 }
                 compared += 1;
@@ -492,8 +498,12 @@ pub(super) mod equivalence {
             let mut aliases = None;
             for end in &ends {
                 let main = connection_name_matches_main(db, end, prompt)?;
-                let new = connection_name_matches(db, end, prompt, &mut aliases)?;
-                assert_eq!(main, new, "connection {prompt:?} {}", end["id"]);
+                let explicit = connection_name_matches(db, end, prompt, false, &mut aliases)?;
+                assert_eq!(main, explicit, "explicit connection {prompt:?} {}", end["id"]);
+                if super::without_possessive(prompt) == *prompt {
+                    let automatic = connection_name_matches(db, end, prompt, true, &mut aliases)?;
+                    assert_eq!(main, automatic, "automatic connection {prompt:?} {}", end["id"]);
+                }
             }
         }
         Ok(compared)

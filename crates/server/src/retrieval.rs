@@ -781,6 +781,7 @@ impl Retrieval {
                 &mut emit.output,
                 limit,
                 threshold,
+                request.automatic,
             )?;
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
             // Placement writes `output` directly; the emitter's id set follows it (review B F1)
@@ -1447,7 +1448,7 @@ impl Retrieval {
                     break;
                 }
                 if emitted_ids.contains(key(&base))
-                    || !anchors::connection_name_matches(db, &base, &request.query, connection_aliases)?
+                    || !anchors::connection_name_matches(db, &base, &request.query, request.automatic, connection_aliases)?
                 {
                     continue;
                 }
@@ -3658,6 +3659,7 @@ mod tests {
                     &mut output,
                     6,
                     None,
+                    true,
                 )?;
                 assert!(output.is_empty());
                 Ok(())
@@ -4060,6 +4062,7 @@ mod tests {
                             &mut output,
                             6,
                             None,
+                            true,
                         )?;
                         assert_eq!(output.len(), 1);
                         assert!(output.iter().all(|r| r["category"] != "entity_context"));

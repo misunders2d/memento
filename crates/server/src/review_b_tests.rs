@@ -22,3 +22,21 @@ fn rb_f1_deferred_common_name_never_duplicates_a_partial_placement() {
         assert_eq!(contexts, 1, "automatic={automatic}: the second entity slot stays free: {rows:?}");
     }
 }
+
+// F4: item 4a's possessive rule is automatic-only. A retained fact connected to "Ines's
+// husband" keeps that recorded connection on explicit recall of "what's my son's bike
+// repair?" (main's tokens: the lone "s" overlaps), and drops it on automatic recall.
+#[test]
+fn rb_f4_possessive_rule_changes_automatic_recall_only() {
+    let mut f = Fixture::new();
+    let fact = f.add("The bike repair is booked for Friday", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+    let husband = f.add("Ines's husband", "person", "2020-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    f.connect(&fact, &husband);
+    let query = "what's my son's bike repair?";
+    let explicit = f.recall(query, 6, false, Some("personal"));
+    assert!(explicit.iter().any(|r| r["id"] == fact), "{explicit:?}");
+    assert!(explicit.iter().any(|r| r["id"] == husband), "explicit keeps main's connection: {explicit:?}");
+    let automatic = f.recall(query, 6, true, Some("personal"));
+    assert!(automatic.iter().any(|r| r["id"] == fact), "{automatic:?}");
+    assert!(automatic.iter().all(|r| r["id"] != husband), "automatic drops the possessive-only overlap: {automatic:?}");
+}

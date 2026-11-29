@@ -20,10 +20,11 @@ pub fn connection_name_matches(
     db: &Connection,
     item: &Value,
     query: &str,
+    automatic: bool,
     aliases: &mut Option<ConnectionAliases>,
 ) -> Result<bool> {
     let at = Instant::now();
-    let matched = connection_name_matches_inner(db, item, query, aliases);
+    let matched = connection_name_matches_inner(db, item, query, automatic, aliases);
     note(Stage::ConnectionCheck, at);
     matched
 }
@@ -31,13 +32,15 @@ fn connection_name_matches_inner(
     db: &Connection,
     item: &Value,
     query: &str,
+    automatic: bool,
     aliases: &mut Option<ConnectionAliases>,
 ) -> Result<bool> {
-    // Debate 2 item 4a: a possessive "'s" is not a word of its own, so "what's my son's"
-    // shares no token with "Mira's husband"; a standalone one-letter word still counts.
-    let request = tokens(&without_possessive(query));
+    // Debate 2 item 4a (automatic recall only; explicit keeps main's tokens, review B F4): a
+    // possessive "'s" is not a word of its own, so "what's my son's" shares no token with
+    // "Mira's husband"; a standalone one-letter word still counts.
+    let request = tokens(&possessive_free(query, automatic));
     let overlaps = |name: &str| {
-        tokens(&without_possessive(name_head(name)))
+        tokens(&possessive_free(name_head(name), automatic))
             .iter()
             .any(|token| request.contains(token))
     };
@@ -65,6 +68,10 @@ fn connection_name_matches_inner(
     }
     let named = aliases.as_ref().unwrap().get(item["id"].as_str().unwrap());
     Ok(named.is_some_and(|names| names.iter().any(|alias| overlaps(alias))))
+}
+/// Item 4a's possessive rule applies to automatic recall only; explicit text is unchanged.
+fn possessive_free(text: &str, automatic: bool) -> String {
+    if automatic { without_possessive(text) } else { text.to_owned() }
 }
 /// Drops a possessive "'s" / "’s" ending a word (it would tokenize as a lone "s").
 fn without_possessive(text: &str) -> String {
@@ -833,10 +840,11 @@ fn partials(
     scope: Option<&str>,
     floor: f64,
     seed: Option<i64>,
+    automatic: bool,
 ) -> Result<Vec<Partial>> {
     use rusqlite::OptionalExtension;
     // Item 4a: a possessive "'s" is not a name word here either.
-    let query_tokens = tokens(&without_possessive(query));
+    let query_tokens = tokens(&possessive_free(query, automatic));
     let request = query_tokens
         .iter()
         .take(64)
@@ -861,7 +869,7 @@ fn partials(
     let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
     let mut found = BTreeMap::<String, (Value, HashSet<String>, bool)>::new();
     let mut collect = |row: Value, name: &str| {
-        let name = tokens(&without_possessive(name_head(name)));
+        let name = tokens(&possessive_free(name_head(name), automatic));
         if name.len() < 2 {
             return;
         }
@@ -1056,6 +1064,7 @@ pub fn add_partials(
     output: &mut Vec<Value>,
     limit: usize,
     threshold: Option<i64>,
+    automatic: bool,
 ) -> Result<()> {
     let budget = 2.min(limit);
     let contexts = |rows: &[Value]| {
@@ -1066,7 +1075,7 @@ pub fn add_partials(
     if budget == 0 || contexts(output) >= budget {
         return Ok(());
     }
-    let candidates = partials(db, query, vector, scope, floor, threshold)?;
+    let candidates = partials(db, query, vector, scope, floor, threshold, automatic)?;
     let placing = Instant::now();
     let placed = place(db, scope, facts, output, limit, budget, candidates);
     note(Stage::PartialPlace, placing);
@@ -2459,12 +2468,12 @@ pub(crate) mod name_sql_scale {
         let legacy = legacy(db, prompt, 6, None, true)?;
         let at = timings.lap(crate::recall_timings::Stage::NameAnchors, at);
         let mut output = legacy.anchors.clone();
-        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6, legacy.threshold)?;
+        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6, legacy.threshold, true)?;
         let at = timings.lap(crate::recall_timings::Stage::PartialAnchors, at);
         let mut checks = Vec::new();
         let mut aliases = None;
         for end in ends {
-            checks.push(connection_name_matches(db, end, prompt, &mut aliases)?);
+            checks.push(connection_name_matches(db, end, prompt, true, &mut aliases)?);
         }
         timings.lap(crate::recall_timings::Stage::Rows, at);
         timings.absorb_notes(false);
@@ -2813,10 +2822,16 @@ mod possessive_tests {
             .read(|tx| {
                 let db = tx.sql();
                 let check = |name: &str, query: &str| {
-                    connection_name_matches(db, &json!({"id": "x", "name": name}), query, &mut None).unwrap()
+                    connection_name_matches(db, &json!({"id": "x", "name": name}), query, true, &mut None).unwrap()
+                };
+                let explicit = |name: &str, query: &str| {
+                    connection_name_matches(db, &json!({"id": "x", "name": name}), query, false, &mut None).unwrap()
                 };
                 assert!(!check("Mira's husband", "what's my son's name?"));
                 assert!(!check("Mira’s husband", "what’s my son’s name?"));
+                // Review B F4: explicit recall keeps main's tokens (the lone "s" still overlaps).
+                assert!(explicit("Mira's husband", "what's my son's name?"));
+                assert!(explicit("Mira’s husband", "what’s my son’s name?"));
                 assert!(check("Mira's husband", "what does Mira's husband do?"));
                 assert!(check("Mira's husband", "is Mira here?"));
                 assert!(check("Q", "what does Q do in the release?"));
