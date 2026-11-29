@@ -7,6 +7,8 @@ mod due_tests;
 mod lesson_link_tests;
 #[path = "packet_tests.rs"]
 mod packet_tests;
+#[path = "v16_policy_tests.rs"]
+mod v16_policy_tests;
 use super::*;
 use crate::{
     pipeline_schema,
