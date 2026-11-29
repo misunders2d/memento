@@ -35,6 +35,75 @@ fn replica_media(f: &mut Fixture, model: &EmbeddingModel, id: &str, filename: &s
         Ok(())
     }).unwrap();
 }
+// Review B F6: production-shaped media. A synthetic PNG goes through normal capture as a
+// bare-hash attachment (episode text is the sha, no filename, no caption), then the
+// captured-media admission and the media job with the real FP32 vision encoder; the node's
+// text is `<sha>.png` and its segment vector is the image embedding.
+fn replica_png(seed: u32) -> Vec<u8> {
+    use std::io::Write as _;
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc(&body).to_be_bytes());
+    }
+    let (w, h) = (96u32, 96u32);
+    let mut raw = Vec::new();
+    for y in 0..h {
+        raw.push(0u8);
+        for x in 0..w {
+            // Seeded shapes on a gradient: a disc, bands and a block, distinct per seed.
+            let (cx, cy) = ((seed * 29 % 60 + 18) as i32, (seed * 17 % 60 + 18) as i32);
+            let d = (x as i32 - cx).pow(2) + (y as i32 - cy).pow(2);
+            let disc = d < 300;
+            let band = (x + y * seed) / 12 % 2 == 0;
+            let r = if disc { 230 } else { (x * 2 + seed * 40) as u8 };
+            let g = if band { (y * 2) as u8 } else { (seed * 70) as u8 };
+            let b = if x > 60 && y > 60 { 20 } else { (255 - x * 2) as u8 };
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&raw).unwrap();
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+fn replica_captured_image(f: &mut Fixture, model: &EmbeddingModel, event: &str, seed: u32) -> String {
+    let png = replica_png(seed);
+    let blob = f.store.blobs().put(&mut std::io::Cursor::new(&png), png.len() as u64).unwrap();
+    f.store.write(|tx| { tx.register_blob(&blob, "image/png")?; Ok(()) }).unwrap();
+    let sha = blob.sha256.clone();
+    f.store.capture(serde_json::from_value(json!({
+        "source":"native:synthetic:pi", "event_id":event, "conversation_id":"media", "kind":"user", "text":sha,
+        "occurred_at":"2026-10-20T00:00:00Z",
+        "metadata":{"artifacts":[{"type":"image","artifact_status":"captured","sha256":sha,"mime":"image/png"}]}
+    })).unwrap()).unwrap();
+    let queue = memento_domain::jobs::Queue::new(f.graph.clone());
+    assert!(memento_media::captured::CapturedMedia::new(queue.clone()).admit().unwrap(), "captured image admitted");
+    let job = queue.claim(&["media".into()], &[]).unwrap().expect("captured image job");
+    let ingest = memento_media::ingest::MediaIngest::new(f.graph.clone(), model.clone(), std::path::PathBuf::new());
+    let result = ingest.handle(&job).map_err(|e| e.category).unwrap();
+    queue.complete(&job, &result).unwrap();
+    f.store.read(|tx| Ok(tx.sql().query_row("SELECT node_id FROM captured_media WHERE sha256=?", [&sha], |r| r.get::<_, String>(0))?)).unwrap()
+}
 fn replica_lesson(f: &mut Fixture, model: &EmbeddingModel, id: &str, applicability: &str, conduct: &str) {
     let text = format!("{applicability}: {conduct}");
     let source = f.store.capture(serde_json::from_value(json!({
@@ -76,7 +145,7 @@ fn replica_evidence(f: &Fixture, id: &str, name: &str, n: usize) {
         Ok(())
     }).unwrap();
 }
-fn replica_store(model: &EmbeddingModel, echo: bool) -> (Fixture, BTreeMap<&'static str, String>) {
+fn replica_store(model: &EmbeddingModel, echo: bool, bare_media: bool) -> (Fixture, BTreeMap<&'static str, String>) {
     let mut f = Fixture::new();
     let mut ids = BTreeMap::new();
     let mut doc = |f: &mut Fixture, key: &'static str, text: &str, kind: &str, scope: &str| {
@@ -186,12 +255,19 @@ fn replica_store(model: &EmbeddingModel, echo: bool) -> (Fixture, BTreeMap<&'sta
     }
     // Unscored noise: media references and behavioral suggestions; one lesson applies to the
     // mixed prompts ("don't use explicit recall") and must stay deliverable.
-    replica_media(&mut f, model, "media-recall", "recall-test.png", "Screenshot of a quick recall test result in the terminal");
-    replica_media(&mut f, model, "media-son", "birthday.png", "Photo from a child's birthday party with a name banner");
-    replica_media(&mut f, model, "media-company", "company-logo.png", "The company logo on the office door");
-    ids.insert("media-recall", "media-recall".into());
-    ids.insert("media-son", "media-son".into());
-    ids.insert("media-company", "media-company".into());
+    if bare_media {
+        for (i, key) in ["media-recall", "media-son", "media-company"].into_iter().enumerate() {
+            let id = replica_captured_image(&mut f, model, key, i as u32 + 1);
+            ids.insert(key, id);
+        }
+    } else {
+        replica_media(&mut f, model, "media-recall", "recall-test.png", "Screenshot of a quick recall test result in the terminal");
+        replica_media(&mut f, model, "media-son", "birthday.png", "Photo from a child's birthday party with a name banner");
+        replica_media(&mut f, model, "media-company", "company-logo.png", "The company logo on the office door");
+        ids.insert("media-recall", "media-recall".into());
+        ids.insert("media-son", "media-son".into());
+        ids.insert("media-company", "media-company".into());
+    }
     replica_lesson(&mut f, model, "lesson-explicit", "The user asks to test automatic recall without explicit recall",
                    "Answer from the delivered memory context and do not call the explicit recall tool.");
     replica_lesson(&mut f, model, "lesson-rustfmt", "Formatting Rust files in a read-only toolchain home",
@@ -237,10 +313,15 @@ fn replica_owner_cases() {
     let scorer = Arc::new(crate::text_reranker::TextReranker::load(std::path::Path::new(&scorer_root), std::path::Path::new(&runtime), 1).unwrap());
     let mut out = std::fs::File::create(out_path).unwrap();
     let prompts = replica_prompts(&model);
-    for echo in [false, true] {
-        let (f, ids) = replica_store(&model, echo);
+    for (variant, echo, bare) in [("base", false, false), ("echo", true, false), ("bare", false, true)] {
+        let (f, ids) = replica_store(&model, echo, bare);
         let retrieval = Retrieval::new(f.store.clone(), f.projection.clone(), model.clone(), scorer.clone());
-        let variant = if echo { "echo" } else { "base" };
+        if bare {
+            // The media path competes: the image segment vectors are current and searchable.
+            let media = f.store.read(|tx| Ok(tx.sql().query_row("SELECT count(*) FROM segments s JOIN media_files m ON m.node_id=s.node_id", [], |r| r.get::<_, i64>(0))?)).unwrap();
+            println!("REPLICA bare image segments={media}");
+            assert!(media >= 3);
+        }
         writeln!(out, "{}", json!({"variant": variant, "ids": ids})).unwrap();
         for (case, prompt) in &prompts {
             for early in [true, false] {
