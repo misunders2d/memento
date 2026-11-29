@@ -102,6 +102,9 @@ fn replica_captured_image(f: &mut Fixture, model: &EmbeddingModel, event: &str, 
     let ingest = memento_media::ingest::MediaIngest::new(f.graph.clone(), model.clone(), std::path::PathBuf::new());
     let result = ingest.handle(&job).map_err(|e| e.category).unwrap();
     queue.complete(&job, &result).unwrap();
+    // The media job allocates vector seqs from the row id; move the fixture's own seq counter
+    // past them so later fixture vectors never overwrite an image vector.
+    f.seq = f.store.read(|tx| Ok(tx.sql().query_row("SELECT max(seq) FROM vector_items", [], |r| r.get::<_, i64>(0))?)).unwrap().max(f.seq);
     f.store.read(|tx| Ok(tx.sql().query_row("SELECT node_id FROM captured_media WHERE sha256=?", [&sha], |r| r.get::<_, String>(0))?)).unwrap()
 }
 fn replica_lesson(f: &mut Fixture, model: &EmbeddingModel, id: &str, applicability: &str, conduct: &str) {
@@ -330,7 +333,7 @@ fn replica_owner_cases() {
             }).unwrap();
             let current = vectors.iter().filter(|v| v.1 == 1).count();
             println!("REPLICA bare image vectors={} current={current}", vectors.len());
-            assert!(current >= 3);
+            assert_eq!(current, 3, "every image segment keeps its current image vector");
             let images = vectors.iter().map(|v| F32Blob::from_bytes(v.0.clone()).unwrap().values()).collect::<Vec<_>>();
             for (case, prompt) in &prompts {
                 let query = model.encode_query(prompt).unwrap();
