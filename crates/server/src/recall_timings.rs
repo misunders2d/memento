@@ -159,8 +159,6 @@ pub struct RecallTimings {
     // Names-first early pass: a bounded query stood in for a longer prompt, so the
     // semantic route on the full prompt is still pending (its own, later request).
     early: Cell<bool>,
-    // Automatic recall: when the client's own wait for this request ends (debate 2, A3).
-    client_wait: Cell<Option<Instant>>,
 }
 impl Default for RecallTimings {
     fn default() -> Self {
@@ -176,7 +174,6 @@ impl Default for RecallTimings {
             name_coverage: Cell::new(None),
             behind: Cell::new(false),
             early: Cell::new(false),
-            client_wait: Cell::new(None),
         }
     }
 }
@@ -290,13 +287,6 @@ impl RecallTimings {
     }
     pub fn is_early(&self) -> bool {
         self.early.get()
-    }
-    /// Automatic recall: the instant the client stops waiting for this request.
-    pub fn wait_until(&self, at: Instant) {
-        self.client_wait.set(Some(at));
-    }
-    pub fn client_wait(&self) -> Option<Instant> {
-        self.client_wait.get()
     }
     /// A partial status set by `incomplete` (a failed or lagging part), if any.
     pub fn failed_part(&self) -> Option<&'static str> {

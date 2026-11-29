@@ -850,9 +850,6 @@ async fn history(
     }
     Ok(Json(json!({"versions":versions})))
 }
-/// Automatic recall: the client waits 3 s from before its spool commit and HTTP request; the
-/// server sees this much of it.
-const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(2700);
 async fn recall(
     State(state): State<AppState>,
     query: std::result::Result<Query<RecallRequest>, axum::extract::rejection::QueryRejection>,
@@ -863,9 +860,6 @@ async fn recall(
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
     let memories = blocking(move || {
         let timings = RecallTimings::default();
-        if query.automatic {
-            timings.wait_until(started + CLIENT_WAIT);
-        }
         timings.lap(recall_timings::Stage::Queue, started);
         timings.count(
             recall_timings::Count::QueryChars,
