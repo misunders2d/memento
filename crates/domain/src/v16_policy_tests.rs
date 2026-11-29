@@ -67,7 +67,12 @@ fn v16_policy_pins_durable_finding_and_echo_rule() {
         "deploy, restart, push, merge or cutover receipts; progress or status reports;",
         "an agent-only promise; a correction whose corrected content is absent;",
         "Use such noise only as lifecycle evidence for a supplied loop.",
+        "A completion, cancellation or progress report about a supplied obligation is lifecycle evidence only: close \
+         or keep that loop and reject the candidate; never store it as a new fact.",
         "Obligations follow the loop rules: a genuine outstanding one stays its fact with open_loop true.",
+        "A cause, finding or limitation that only an assistant or review reports is still kept, but its text keeps that \
+         source and uncertainty (\"the assistant reported…\", \"a review found…\"); drop them only when supplied \
+         evidence confirms the claim.",
         "Judge content, not framing: attribution (\"a review reported…\"), hedges or a question mark neither make \
          noise durable nor make a finding noise.",
         "Test: would this supported claim change a later decision once the work is over?",
