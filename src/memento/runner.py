@@ -182,6 +182,8 @@ def preset_flags(preset, directory, schema=None):
     if preset == 'codex':
         # Native exec has no all-tools-off control. A read-only sandbox and
         # disabling shell_tool do not disable other builtins, MCP, or plugins.
+        # 0.172.0 still declares request_user_input even with an edited model
+        # catalog (docs/agents/client-setup.md).
         raise RunnerError('Codex native CLI has no verified all-tools-disabled execution mode; refusing captured input')
     if preset == 'pi':
         return ['--print', '--mode', 'json', '--no-session', '--no-tools',
@@ -198,7 +200,9 @@ def preset_flags(preset, directory, schema=None):
         # Native validation of a supplied task schema; evidence stays on stdin and
         # the server still validates strictly.
         native = [] if schema is None else ['--json-schema', encode(schema).decode('utf-8')]
-        return ['--print', '--output-format', 'json', *native,
+        # A named session skips the automatic title request, a second model call
+        # that would also receive the evidence and make modelUsage ambiguous.
+        return ['--print', '--output-format', 'json', *native, '--name', 'memento-processing',
                 '--tools', '', '--safe-mode', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                 '--disable-slash-commands', '--no-chrome', '--no-session-persistence',
                 '--permission-prompts', 'none', '--system-prompt', SYSTEM]

@@ -352,6 +352,7 @@ def test_claude_natively_validates_consolidation_but_not_extraction(monkeypatch)
     assert argv[argv.index('--json-schema') + 1] == runner.encode(schema).decode('utf-8')
     for flags in (original, argv):
         assert flags[flags.index('--tools') + 1] == '' and '--safe-mode' in flags and '--permission-prompts' in flags
+        assert flags[flags.index('--name') + 1] == 'memento-processing'
         assert 'secret evidence' not in ' '.join(flags)
     assert payload['input'] == item['input']
     outputs = {value['id']: value for value in completed}
