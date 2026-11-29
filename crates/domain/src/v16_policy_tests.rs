@@ -59,31 +59,32 @@ fn v16_policy_pins_durable_finding_and_echo_rule() {
     assert_eq!(consolidation::VERSION, "consolidate-v16");
     let policy = normalized_policy();
     for rule in [
-        "Durable findings: keep a supported claim whose content stays true and useful after this work ends:",
+        "Durable findings: keep a supported claim that stays true and useful after this work ends:",
         "a defect or limitation and its scope, until corrected, with its reported uncertainty;",
-        "how a named system, document, plan or version is designed or implemented to behave;",
-        "Reject as transient operational noise: momentary observed state",
-        "a single run, test, CI or probe outcome with no established cause and no recorded decision;",
+        "how a named system, document, plan or version is designed to behave;",
+        "Reject as transient noise: momentary observed state",
+        "a single run, test, CI or probe outcome with no established cause or recorded decision;",
         "deploy, restart, push, merge or cutover receipts; progress or status reports;",
-        "an agent-only promise; a correction whose corrected content is absent;",
-        "Use such noise only as lifecycle evidence for a supplied loop.",
-        "A completion, cancellation or progress report about a supplied obligation is lifecycle evidence only: close \
-         or keep that loop and reject the candidate; never store it as a new fact.",
-        "Obligations follow the loop rules: a genuine outstanding one stays its fact with open_loop true.",
-        "A cause, finding or limitation that only an assistant or review reports is still kept, but its text keeps that \
-         source and uncertainty (\"the assistant reported…\", \"a review found…\"); drop them only when supplied \
-         evidence confirms the claim.",
-        "Judge content, not framing: attribution (\"a review reported…\"), hedges or a question mark neither make \
-         noise durable nor make a finding noise.",
-        "Test: would this supported claim change a later decision once the work is over?",
-        "Question and lookup echoes: reject a question or lookup whose premise supplied memory already entails, \
-         never duplicate, attach or supersede with it; a lookup is not corroboration and adds no version.",
+        "an agent-only promise; correction narration naming no specific claim;",
+        "Such noise, including completion, cancellation or progress receipts for a supplied obligation, only closes or \
+         keeps that loop; reject a receipt-only candidate.",
+        "A mixed candidate keeps any independently supported fact, obligation or changed deadline, minus the receipt.",
+        "A sourced retraction of a specific supplied claim is a same-ID correction keeping its uncertainty, even \
+         without a replacement.",
+        "A genuine outstanding obligation stays its fact with open_loop true.",
+        "Framing (attribution, hedges, a question mark) never decides eligibility; an eligible cause, finding or \
+         limitation only an assistant or review reports keeps that source and uncertainty (\"the assistant reported…\", \
+         \"a review found…\") until independent evidence supports it, not a paraphrase or repeat of that report.",
+        "Inferred lessons keep their own evidence bar.",
+        "Test: would it change a later decision once the work is over?",
+        "Echoes: reject a question or lookup that supplied memory fully covers (same referent, scope and time) with \
+         nothing independently supported added; never duplicate, attach or supersede with it, but keep any new assertion.",
         "A premise with new specific content (a name, date or attribute) is kept, citing the question quote as \
          evidence and keeping the asked part uncertain",
         "A question asking only whether an identity or relation holds asserts nothing.",
         // Retained loop criterion and retrieval-copy rule.
-        "Standing approval requirements, policies or conditional workflow steps are not by themselves pending \
-         obligations: an open loop needs evidence of a concrete instance that is currently outstanding.",
+        "Standing approval requirements, policies or conditional workflow steps are not pending obligations by \
+         themselves: an open loop needs a concrete, currently outstanding instance.",
         "Retrieved memory copies are not independent corroboration.",
         // Unchanged retirement criterion.
         "Use retire only for supplied memory-category assertions whose original evidence establishes non-durable \
@@ -94,6 +95,8 @@ fn v16_policy_pins_durable_finding_and_echo_rule() {
     // Replaced overlap is gone, not duplicated.
     assert!(!policy.contains("Do not store retrieved-memory score/hit lists"));
     assert!(!policy.contains("Reject a candidate that only narrates"));
+    assert!(!policy.contains("a correction whose corrected content is absent"));
+    assert!(!policy.contains("adds no version"));
     assert_eq!(policy.matches("Standing approval requirements").count(), 1);
 }
 
@@ -295,4 +298,36 @@ fn lifecycle_only_evidence_closes_or_keeps_loops_without_receipt_facts() {
         f.stored::<i64>("SELECT count(*) FROM candidate_decisions WHERE decision<>'reject'"),
         0
     );
+}
+
+#[test]
+fn specific_retraction_is_a_same_id_correction_keeping_history() {
+    let f = Fixture::new();
+    let stored = "The synthetic Q3 revenue forecast is £400k.";
+    let target = remember_existing(&f, "forecast", stored, "2026-10-01T09:00:00Z");
+    let retraction = "Correction: the £400k Q3 forecast is wrong. The replacement figure is unknown.";
+    let work = one_candidate(&f, "retract", retraction, "knowledge", false, "2026-10-20T09:00:00Z");
+    assert!(
+        work["input"]["existing_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == target),
+        "retracted claim must be supplied"
+    );
+    let before = counts(&f);
+    let mut correct = action(&work["input"]["candidates"][0], "supersede");
+    correct["target"] = json!(target);
+    correct["change_kind"] = json!("correction");
+    correct["text"] = json!("The £400k Q3 revenue forecast was reported wrong; the correct figure is unknown.");
+    let committed = f.complete(&work, json!({"actions":[correct]})).unwrap();
+    let outcome = &committed["results"][work["input"]["candidates"][0]["id"].as_str().unwrap()];
+    assert_eq!(outcome["id"], target);
+    let history = f.graph.history(&target).unwrap();
+    assert_eq!(history.len(), 2, "original version kept as history");
+    assert!(history.iter().all(|node| node["id"] == target));
+    assert!(history.iter().any(|node| node["text"] == stored));
+    assert!(history.iter().any(|node| node["revision"]["kind"] == "correction"));
+    let (nodes, versions, _, edges) = counts(&f);
+    assert_eq!((nodes, versions, edges), (before.0, before.1 + 1, before.3));
 }
