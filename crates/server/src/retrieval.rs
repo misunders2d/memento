@@ -783,14 +783,22 @@ impl Retrieval {
                 threshold,
             )?;
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
+            // Placement writes `output` directly; the emitter's id set follows it (review B F1)
+            // so no later stage can deliver a placed partial entity a second time.
+            emit.emitted_ids.extend(emit.output.iter().map(|r| key(r).to_owned()));
         }
         // Debate 2 item 4b: common-word exact names take a context only now, after the facts,
-        // their recorded connections and partial names.
+        // their recorded connections and partial names. Deduplicated at insertion against
+        // what is delivered (a partial placement may already carry the same canonical id).
         for anchor in common {
             if contexts(&emit.output) >= 2 || emit.output.len() >= limit {
                 break;
             }
-            if emit.emitted_ids.insert(key(&anchor).to_owned()) {
+            let id = key(&anchor);
+            if emit.output.iter().any(|r| key(r) == id) {
+                continue;
+            }
+            if emit.emitted_ids.insert(id.to_owned()) {
                 emit.output.push(anchor);
             }
         }
@@ -2390,6 +2398,7 @@ mod tests {
     include!("fix_pass2_tests.rs");
     include!("j1_deadline_tests.rs");
     include!("replica_tests.rs");
+    include!("review_b_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,
