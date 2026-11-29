@@ -417,6 +417,35 @@ pub(super) mod equivalence {
                 add("g-src", "person", "Velmo Gone", "merged", Some("u-gone"), "[\"personal\"]")?;
                 db.execute("INSERT INTO entity_merges VALUES('g-src','u-gone','c0')", [])?;
                 db.execute("INSERT INTO alias_fts(id,text) VALUES('g-src','Velmo Gone')", [])?;
+                // Review B F7: tied aliases at the 64-row cutoff. Every "Мира …" alias row has the
+                // same length, so bm25 ties; 40 differently spelled aliases share one target
+                // (t-mira-m) and 40 more spread over 20 targets on both sides of it in id order.
+                add("t-mira-m", "person", "Мира Тарасова", "active", None, "[\"personal\"]")?;
+                for i in 0..20 {
+                    let side = if i < 10 { "a" } else { "z" };
+                    add(&format!("t-mira-{side}{i:02}"), "person", &format!("Мира Член{i:02}"), "active", None, "[\"personal\"]")?;
+                }
+                for i in 0..80 {
+                    let (target, alias) = if i < 40 {
+                        ("t-mira-m".to_owned(), if i % 2 == 0 { "Мира Ось" } else { "Мира Ель" })
+                    } else {
+                        let j = (i - 40) / 2;
+                        (format!("t-mira-{}{j:02}", if j < 10 { "a" } else { "z" }), "Мира Ива")
+                    };
+                    let source = format!("mi{i:02}");
+                    add(&source, "person", alias, "merged", Some(&target), "[\"personal\"]")?;
+                    db.execute("INSERT INTO entity_merges VALUES(?,?,'c0')", params![source, target])?;
+                    db.execute("INSERT INTO alias_fts(id,text) VALUES(?,?)", params![source, alias])?;
+                }
+                // Review B F7: parked candidates (one parked, one live, one parked sharing a node's
+                // spelling) so the frozen comparison covers the parked field.
+                db.execute("INSERT INTO extraction_runs VALUES('run-park','c0','e-park','v1','fixture','[]','{}','2026-01-01T00:00:00Z')", [])?;
+                for (id, name, parked) in [("c-orrin", "Orrin Pell", true), ("c-orrin-live", "Orrin Pell", false), ("c-ada", "Ada Brook", true)] {
+                    db.execute("INSERT INTO candidates VALUES(?1,'run-park','entity','person',?2,'Synthetic fixture candidate',NULL,NULL,0.8,NULL,NULL,'[\"personal\"]')", params![id, name])?;
+                    if parked {
+                        db.execute("INSERT INTO historical_parked_candidates VALUES(?,NULL)", [id])?;
+                    }
+                }
                 // Vectors for every entity a partial lookup can reach.
                 let ids = db.prepare("SELECT id FROM node_versions WHERE type<>'knowledge' AND state='active'")?
                     .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -429,7 +458,7 @@ pub(super) mod equivalence {
             .unwrap();
         (dir, store)
     }
-    const PROMPTS: [&str; 16] = [
+    const PROMPTS: [&str; 21] = [
         "zorbel quindar plavik trossen",
         "Zorbel Member03 and Quindar Member04 with plavik",
         "who is trossen?",
@@ -446,6 +475,11 @@ pub(super) mod equivalence {
         "Bernard Kelly and Cedar H",
         "",
         "member01 member02 member03 member04 member05 member06 member07 member08 member09 member10",
+        "Мира",
+        "Мира Ось and Мира Ель",
+        "Мира Ива and Мира Ось",
+        "Orrin Pell met Ada Brook",
+        "who is Orrin Pell?",
     ];
     fn partial_view(rows: Vec<Partial>) -> Value {
         json!(rows.into_iter().map(|p| {
@@ -524,6 +558,9 @@ pub(super) mod equivalence {
                     let population: i64 = db.query_row("SELECT count(*) FROM node_versions n WHERE n.state='active' AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)", [], |r| r.get(0))?;
                     let prompts = PROMPTS.iter().map(|p| p.to_string()).collect::<Vec<_>>();
                     let compared = compare(db, &prompts, &[None, Some("personal"), Some("professional")])?;
+                    // The parked field is exercised: a parked candidate is held on automatic requests.
+                    assert!(legacy(db, "who is Orrin Pell?", 6, Some("personal"), true)?.parked.is_some());
+                    assert!(legacy(db, "who is Orrin Pell?", 6, Some("personal"), false)?.parked.is_none());
                     eprintln!("equivalence filler={filler} population={population} compared={compared}");
                     Ok(())
                 })
