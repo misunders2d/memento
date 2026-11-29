@@ -418,18 +418,19 @@ pub(super) mod equivalence {
                 db.execute("INSERT INTO entity_merges VALUES('g-src','u-gone','c0')", [])?;
                 db.execute("INSERT INTO alias_fts(id,text) VALUES('g-src','Velmo Gone')", [])?;
                 // Review B F7: tied aliases at the 64-row cutoff. Every "Мира …" alias row has the
-                // same length, so bm25 ties; 40 differently spelled aliases share one target
-                // (t-mira-m) and 40 more spread over 20 targets on both sides of it in id order.
+                // same length, so bm25 ties; 70 aliases in two spellings (35 + 35) share one target
+                // (t-mira-m), so LIMIT 64 cuts inside that mixed-spelling tie; 40 more spread over
+                // 20 targets on both sides of it in id order.
                 add("t-mira-m", "person", "Мира Тарасова", "active", None, "[\"personal\"]")?;
                 for i in 0..20 {
                     let side = if i < 10 { "a" } else { "z" };
                     add(&format!("t-mira-{side}{i:02}"), "person", &format!("Мира Член{i:02}"), "active", None, "[\"personal\"]")?;
                 }
-                for i in 0..80 {
-                    let (target, alias) = if i < 40 {
+                for i in 0..110 {
+                    let (target, alias) = if i < 70 {
                         ("t-mira-m".to_owned(), if i % 2 == 0 { "Мира Ось" } else { "Мира Ель" })
                     } else {
-                        let j = (i - 40) / 2;
+                        let j = (i - 70) / 2;
                         (format!("t-mira-{}{j:02}", if j < 10 { "a" } else { "z" }), "Мира Ива")
                     };
                     let source = format!("mi{i:02}");
@@ -558,6 +559,11 @@ pub(super) mod equivalence {
                     let population: i64 = db.query_row("SELECT count(*) FROM node_versions n WHERE n.state='active' AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)", [], |r| r.get(0))?;
                     let prompts = PROMPTS.iter().map(|p| p.to_string()).collect::<Vec<_>>();
                     let compared = compare(db, &prompts, &[None, Some("personal"), Some("professional")])?;
+                    // The 64-row alias cutoff falls inside t-mira-m's tie of two spellings.
+                    let cut = rows(db, "SELECT m.target,alias_fts.text AS alias,bm25(alias_fts) AS score FROM alias_fts JOIN entity_merges m ON m.source=alias_fts.id WHERE alias_fts MATCH '\"мира\" OR \"ось\" OR \"and\" OR \"ель\"' ORDER BY bm25(alias_fts) LIMIT 70", [])?;
+                    let edge = &cut[58..68];
+                    assert!(edge.iter().all(|r| r["target"] == "t-mira-m" && r["score"] == cut[0]["score"]), "{edge:?}");
+                    assert_eq!(edge.iter().map(|r| r["alias"].as_str().unwrap()).collect::<HashSet<_>>().len(), 2, "{edge:?}");
                     // The parked field is exercised: a parked candidate is held on automatic requests.
                     assert!(legacy(db, "who is Orrin Pell?", 6, Some("personal"), true)?.parked.is_some());
                     assert!(legacy(db, "who is Orrin Pell?", 6, Some("personal"), false)?.parked.is_none());
