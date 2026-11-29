@@ -41,6 +41,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_BODY = 1024 * 1024
 MAX_OUTPUT = 8 * MAX_BODY
+# Native processing children. MEMENTO_PROCESSING suppresses Memento's own hooks.
+# Claude Code's advisor (user setting advisorModel, kept under --safe-mode) sends
+# the whole evidence transcript to a second model; the documented switch turns it off.
+PROCESSING_ENV = {'MEMENTO_PROCESSING': '1', 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL': '1'}
 RETRY_SECONDS = 15 * 60
 # A background claim legitimately includes server-side batch preparation, so it
 # may wait longer than the 15-second foreground allowance while staying well
@@ -128,7 +132,7 @@ def run_process(argv, payload=b'', *, timeout=600, limit=MAX_OUTPUT, cwd=None, c
     """Bound pipes and lifetime, including descendants retaining a pipe after exit."""
     deadline = time.monotonic() + timeout
     output = bytearray()
-    environment = {**os.environ, **({'MEMENTO_PROCESSING': '1'} if processing else {})}
+    environment = {**os.environ, **(PROCESSING_ENV if processing else {})}
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, cwd=cwd, start_new_session=True,
                                env=environment)

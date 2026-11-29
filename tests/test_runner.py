@@ -391,6 +391,15 @@ def test_subprocess_deadline_output_limit_and_no_stderr_disclosure():
         runner.run_process([sys.executable, '-c', 'import sys; sys.stderr.write("secret"); sys.exit(1)'])
 
 
+def test_processing_children_disable_memento_hooks_and_claude_advisor(monkeypatch):
+    monkeypatch.delenv('MEMENTO_PROCESSING', raising=False)
+    monkeypatch.delenv('CLAUDE_CODE_DISABLE_ADVISOR_TOOL', raising=False)
+    show = [sys.executable, '-c', 'import os; print(os.environ.get("MEMENTO_PROCESSING"),'
+                                  ' os.environ.get("CLAUDE_CODE_DISABLE_ADVISOR_TOOL"))']
+    assert runner.run_process(show).split() == [b'1', b'1']
+    assert runner.run_process(show, processing=False).split() == [b'None', b'None']
+
+
 def test_subprocess_payload_is_stdin_data_not_argv(tmp_path):
     payload = b'$(touch SHOULD_NOT_EXIST); @secret --tools bash\n'
     result = runner.run_process([sys.executable, '-c',
