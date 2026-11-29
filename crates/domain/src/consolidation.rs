@@ -9,7 +9,7 @@ use std::sync::Arc;
 mod apply;
 #[path = "consolidation_context.rs"]
 mod context_builder;
-pub const VERSION: &str = "consolidate-v15";
+pub const VERSION: &str = "consolidate-v16";
 pub const ELIGIBLE: &str = "EXISTS (SELECT 1 FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE \
     g.target=c.id AND g.version=1 AND NOT (CASE WHEN e.kind='developer' THEN \
     legacy_native_context(e.source,e.kind,NULL,NULL) WHEN e.kind='user' AND e.source GLOB \

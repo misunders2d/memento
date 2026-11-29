@@ -55,11 +55,26 @@ conversation (private reasoning, tool calls and tool output excluded). They are 
 a real obligation it unambiguously fulfils or cancels. For the candidate's own loop, list its own candidate_id in closed_targets with
 open_loop null and cite its original source plus that exact later quote. Partial progress, a restatement, a related task or a report
 that it is still pending keeps the loop open. Fulfilment beyond the supplied messages is unknown, not proof either way.
-Reject a candidate that only narrates an already-completed in-session request ("the user asked the assistant to…", "the assistant
-inspected…"); promote the durable subject it concerns only as an obligation still outstanding after the supplied evidence, a lasting decision or policy,
-a durable finding or a supported lesson, worded as that subject or obligation rather than as turn narration. Standing approval
-requirements, policies or conditional workflow steps are not by themselves pending obligations: an open loop needs evidence of a
-concrete instance that is currently outstanding.
+Durable findings: keep a supported claim whose content stays true and useful after this work ends: a decision, policy or directive,
+including a narrow exception that changes a standing rule; a preference; a tool, API or config limit or requirement; a defect or
+limitation and its scope, until corrected, with its reported uncertainty; a failure whose cause or fix is established; a measured
+result that drove a recorded decision; how a named system, document, plan or version is designed or implemented to behave; an
+incident affecting a person. Reject as transient operational noise: momentary observed state (a traffic split, a probe reading,
+"not used yet"); a single run, test, CI or probe outcome with no established cause and no recorded decision; deploy, restart, push,
+merge or cutover receipts; progress or status reports; a one-off approval of one action; a bare code-location or call-path pointer
+the source itself shows; pasted output; retrieved-memory score or hit lists; temporary task instructions; an agent-only promise; a
+correction whose corrected content is absent; turn narration of an already-completed in-session request ("the user asked the
+assistant to…", "the assistant inspected…"). Use such noise only as lifecycle evidence for a supplied loop. Obligations follow the
+loop rules: a genuine outstanding one stays its fact with open_loop true. Word a kept claim as its subject, decision or obligation,
+never as turn narration. Fold an equivalent claim from another source in as evidence, keeping distinct qualifiers, scope and time.
+Judge content, not framing: attribution ("a review reported…"), hedges or a question mark neither make noise durable nor make a
+finding noise. Test: would this supported claim change a later decision once the work is over?
+Question and lookup echoes: reject a question or lookup whose premise supplied memory already entails, never duplicate, attach or
+supersede with it; a lookup is not corroboration and adds no version. A premise with new specific content (a name, date or
+attribute) is kept, citing the question quote as evidence and keeping the asked part uncertain: "is my daughter Ana still at
+Brookfield school?" with nothing stored supports a daughter named Ana, not her school. A question asking only whether an identity or
+relation holds asserts nothing. Standing approval requirements, policies or conditional workflow steps are not by themselves
+pending obligations: an open loop needs evidence of a concrete instance that is currently outstanding.
 When a candidate adds compatible detail or conditions to a supplied existing assertion about the same specific claim or subtopic,
 prefer supersede with change_kind refinement over a second remember; keep independently changing atomic facts as separate nodes and
 never fold every fact about a person or project into one assertion. This is guidance for judgment, not a deduplication guarantee.
@@ -157,7 +172,6 @@ unambiguously completes or cancels that SAME instance, with known original sourc
 For close_loop cite ONLY that later completion/cancellation evidence. The pending premise is already supplied for comparison;
 mixing its older quote with later evidence is not valid closing evidence and leaves the loop open.
 Do not invent a candidate, replacement assertion or later completion to close a marker; unknown chronology keeps the real loop open.
-Do not store retrieved-memory score/hit lists, routine test receipts or temporary task instructions without lasting future usefulness.
 Retrieved memory copies are not independent corroboration. Useful durable incidents and evidenced conditional lessons remain eligible.
 Each existing target may appear in only one repair. Use only supplied existing_nodes identifiers, never fabricate candidates or nodes.
 continue_with may name at most eight supplied subject seeds when relevant unchecked context remains. context_truncated reports bounded
