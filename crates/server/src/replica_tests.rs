@@ -321,6 +321,26 @@ fn replica_owner_cases() {
             let media = f.store.read(|tx| Ok(tx.sql().query_row("SELECT count(*) FROM segments s JOIN media_files m ON m.node_id=s.node_id", [], |r| r.get::<_, i64>(0))?)).unwrap();
             println!("REPLICA bare image segments={media}");
             assert!(media >= 3);
+            // Positive control: the image segment vectors are current, and how close each
+            // prompt's query vector comes to them against the automatic cosine floor (0.66).
+            let vectors = f.store.read(|tx| {
+                let mut q = tx.sql().prepare("SELECT b.embedding,b.current FROM vector_items i JOIN vector_blobs b ON b.seq=i.seq JOIN segments s ON s.id=i.target JOIN media_files m ON m.node_id=s.node_id WHERE i.kind='segment'")?;
+                let rows = q.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            }).unwrap();
+            let current = vectors.iter().filter(|v| v.1 == 1).count();
+            println!("REPLICA bare image vectors={} current={current}", vectors.len());
+            assert!(current >= 3);
+            let images = vectors.iter().map(|v| F32Blob::from_bytes(v.0.clone()).unwrap().values()).collect::<Vec<_>>();
+            for (case, prompt) in &prompts {
+                let query = model.encode_query(prompt).unwrap();
+                let best = images.iter().map(|v| {
+                    let dot = v.iter().zip(query.iter()).map(|(a, b)| a * b).sum::<f32>();
+                    let norm = (v.iter().map(|a| a * a).sum::<f32>() * query.iter().map(|a| a * a).sum::<f32>()).sqrt();
+                    dot / norm
+                }).fold(f32::MIN, f32::max);
+                println!("REPLICA bare cosine case={case} max={best:.3} floor=0.66");
+            }
         }
         writeln!(out, "{}", json!({"variant": variant, "ids": ids})).unwrap();
         for (case, prompt) in &prompts {
