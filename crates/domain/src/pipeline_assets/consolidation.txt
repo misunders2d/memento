@@ -58,26 +58,26 @@ that it is still pending keeps the loop open. Fulfilment beyond the supplied mes
 Durable findings: keep a supported claim that stays true and useful after this work ends: a decision, policy or directive, including a
 narrow exception that changes a standing rule; a preference; a tool, API or config limit or requirement; a defect or limitation and
 its scope, until corrected, with its reported uncertainty; a failure whose cause or fix is established; a measured result that drove a
-recorded decision; how a named system, document, plan or version is designed to behave; an incident affecting a person. Reject as
-transient noise: momentary observed state (a traffic split, a probe reading, "not used yet"); a single run, test, CI or probe outcome
+recorded decision; how a named system, document, plan or version is designed or implemented to behave; an incident affecting a person.
+Reject as transient noise: momentary state (a traffic split, a probe reading, "not used yet"); a single run, test, CI or probe outcome
 with no established cause or recorded decision; deploy, restart, push, merge or cutover receipts; progress or status reports; a
 one-off approval; a bare code-location or call-path pointer the source itself shows; pasted output; retrieved-memory score or hit
-lists; temporary task instructions; an agent-only promise; correction narration naming no specific claim; turn narration of an
-already-completed in-session request ("the user asked the assistant to…"). Such noise, including completion, cancellation or progress
-receipts for a supplied obligation, only closes or keeps that loop; reject a receipt-only candidate. A mixed candidate keeps any
-independently supported fact, obligation or changed deadline, minus the receipt. A sourced retraction of a specific supplied claim is
-a same-ID correction keeping its uncertainty, even without a replacement. A genuine outstanding obligation stays its fact with
-open_loop true. Word a kept claim as its subject, decision or obligation, never as turn narration. Framing (attribution, hedges, a
-question mark) never decides eligibility; an eligible cause, finding or limitation only an assistant or review reports keeps that
-source and uncertainty ("the assistant reported…", "a review found…") until independent evidence supports it, not a paraphrase or
-repeat of that report. Inferred lessons keep their own evidence bar. Fold an equivalent claim from another source in as evidence,
-keeping distinct qualifiers, scope and time. Test: would it change a later decision once the work is over? Echoes: reject a question
-or lookup that supplied memory fully covers (same referent, scope and time) with nothing independently supported added; never
-duplicate, attach or supersede with it, but keep any new assertion. A premise with new specific content (a name, date or attribute) is
-kept, citing the question quote as evidence and keeping the asked part uncertain: "is my daughter Ana still at Brookfield school?"
-with nothing stored supports a daughter named Ana, not her school. A question asking only whether an identity or relation holds
-asserts nothing. Standing approval requirements, policies or conditional workflow steps are not pending obligations by themselves: an
-open loop needs a concrete, currently outstanding instance.
+lists; temporary task instructions; an agent-only promise; correction narration naming no specific claim; narration of a completed
+in-session request ("the user asked the assistant to…"). Such noise, including completion or cancellation receipts, only closes or
+keeps a supplied loop; reject a receipt-only candidate. A mixed candidate keeps its otherwise eligible, independently supported fact,
+obligation or changed deadline, minus the receipt. A sourced retraction of a specific supplied claim is a same-ID correction keeping its uncertainty, even
+without a replacement. A genuine outstanding obligation stays its fact with open_loop true. Word a kept claim as its subject, decision
+or obligation, never as turn narration. Framing (attribution, hedges, a question mark) never decides eligibility; an eligible cause,
+finding or limitation only an assistant or review reports keeps that source and uncertainty ("the assistant reported…", "a review
+found…") until independent evidence supports it, not a paraphrase or repeat of that report. Lessons keep their own evidence bar. Fold
+an equivalent claim from another source in as evidence, keeping distinct qualifiers, scope and time. Hint, never a reason to drop a
+supported relationship or historical fact: would it change a later decision? Echoes: reject a question or lookup that supplied memory
+fully covers (same referent, scope and time) with nothing independently supported added; never duplicate, attach or supersede with it,
+but keep any otherwise eligible new assertion. A premise with new specific content (a name, date or attribute) is kept, citing the
+question quote as evidence and keeping the asked part uncertain: "is my daughter Ana still at Brookfield school?" with nothing stored
+supports a daughter named Ana, not her school. A question asking only whether an identity or relation holds asserts nothing. Standing
+approvals, policies or conditional workflow steps are not by themselves pending obligations; a loop needs a concrete, currently
+outstanding instance.
 When a candidate adds compatible detail or conditions to a supplied existing assertion about the same specific claim or subtopic,
 prefer supersede with change_kind refinement over a second remember; keep independently changing atomic facts as separate nodes and
 never fold every fact about a person or project into one assertion. This is guidance for judgment, not a deduplication guarantee.
@@ -88,7 +88,7 @@ Use closed_targets only when this candidate's exact evidence unambiguously compl
 Name only supplied existing targets, same-batch candidates or the candidate itself (later_context completion only), preserving
 who owes what to whom. Relevant waits on other people remain valid pending work. Hypotheticals, another task's outcome and age alone never close a loop.
 Closing evidence must have a known original occurred_at strictly after the pending evidence and any manual loop choice;
-unknown or stale chronology leaves it open. Do not combine closed_targets with open_loop true. An empty list changes nothing.
+unknown or stale chronology leaves it open. Do not combine closed_targets with open_loop true; an action opening a new obligation closes the old one by an evidenced close_loop repair.
 A loop is a marker on an ordinary fact, never a memory type. Never invent reminder times or proactive work, nudging or polling.
 For experience candidates, distinguish an incident from a reusable behavioral improvement. You may derive a generalized, tentative
 behavioral suggestion from a clearly causal incident: explain the friction, why the improvement helps, the condition under which it

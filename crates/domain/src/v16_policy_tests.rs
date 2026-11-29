@@ -61,31 +61,35 @@ fn v16_policy_pins_durable_finding_and_echo_rule() {
     for rule in [
         "Durable findings: keep a supported claim that stays true and useful after this work ends:",
         "a defect or limitation and its scope, until corrected, with its reported uncertainty;",
-        "how a named system, document, plan or version is designed to behave;",
-        "Reject as transient noise: momentary observed state",
+        "how a named system, document, plan or version is designed or implemented to behave;",
+        "Reject as transient noise: momentary state",
         "a single run, test, CI or probe outcome with no established cause or recorded decision;",
         "deploy, restart, push, merge or cutover receipts; progress or status reports;",
         "an agent-only promise; correction narration naming no specific claim;",
-        "Such noise, including completion, cancellation or progress receipts for a supplied obligation, only closes or \
-         keeps that loop; reject a receipt-only candidate.",
-        "A mixed candidate keeps any independently supported fact, obligation or changed deadline, minus the receipt.",
+        "Such noise, including completion or cancellation receipts, only closes or keeps a supplied loop; reject a \
+         receipt-only candidate.",
+        "A mixed candidate keeps its otherwise eligible, independently supported fact, obligation or changed deadline, \
+         minus the receipt.",
         "A sourced retraction of a specific supplied claim is a same-ID correction keeping its uncertainty, even \
          without a replacement.",
         "A genuine outstanding obligation stays its fact with open_loop true.",
         "Framing (attribution, hedges, a question mark) never decides eligibility; an eligible cause, finding or \
          limitation only an assistant or review reports keeps that source and uncertainty (\"the assistant reported…\", \
          \"a review found…\") until independent evidence supports it, not a paraphrase or repeat of that report.",
-        "Inferred lessons keep their own evidence bar.",
-        "Test: would it change a later decision once the work is over?",
+        "Lessons keep their own evidence bar.",
+        "Hint, never a reason to drop a supported relationship or historical fact: would it change a later decision?",
         "Echoes: reject a question or lookup that supplied memory fully covers (same referent, scope and time) with \
-         nothing independently supported added; never duplicate, attach or supersede with it, but keep any new assertion.",
+         nothing independently supported added; never duplicate, attach or supersede with it, but keep any otherwise \
+         eligible new assertion.",
         "A premise with new specific content (a name, date or attribute) is kept, citing the question quote as \
          evidence and keeping the asked part uncertain",
         "A question asking only whether an identity or relation holds asserts nothing.",
         // Retained loop criterion and retrieval-copy rule.
-        "Standing approval requirements, policies or conditional workflow steps are not pending obligations by \
-         themselves: an open loop needs a concrete, currently outstanding instance.",
+        "Standing approvals, policies or conditional workflow steps are not by themselves pending obligations; a loop \
+         needs a concrete, currently outstanding instance.",
         "Retrieved memory copies are not independent corroboration.",
+        "Do not combine closed_targets with open_loop true; an action opening a new obligation closes the old one by an \
+         evidenced close_loop repair.",
         // Unchanged retirement criterion.
         "Use retire only for supplied memory-category assertions whose original evidence establishes non-durable \
          retrieval bookkeeping or temporary task scaffolding without lasting usefulness.",
@@ -97,7 +101,7 @@ fn v16_policy_pins_durable_finding_and_echo_rule() {
     assert!(!policy.contains("Reject a candidate that only narrates"));
     assert!(!policy.contains("a correction whose corrected content is absent"));
     assert!(!policy.contains("adds no version"));
-    assert_eq!(policy.matches("Standing approval requirements").count(), 1);
+    assert_eq!(policy.matches("Standing approvals").count(), 1);
 }
 
 #[test]
@@ -330,4 +334,87 @@ fn specific_retraction_is_a_same_id_correction_keeping_history() {
     assert!(history.iter().any(|node| node["revision"]["kind"] == "correction"));
     let (nodes, versions, _, edges) = counts(&f);
     assert_eq!((nodes, versions, edges), (before.0, before.1 + 1, before.3));
+}
+
+/// Extracts `text` as one owner-loop candidate from native user evidence and returns the consolidation work.
+fn owner_loop_candidate(f: &Fixture, source: &str, conversation: &str, text: &str, date: &str) -> Value {
+    f.capture(conversation, conversation, text, "user", source, json!({}), date);
+    let extract = f.claim(source, conversation, Some(vec!["extract".into()]))["work"][0].clone();
+    let mut candidate = draft(text, "knowledge", true);
+    candidate["responsibility"] = json!("owner");
+    f.complete(
+        &extract,
+        json!({"windows":[{"id":extract["input"]["windows"][0]["id"],"candidates":[candidate]}]}),
+    )
+    .unwrap();
+    f.claim(source, conversation, Some(vec!["consolidate".into()]))["work"][0].clone()
+}
+
+#[test]
+fn completion_that_opens_a_new_obligation_keeps_the_new_loop_and_closes_the_old_by_repair() {
+    let f = Fixture::new();
+    let source = "native:v16-combined:claude";
+    // Pending automatic owner loop.
+    let work = owner_loop_candidate(
+        &f,
+        source,
+        "pending",
+        "I still owe Ilse the signed harbour lease.",
+        "2026-10-01T09:00:00Z",
+    );
+    let mut open = action(&work["input"]["candidates"][0], "remember");
+    open["open_loop"] = json!(true);
+    open["responsibility"] = json!("owner");
+    let committed = f.complete(&work, json!({"actions":[open]})).unwrap();
+    let old = committed["results"][work["input"]["candidates"][0]["id"].as_str().unwrap()]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let loop_of = |f: &Fixture, id: &str| {
+        let history = f.graph.history(id).unwrap();
+        history.last().unwrap()["loop"].clone()
+    };
+    assert_eq!(loop_of(&f, &old)["state"], "open");
+    // One later candidate completes the old obligation and opens a new one.
+    let text = "I sent Ilse the signed harbour lease; now I owe her the parking permit form.";
+    let work = owner_loop_candidate(&f, source, "combined", text, "2026-10-20T09:00:00Z");
+    assert!(
+        work["input"]["existing_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == old)
+    );
+    let candidate = &work["input"]["candidates"][0];
+    let mut new_loop = action(candidate, "remember");
+    new_loop["text"] = json!("The user owes Ilse the parking permit form.");
+    new_loop["open_loop"] = json!(true);
+    new_loop["responsibility"] = json!("owner");
+    // The guard: closed_targets and open_loop true on one action is refused and writes nothing.
+    let before = counts(&f);
+    let mut combined = new_loop.clone();
+    combined["closed_targets"] = json!([old]);
+    assert!(f.complete(&work, json!({"actions":[combined]})).is_err());
+    assert_eq!(counts(&f), before);
+    assert_eq!(loop_of(&f, &old)["state"], "open");
+    // The supported shape: new loop on the action, old loop closed by an evidenced close_loop repair.
+    let close = json!({
+        "operation":"close_loop",
+        "target":old,
+        "evidence":new_loop["evidence"].clone(),
+        "why":"Synthetic: the later quote completes the same lease obligation"
+    });
+    let committed = f
+        .complete(&work, json!({"actions":[new_loop],"repairs":[close]}))
+        .unwrap();
+    let new = committed["results"][candidate["id"].as_str().unwrap()]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new, old);
+    assert_eq!(loop_of(&f, &old)["state"], "closed", "{committed}");
+    assert_eq!(loop_of(&f, &new)["state"], "open");
+    assert_eq!(loop_of(&f, &new)["responsibility"], "owner");
+    // The old obligation keeps its text: no receipt fact replaced it.
+    assert_eq!(f.graph.history(&old).unwrap().len(), 1);
 }
