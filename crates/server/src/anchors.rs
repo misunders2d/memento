@@ -131,20 +131,54 @@ pub struct Legacy {
 }
 /// Debate 2 item 4b: a one-token entity name that is a common word here, by the partial
 /// lookup's rarity rule (more than max(16, active/100) eligible nodes carry the token).
-fn common_name(db: &Connection, item: &Value, scope: Option<&str>, threshold: &mut Option<i64>) -> Result<bool> {
+/// Narrowed by review B F3 so a genuine name keeps main's exact priority:
+/// - a person is never held back (homographic personal names: "May", "Will", "Rose");
+/// - nor an entity whose reviewed alias the request also names ("May Studio" for "May");
+/// - only incidental uses count: rows other than the entity and not linked to it by an
+///   active recorded connection, carrying the exact spelling (unicode61 folds "Rosé" and
+///   "Rose" together; `name_tokens` does not), so a df of at most 16 on that probe keeps the
+///   name's exact priority at any population.
+/// The population threshold is the partial lookup's, on the same snapshot and scope.
+/// Unrelated growth only raises it, so it can only return a name to main's order.
+fn common_name(
+    db: &Connection,
+    item: &Value,
+    scope: Option<&str>,
+    threshold: &mut Option<i64>,
+    aliases: Option<&Vec<String>>,
+) -> Result<bool> {
+    if item["type"] == "person" {
+        return Ok(false);
+    }
     let name = tokens(name_head(item["text"].as_str().unwrap_or("")));
     let [token] = name.as_slice() else { return Ok(false) };
+    if aliases.is_some_and(|spellings| spellings.iter().any(|alias| tokens(alias) != name)) {
+        return Ok(false);
+    }
     const FLOOR: i64 = 16;
     let active = format!(
         "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
     );
+    let linked = "EXISTS(SELECT 1 FROM edge_versions e WHERE e.src=n.id AND e.dst=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id)) OR EXISTS(SELECT 1 FROM edge_versions e WHERE e.dst=n.id AND e.src=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id))";
+    let id = item["id"].as_str().unwrap_or("");
+    // Incidental df up to `cap`: folded FTS hits are read in a bounded window (4 x cap) and
+    // only exact-spelling rows count, so a long run of folded variants can only lower it.
     let df = |cap: i64| -> Result<i64> {
-        Ok(db.query_row(
-            &format!("SELECT count(*) FROM (SELECT n.id FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} LIMIT ?3)"),
-            params![quoted(token), scope, cap],
-            |r| r.get::<_, i64>(0),
-        )?)
+        let mut statement = db.prepare(&format!(
+            "SELECT n.text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} AND n.id<>?3 AND NOT ({linked}) LIMIT ?4"
+        ))?;
+        let mut rows = statement.query(params![quoted(token), scope, id, cap.saturating_mul(4)])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            if tokens(&row.get::<_, String>(0)?).contains(token) {
+                count += 1;
+                if count >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(count)
     };
     if df(FLOOR + 1)? <= FLOOR {
         return Ok(false);
@@ -169,7 +203,8 @@ pub fn legacy(
         return Ok(out);
     }
     let request = tokens(query);
-    let found = exact(db, &request, scope)?;
+    let mut aliases = BTreeMap::new();
+    let found = exact(db, &request, scope, &mut aliases)?;
     out.found = found.clone();
     let spelled = spellings(found.values());
     let mut ordered = found.into_values().collect::<Vec<_>>();
@@ -196,7 +231,7 @@ pub fn legacy(
             if i < budget * 2 && out.gate < budget {
                 out.gate += 1;
             }
-            if defer_parked && common_name(db, &item, scope, &mut threshold)? {
+            if defer_parked && common_name(db, &item, scope, &mut threshold, aliases.get(item["id"].as_str().unwrap_or("")))? {
                 out.common.push(anchor);
                 continue;
             }
@@ -335,10 +370,13 @@ fn render(
 }
 /// Whole-name rows by id; the first index to find an id keeps it. Each index
 /// ranks its top 64 by bm25 then id, and only kept rows load summary columns.
+/// `named_aliases`: per canonical id, the reviewed alias spellings the request names (also for an
+/// id first found by its own name; review B F3). Selection (`found`) is unchanged.
 fn exact(
     db: &Connection,
     request: &[String],
     scope: Option<&str>,
+    named_aliases: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -397,6 +435,9 @@ fn exact(
     at = note(Stage::NamesAlias, at);
     for row in posted? {
         let (id, alias) = (row["id"].as_str().unwrap(), row["alias"].as_str());
+        if contained(alias.unwrap_or(""), request) {
+            named_aliases.entry(id.to_owned()).or_default().push(alias.unwrap_or("").to_owned());
+        }
         if contained(alias.unwrap_or(""), request) && !found.contains_key(id) {
             let full = one(db, &node, params![id, row["version"].as_i64(), alias])?;
             found.insert(id.to_owned(), full.ok_or_else(missing)?);

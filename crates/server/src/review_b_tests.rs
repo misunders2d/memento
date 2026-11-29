@@ -12,14 +12,20 @@ fn rb_f1_deferred_common_name_never_duplicates_a_partial_placement() {
     for i in 0..20 {
         f.add(&format!("Rain may arrive late on route {i}"), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal");
     }
-    for automatic in [true, false] {
-        let rows = f.recall("May Studio", 6, automatic, Some("personal"));
+    // "May Studio" names the alias (exact priority kept, F3); "Studio May" does not, so "May"
+    // is held back and the partial lookup places it through the alias's rare "Studio".
+    for (query, automatic) in [("May Studio", true), ("May Studio", false), ("Studio May", true), ("Studio May", false)] {
+        let rows = f.recall(query, 6, automatic, Some("personal"));
         let ids = rows.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<HashSet<_>>();
-        assert_eq!(unique.len(), ids.len(), "automatic={automatic}: duplicate ids {ids:?}");
-        assert_eq!(ids.iter().filter(|id| **id == may).count(), 1, "automatic={automatic}: {ids:?}");
+        assert_eq!(unique.len(), ids.len(), "{query} automatic={automatic}: duplicate ids {ids:?}");
+        assert_eq!(ids.iter().filter(|id| **id == may).count(), 1, "{query} automatic={automatic}: {ids:?}");
         let contexts = rows.iter().filter(|r| r["category"] == "entity_context").count();
-        assert_eq!(contexts, 1, "automatic={automatic}: the second entity slot stays free: {rows:?}");
+        assert_eq!(contexts, 1, "{query} automatic={automatic}: the second entity slot stays free: {rows:?}");
+        if query == "Studio May" && automatic {
+            let placed = rows.iter().find(|r| r["id"] == may).unwrap();
+            assert_eq!(placed["match"], "partial_entity_name", "the F1 guard path is exercised: {rows:?}");
+        }
     }
 }
 
@@ -39,4 +45,76 @@ fn rb_f4_possessive_rule_changes_automatic_recall_only() {
     let automatic = f.recall(query, 6, true, Some("personal"));
     assert!(automatic.iter().any(|r| r["id"] == fact), "{automatic:?}");
     assert!(automatic.iter().all(|r| r["id"] != husband), "automatic drops the possessive-only overlap: {automatic:?}");
+}
+
+// F3: a genuine one-word name keeps main's exact priority under slot and byte pressure (six
+// long retained facts would otherwise fill the automatic offer before a held-back name).
+fn rb_pressure(f: &mut Fixture) {
+    for i in 0..6 {
+        f.add(&format!("Pressure note {i}: the quarterly greenhouse ledger lists every seed tray, watering slot, supplier invoice, delivery window and storage shelf for the north and south beds, with the handover checklist for the evening shift and the weekend rota"), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.95, "personal");
+    }
+}
+fn rb_first_entity(rows: &[Value]) -> Option<&str> {
+    rows.iter().find(|r| r["category"] == "entity_context").and_then(|r| r["id"].as_str())
+}
+#[test]
+fn rb_f3_genuine_names_keep_exact_priority_under_pressure() {
+    // (entity text, type, incidental fact template, linked?, prompt, keeps exact priority)
+    let cases = [
+        ("Rosé", "organization", "Rose bushes need water on row {i}", false, "Who runs Rosé?", true),
+        ("May", "organization", "Rain may arrive late on route {i}", false, "When does May Studio open?", true),
+        ("Will", "person", "The crew will repaint shed {i}", false, "What does Will think?", true),
+        ("Kiln", "concept", "Kiln batch {i} was fired overnight", true, "How is the Kiln doing?", true),
+        // Control: incidental uses of a common word still hold the concept back (item 4b).
+        ("Recall", "concept", "Recall the gate code for shed {i}", false, "How does Recall rank?", false),
+    ];
+    for (name, kind, template, linked, prompt, keeps) in cases {
+        let mut f = Fixture::new();
+        let entity = f.add(name, kind, "2020-01-01T00:00:00Z", 0.5, 0.3, "personal");
+        if name == "May" {
+            gf_merge(&f, "rb-may-studio-3", &entity, Some("May Studio"));
+        }
+        for i in 0..20 {
+            let fact = f.add(&template.replace("{i}", &i.to_string()), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal");
+            if linked {
+                f.connect(&fact, &entity);
+            }
+        }
+        rb_pressure(&mut f);
+        let rows = f.recall(prompt, 6, true, Some("personal"));
+        let first = rows.first().and_then(|r| r["id"].as_str());
+        if keeps {
+            assert_eq!(first, Some(entity.as_str()), "{name}: exact priority kept: {rows:?}");
+            assert_eq!(rb_first_entity(&rows), Some(entity.as_str()));
+        } else {
+            assert_ne!(first, Some(entity.as_str()), "{name}: common word held back: {rows:?}");
+        }
+        // Explicit recall is main's order in every case.
+        let rows = f.recall(prompt, 6, false, Some("personal"));
+        assert_eq!(rows.first().and_then(|r| r["id"].as_str()), Some(entity.as_str()), "{name} explicit: {rows:?}");
+    }
+}
+// F3: unrelated growth only raises the population threshold max(16, active/100), so it can
+// return a held-back name to main's order but never hold back a name main ordered first.
+#[test]
+fn rb_f3_unrelated_growth_only_returns_names_to_main_order() {
+    let mut f = Fixture::new();
+    f.add("Recall", "concept", "2020-01-01T00:00:00Z", 0.5, 0.3, "personal");
+    gf_commit(&f);
+    let raw = |f: &Fixture, id: String, text: String| {
+        gf_node(f, &id, "knowledge", &text, "active", None, "personal");
+        f.store.write(|tx| {
+            tx.sql().execute("INSERT INTO node_fts(id,version,text) VALUES(?,1,?)", params![id, text])?;
+            Ok(())
+        }).unwrap();
+    };
+    for i in 0..17 {
+        raw(&f, format!("rb-inc-{i}"), format!("recall the code for door {i}"));
+    }
+    let held = |f: &Fixture| f.store.read(|tx| Ok(crate::anchors::legacy(tx.sql(), "Recall", 6, None, true)?.common.len())).unwrap();
+    assert_eq!(held(&f), 1, "17 incidental uses > 16 at a small population");
+    for i in 0..1800 {
+        raw(&f, format!("rb-fill-{i}"), format!("unrelated filler line {i}"));
+    }
+    assert_eq!(held(&f), 0, "threshold 18 at ~1,820 nodes: 17 incidental uses no longer hold it back");
 }
