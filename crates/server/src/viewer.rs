@@ -382,6 +382,7 @@ pub fn graph(db: &Connection, q: &GraphQuery, now: &str) -> Result<Value> {
 }
 /// Each view selects its nodes in SQL; labels, behaviors and loop roles are
 /// resolved only for what is returned. Header counts stay whole-graph.
+#[cfg(test)]
 pub(crate) fn graph_capped(
     db: &Connection,
     q: &GraphQuery,
@@ -420,9 +421,17 @@ fn graph_timed(
         |r| r.get(0),
     )?;
     stages.lap("total_nodes");
-    let total_edges: usize = db.query_row(&format!("SELECT count(*) FROM edge_versions e WHERE {CURRENT_EDGE} AND EXISTS(SELECT 1 FROM {NODES} \
-        WHERE n.id=e.src AND {CURRENT_NODE} AND {IN_SCOPE}) AND EXISTS(SELECT 1 FROM {NODES} WHERE \
-        n.id=e.dst AND {CURRENT_NODE} AND {IN_SCOPE})"), [inside], |r| r.get(0))?;
+    // Resolve the current in-scope node set once; checking it per edge with correlated
+    // version/scope subqueries took ~16 s on a production-sized graph.
+    let total_edges: usize = db.query_row(
+        &format!(
+            "WITH shown(id) AS MATERIALIZED (SELECT n.id FROM {NODES} WHERE {CURRENT_NODE} AND {IN_SCOPE}) \
+             SELECT count(*) FROM edge_versions e WHERE {CURRENT_EDGE} \
+             AND e.src IN (SELECT id FROM shown) AND e.dst IN (SELECT id FROM shown)"
+        ),
+        [inside],
+        |r| r.get(0),
+    )?;
     stages.lap("total_edges");
     let markers = rows(
         db,
