@@ -96,6 +96,8 @@ def test_graph_views_scope_and_loop_counts_match_loop_list(seeded):
     assert [node['id'] for node in behaviors['nodes'] if node['focus']] == [ids['lesson']]
     loops = graph_view(client, view='loops')
     assert {node['id'] for node in loops['nodes'] if node['focus']} == {ids['cedar'], ids['atlas']}
+    assert [item['id'] for item in loops['loops']['items']] == [ids['cedar'], ids['atlas']]
+    assert data['loops']['items'] == []
     around = graph_view(client, view='around', id=ids['tea'])
     assert {node['id'] for node in around['nodes']} == {ids['tea'], ids['atlas']}
     assert client.get('/ui/api/graph', params=dict(view='around', id=ids['gone'])).status_code == 404

@@ -175,6 +175,32 @@ fn graph_scope_views_loop_counts_xss_and_forgotten_boundaries() {
                     .iter()
                     .any(|n| n["label"] == "<img src=x onerror=alert(1)> Ирина prefers tea")
             );
+            // The loop view lists its loops readably, overdue first and deferred last;
+            // other views do not build the list.
+            let listed = graph(
+                tx.sql(),
+                &parse(json!({"view":"loops","responsibility":"unknown"})),
+                NOW,
+            )?;
+            let items = listed["loops"]["items"].as_array().unwrap();
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|i| (
+                        i["id"].clone(),
+                        i["kind"].clone(),
+                        i["loop"]["overdue"].clone(),
+                        i["loop"]["deferred"].clone()
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (json!(f.c), json!("memory"), json!(true), json!(false)),
+                    (json!(f.b), json!("memory"), json!(false), json!(true))
+                ]
+            );
+            assert_eq!(items[0]["label"], "Cedar budget");
+            assert_eq!(items[0]["loop"]["responsibility"], "unknown");
+            assert_eq!(all["loops"]["items"], json!([]));
             let personal = graph(tx.sql(), &parse(json!({"scope":"personal"})), NOW)?;
             assert_eq!(personal["total_nodes"], 2);
             assert_eq!(personal["edges"], json!([]));
@@ -200,6 +226,49 @@ fn graph_scope_views_loop_counts_xss_and_forgotten_boundaries() {
                 json!([])
             );
             assert_eq!(node(tx.sql(), &f.a, NOW)?["links"], json!([]));
+            Ok(())
+        })
+        .unwrap();
+}
+#[test]
+fn relation_loop_is_listed_even_when_one_endpoint_is_outside_the_scope() {
+    let f = F::new();
+    let edge = f.link();
+    f.graph
+        .loop_command(parse(
+            json!({"action":"open","id":edge,"command_id":"open-edge","actor":"owner","why":"Manual"}),
+        ))
+        .unwrap();
+    f.store
+        .read(|tx| {
+            let personal = graph(
+                tx.sql(),
+                &parse(json!({"view":"loops","scope":"personal","responsibility":"unknown"})),
+                NOW,
+            )?;
+            let items = personal["loops"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert_eq!(items[0]["kind"], "relation");
+            assert_eq!(items[0]["id"], json!(edge));
+            let label = items[0]["label"].as_str().unwrap();
+            assert!(label.contains("(memory in another scope)"), "{label}");
+            assert!(!label.contains("Atlas launch"), "{label}");
+            // The out-of-scope endpoint is not linked either.
+            assert_eq!(items[0]["src"], json!(f.a));
+            assert_eq!(items[0]["dst"], Value::Null);
+            let both = graph(
+                tx.sql(),
+                &parse(json!({"view":"loops","responsibility":"unknown"})),
+                NOW,
+            )?;
+            let label = both["loops"]["items"][0]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                label.contains("Atlas launch") && !label.contains("another scope"),
+                "{label}"
+            );
             Ok(())
         })
         .unwrap();
@@ -805,7 +874,7 @@ fn legacy_graph(db: &Connection, q: &GraphQuery, now: &str, cap: usize) -> Resul
         }
         _ => (),
     }
-    let chosen = if q.all && !(q.view == "loops" && q.responsibility.is_some()) {
+    let chosen = if q.all && q.view != "loops" {
         nodes.keys().cloned().collect::<HashSet<_>>()
     } else if q.view == "memories" {
         let mut ranked = order.clone();
@@ -1105,7 +1174,9 @@ fn every_view_selects_exactly_what_whole_graph_materialization_selected() {
                                     legacy_graph(db, &q, NOW, cap),
                                     graph_capped(db, &q, NOW, cap),
                                 ) {
-                                    (Ok(old), Ok(new)) => {
+                                    (Ok(old), Ok(mut new)) => {
+                                        // The readable loop list is checked separately below.
+                                        new["loops"].as_object_mut().unwrap().remove("items");
                                         assert_eq!(new, old, "{query} cap={cap}");
                                         compared += 1;
                                     }

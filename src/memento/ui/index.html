@@ -33,20 +33,26 @@
       <option value="other">Other person</option>
       <option value="unknown">Unresolved, no assignee</option>
     </select>
-    <label class="toggle"><input id="all" type="checkbox"> Show all</label>
+    <label class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
+    <div id="mode" role="group" aria-label="Display as">
+      <button type="button" data-mode="list" aria-pressed="true">List</button>
+      <button type="button" data-mode="graph" aria-pressed="false">Graph</button>
+    </div>
   </div>
 </header>
 <main>
   <section id="graph-view">
     <div id="canvas"></div>
+    <div id="list-view" hidden></div>
     <div id="status" role="status"></div>
-    <div id="graph-tools" role="group" aria-label="Graph view">
+    <div id="state" role="status" aria-live="polite" hidden></div>
+    <div id="graph-tools" role="group" aria-label="Graph view" hidden>
       <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
       <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
       <button type="button" id="zoom-fit" aria-label="Fit graph to screen">Fit</button>
       <button type="button" id="legend-toggle" aria-expanded="false" aria-controls="legend">Key</button>
     </div>
-    <div id="legend"></div>
+    <div id="legend" hidden></div>
     <aside id="sidelist" hidden></aside>
   </section>
   <section id="unprocessed-view" hidden>

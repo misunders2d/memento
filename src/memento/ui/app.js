@@ -6,12 +6,20 @@ const TYPE_COLORS = ['#9b59d0', '#2f6fde', '#d64545', '#7a8c99', '#2e9e6a', '#0f
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const $ = id => document.getElementById(id);
 
-const state = {view: 'memories', scope: '', responsibility: '', all: false, data: null, graph: null, renderer: null,
+const state = {view: 'memories', mode: 'list', scope: '', responsibility: '', all: false, data: null, graph: null, renderer: null,
   selected: null, matches: new Set(), focus: new Set(), moved: new Set(), dragging: null, dragged: false,
-  conv: 0, cand: 0, candQuery: '', sideCollapsed: false, returnFocus: null};
+  conv: 0, cand: 0, candQuery: '', searchQuery: '', searchResults: null, allCandidates: false, totals: {}, sideCollapsed: false, returnFocus: null};
 const worker = new Worker('static/layout-worker.js');
 let layoutRun = 0;
 let graphFetch = null;
+const GRAPH_TIMEOUT_MS = 45000;
+const SEARCH_LIMIT = 100;
+const LIST_LIMIT = 1000;
+
+// Each kind of request keeps only its newest response: claim() returns a check that
+// turns false once a newer request of the same kind starts, so late replies are dropped.
+const latest = {};
+const claim = key => { const n = latest[key] = (latest[key] || 0) + 1; return () => latest[key] === n; };
 
 function el(tag, props, ...children) {
   const node = document.createElement(tag);
@@ -46,7 +54,7 @@ async function api(path, params, signal) {
 }
 
 const typeColor = type => TYPE_COLORS[TYPES.indexOf(type)] || css('--muted');
-const when = value => value ? new Date(value).toLocaleString() : '';
+const when = value => value ? new Date(value).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}) : '';
 const loopColor = loop => loop.deferred ? css('--deferred') : loop.overdue ? css('--overdue') : loop.due_at ? css('--due') : css('--open');
 const roleText = role => ({owner: 'For owner', other: 'Other person', unknown: 'Unresolved, no assignee'}[role] || 'Unresolved, no assignee');
 const loopText = loop => `${roleText(loop.responsibility)} · ${loop.deferred ? 'deferred' : loop.overdue ? `overdue since ${when(loop.due_at)}` : loop.due_at ? `due ${when(loop.due_at)}` : 'open, no date'}`;
@@ -214,11 +222,26 @@ function status(text) {
   for (const id of ['zoom-in', 'zoom-out', 'zoom-fit']) $(id).disabled = !state.renderer;
 }
 
+const count = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const ROLE_FILTER = {'': 'assigned', owner: 'for owner', other: 'for other people', unknown: 'unresolved (no assignee)'};
+
 function summary(data) {
-  const shown = state.graph ? `${state.graph.order.toLocaleString()} of ${data.total_nodes.toLocaleString()} memories, ${state.graph.size.toLocaleString()} links` : '';
-  const unresolved = state.view === 'loops' && state.responsibility === 'unknown' ? 'unresolved, no assignee' : 'open loops';
-  return `${shown} · ${data.loops.open.toLocaleString()} ${unresolved}${data.loops.deferred ? `, ${data.loops.deferred.toLocaleString()} deferred` : ''}${state.responsibility === '' && data.loops.unresolved ? ` · ${data.loops.unresolved.toLocaleString()} unresolved` : ''}`;
+  const loops = data.loops;
+  if (state.view === 'loops') {
+    return [`${count(loops.open, 'open loop', 'open loops')} ${ROLE_FILTER[state.responsibility]}`,
+      loops.deferred ? `${loops.deferred.toLocaleString()} deferred` : '',
+      state.responsibility === '' && loops.unresolved ? `${loops.unresolved.toLocaleString()} unresolved` : '',
+      `${count(loops.candidates.total, 'unconfirmed candidate', 'unconfirmed candidates')}`].filter(Boolean).join(' · ');
+  }
+  const loaded = data.nodes.filter(node => state.view !== 'behaviors' || node.behavior).length;
+  const shown = state.graph ? state.graph.order : Math.min(loaded, LIST_LIMIT);
+  const noun = state.view === 'behaviors' ? 'behaviors' : 'memories';
+  return `${shown.toLocaleString()} ${noun} shown of ${data.total_nodes.toLocaleString()} memories` +
+    (state.view === 'memories' && !state.all ? ' (most important and most recent)' : '');
 }
+
+// "Show all" memories and "All candidates" for loops are separate choices sharing one checkbox.
+const showAll = () => state.view === 'loops' ? state.allCandidates : state.all;
 
 // A newer view or filter replaces any graph request still in flight.
 function abortGraph() {
@@ -226,52 +249,196 @@ function abortGraph() {
   graphFetch = null;
 }
 
+function dropRenderer() {
+  worker.postMessage({stop: true}); layoutRun++;
+  if (state.renderer) state.renderer.kill();
+  state.renderer = state.graph = null;
+}
+
+// One centred message for loading, failure and empty results, so a blank canvas never stands alone.
+function showState(text, retry) {
+  const box = $('state');
+  box.hidden = !text;
+  box.replaceChildren(...(text ? [el('p', {}, text), retry ? el('button', {type: 'button', onclick: loadGraph}, 'Retry') : null] : []));
+}
+
 async function loadGraph() {
   abortGraph();
   const request = graphFetch = new AbortController();
-  status('Loading…');
+  let timedOut = false;
+  const deadline = setTimeout(() => { timedOut = true; request.abort(); }, GRAPH_TIMEOUT_MS);
   select(null);
+  // Clear the previous view first: old counts and lists must not sit beside a new request.
+  dropRenderer();
+  state.data = null;
+  $('list-view').replaceChildren();
+  $('list-view').hidden = true;
+  $('legend').hidden = true;
+  $('graph-tools').hidden = true;
+  sidelist();
+  status('');
+  showState('Loading…');
   try {
-    const data = await api('api/graph', {view: state.view, scope: state.scope, all: state.all,
+    const data = await api('api/graph', {view: state.view, scope: state.scope, all: showAll(),
       responsibility: state.view === 'loops' ? state.responsibility : ''}, request.signal);
-    if (request.signal.aborted) return;
+    if (graphFetch !== request) return;
     state.data = data;
-    if (data.too_large) {
-      if (state.renderer) state.renderer.kill();
-      state.renderer = state.graph = null;
-      worker.postMessage({stop: true}); layoutRun++;
-      status(`${data.total_nodes.toLocaleString()} memories is more than this page can draw at once. Turn off "Show all" or narrow the scope.`);
-    } else {
-      state.graph = buildGraph(data);
-      state.moved = new Set();
-      updateFocus();
-      render(state.graph);
-      layout(state.graph);
-      status(data.nodes.length ? summary(data) : 'Nothing to show here yet.');
-    }
-    legend();
-    sidelist();
+    showState(null);
+    renderData();
   } catch (error) {
-    if (request.signal.aborted) return;
-    status(`Could not load: ${error.message}`);
+    if (graphFetch !== request || (request.signal.aborted && !timedOut)) return;
+    showState(timedOut ? `The server did not answer within ${GRAPH_TIMEOUT_MS / 1000} seconds.` : `Could not load: ${error.message}`, true);
+  } finally {
+    clearTimeout(deadline);
+    if (graphFetch === request) graphFetch = null;
   }
+}
+
+function emptyText(data) {
+  if (state.view === 'loops') {
+    const hint = state.responsibility === '' && data.loops.unresolved
+      ? ` ${count(data.loops.unresolved, 'loop has', 'loops have')} no assignee; choose "Unresolved" to see them.` : '';
+    return `No open loops ${ROLE_FILTER[state.responsibility]} in this scope.${hint}`;
+  }
+  return state.view === 'behaviors' ? 'No learned behaviors in this scope yet.' : 'No memories in this scope yet.';
+}
+
+function tooLargeText(data) {
+  return state.view === 'loops'
+    ? 'There are more unconfirmed loop candidates than this page can list at once. Turn off "Show all" or narrow the scope.'
+    : `${data.total_nodes.toLocaleString()} memories is more than this page can draw at once. Turn off "Show all" or narrow the scope.`;
+}
+
+// Draw the loaded data as a list or as a graph; switching modes reuses it without a new request.
+function renderData() {
+  const data = state.data;
+  if (!data) return;
+  dropRenderer();
+  const graphMode = state.mode === 'graph';
+  $('list-view').hidden = graphMode;
+  $('legend').hidden = !graphMode;
+  $('graph-tools').hidden = !graphMode;
+  legend();
+  sidelist();
+  if (data.too_large) {
+    // The loop list does not depend on drawing the graph, so it still shows the assigned loops.
+    if (state.view === 'loops' && !graphMode) {
+      renderList(data);
+      status(tooLargeText(data));
+    } else {
+      $('list-view').replaceChildren();
+      showState(tooLargeText(data));
+    }
+    return;
+  }
+  if (graphMode) {
+    state.graph = buildGraph(data);
+    state.moved = new Set();
+    updateFocus();
+    render(state.graph);
+    layout(state.graph);
+  } else {
+    renderList(data);
+  }
+  const empty = state.view === 'loops' ? !(data.loops.items || []).length && !data.loops.candidates.total
+    : !data.nodes.some(node => state.view !== 'behaviors' || node.behavior);
+  showState(empty ? emptyText(data) : null);
+  status(summary(data));
+}
+
+function statusBadge(loop) {
+  const [cls, text] = loop.deferred ? ['deferred', 'Deferred'] : loop.overdue ? ['overdue', 'Overdue']
+    : loop.due_at ? ['due', 'Due'] : ['open', 'No date'];
+  return el('span', {class: `badge ${cls}`}, text);
+}
+
+function loopRow(item, onActivate) {
+  return row(onActivate, el('span', {class: 'cell what'}, item.label),
+    el('span', {class: 'cell who'}, roleText(item.loop.responsibility)),
+    el('span', {class: 'cell due'}, item.loop.due_at ? when(item.loop.due_at) : '—'),
+    el('span', {class: 'cell status'}, statusBadge(item.loop)));
+}
+
+function loopHeader() {
+  return el('li', {class: 'head', 'aria-hidden': 'true'}, ['What', 'Who', 'Due', 'Status'].map(text => el('span', {class: 'cell'}, text)));
+}
+
+function renderList(data) {
+  const box = $('list-view'), parts = searchParts('h2');
+  if (state.view === 'loops') {
+    const items = data.loops.items || [], candidates = data.loops.candidates;
+    if (items.length) {
+      parts.push(el('h2', {}, `Open loops ${ROLE_FILTER[state.responsibility]} (${items.length.toLocaleString()})`),
+        el('ol', {class: 'rows table'}, loopHeader(), items.map(item => loopRow(item,
+          () => item.kind === 'relation' ? showRelation(item) : select(item.id)))));
+    }
+    if (candidates.items.length) {
+      parts.push(el('h2', {}, `Unconfirmed loop candidates (${candidates.total.toLocaleString()})`),
+        el('p', {class: 'meta'}, 'Extracted from conversations but not yet confirmed as memories.'),
+        el('ol', {class: 'rows table'}, loopHeader(), candidates.items.map(item => loopRow(item, () => showCandidate(item.id)))));
+      if (candidates.total > candidates.items.length) {
+        parts.push(el('p', {class: 'meta'}, `Showing ${candidates.items.length.toLocaleString()}. Turn on "Show all" to list every candidate.`));
+      }
+    }
+  } else if (!data.too_large) {
+    const behaviors = state.view === 'behaviors';
+    const nodes = data.nodes.filter(node => !behaviors || node.behavior)
+      .sort((a, b) => (behaviors ? (a.behavior === 'explicit_user' ? 0 : 1) - (b.behavior === 'explicit_user' ? 0 : 1) : 0)
+        || b.weight - a.weight || String(b.at).localeCompare(String(a.at)));
+    if (nodes.length) {
+      parts.push(el('ol', {class: 'rows'}, nodes.slice(0, LIST_LIMIT).map(node => row(() => select(node.id),
+        behaviors ? el('span', {class: `badge ${node.behavior === 'explicit_user' ? 'explicit' : 'inferred'}`},
+          node.behavior === 'explicit_user' ? 'You said' : 'Learned')
+          : el('span', {class: 'badge'}, node.type),
+        node.label,
+        el('div', {class: 'meta'}, [node.scope.join(' + '), when(node.at)].filter(Boolean).join(' · '))))));
+      if (nodes.length > LIST_LIMIT) parts.push(el('p', {class: 'meta'}, `Showing the first ${LIST_LIMIT.toLocaleString()}; search to find others.`));
+    }
+  }
+  box.replaceChildren(el('div', {class: 'list-inner'}, parts));
+}
+
+async function showRelation(item) {
+  const current = claim('panel');
+  state.selected = null;
+  if ($('panel').hidden) openPanel([el('p', {class: 'loading'}, 'Loading…')]);
+  const head = [el('div', {class: 'meta'}, el('span', {class: 'badge'}, 'relation'), 'open loop on a link between two memories'),
+    el('div', {class: 'text'}, item.label),
+    el('p', {}, statusBadge(item.loop), loopText(item.loop)),
+    el('ol', {class: 'rows'}, [['From', item.src], ['To', item.dst]].filter(([, id]) => id).map(([text, id]) =>
+      row(() => select(id), el('span', {class: 'meta'}, `${text}: `), 'open memory')))];
+  try {
+    const {versions} = await api(`../history/${encodeURIComponent(item.id)}`);
+    if (!current()) return;
+    openPanel([head, historyPanel(versions)]);
+  } catch (error) {
+    if (current()) openPanel([head, el('p', {class: 'meta'}, `Could not load history: ${error.message}`)]);
+  }
+}
+
+// Search covers all memories in the chosen scope, whichever tab is open.
+function searchParts(heading) {
+  if (!state.searchResults) return [];
+  const results = state.searchResults;
+  return [el(heading, {}, `Memory search results (${results.length})`),
+    results.length ? el('ol', {class: 'rows'}, results.map(item => row(() => reveal(item.id),
+      el('span', {class: 'badge'}, item.type), item.label))) : el('p', {class: 'meta'}, 'No memories match.'),
+    results.length >= SEARCH_LIMIT ? el('p', {class: 'meta'}, `Showing the best ${SEARCH_LIMIT}; refine the search to see others.`) : null]
+    .filter(Boolean);
 }
 
 function sidelist() {
   const box = $('sidelist');
-  const parts = [];
-  if (state.matches.size || state.searchResults) {
-    parts.push(el('h3', {}, `Search results (${state.searchResults.length})`),
-      el('ol', {class: 'rows'}, state.searchResults.map(item => row(() => reveal(item.id),
-        el('span', {class: 'badge'}, item.type), item.label))));
-  }
-  if (state.view === 'loops' && state.data) {
+  // List mode shows search results at the top of the list instead of beside it.
+  if (state.mode === 'list') { box.hidden = true; box.replaceChildren(); return; }
+  const parts = searchParts('h3');
+  // In graph mode loop candidates are not drawn, so they stay listed beside the graph.
+  if (state.view === 'loops' && state.mode === 'graph' && state.data && state.data.loops.candidates.total) {
     const {candidates} = state.data.loops;
-    parts.push(el('h3', {}, `Open loops waiting for processing (${candidates.total})`),
-      candidates.total ? el('ol', {class: 'rows'}, candidates.items.map(item => row(() => showCandidate(item.id),
-        el('span', {class: item.loop.overdue ? 'badge overdue' : 'badge loop'}, loopText(item.loop)), item.label)))
-        : el('p', {class: 'meta'}, 'None.'));
-    if (candidates.total > candidates.items.length) parts.push(el('p', {class: 'meta'}, `Showing ${candidates.items.length}; see Unprocessed for all candidates.`));
+    parts.push(el('h3', {}, `Unconfirmed loop candidates (${candidates.total})`),
+      el('ol', {class: 'rows'}, candidates.items.map(item => row(() => showCandidate(item.id),
+        statusBadge(item.loop), item.label, el('div', {class: 'meta'}, loopText(item.loop))))));
+    if (candidates.total > candidates.items.length) parts.push(el('p', {class: 'meta'}, `Showing ${candidates.items.length}. Turn on "Show all" to list every candidate.`));
   }
   const titles = parts.filter(part => part.tagName === 'H3').map(part => part.textContent);
   const toggle = el('button', {type: 'button', class: 'sheet-toggle', 'aria-expanded': String(!state.sideCollapsed),
@@ -287,18 +454,23 @@ async function select(node) {
   state.selected = node;
   state.renderer && state.renderer.refresh();
   if (!node) return closePanel();
+  const current = claim('panel');
   if ($('panel').hidden) openPanel([el('p', {class: 'loading'}, 'Loading…')]);
   try {
     const [detail, history] = await Promise.all([api(`api/node/${encodeURIComponent(node)}`),
-      api(`../history/${encodeURIComponent(node)}`).catch(() => ({versions: []}))]);
-    if (state.selected !== node) return;
-    openPanel(nodePanel(detail, history.versions));
+      api(`../history/${encodeURIComponent(node)}`).catch(error => ({versions: [], error: error.message}))]);
+    if (!current()) return;
+    // Links and search can point outside the chosen scope; keep that memory's text out of this view.
+    if (state.scope && !detail.scope.includes(state.scope)) {
+      return openPanel([el('p', {class: 'meta'}, `This memory is outside the ${state.scope} scope. Change the scope filter to view it.`)]);
+    }
+    openPanel(nodePanel(detail, history.versions, history.error));
   } catch (error) {
-    openPanel([el('p', {}, `Could not load details: ${error.message}`)]);
+    if (current()) openPanel([el('p', {}, `Could not load details: ${error.message}`)]);
   }
 }
 
-function nodePanel(detail, versions) {
+function nodePanel(detail, versions, historyError) {
   const parts = [el('div', {class: 'meta'}, el('span', {class: 'badge'}, detail.type), detail.scope.join(' + ')),
     el('div', {class: 'text'}, detail.text)];
   if (detail.loop) parts.push(el('p', {}, el('span', {class: detail.loop.overdue ? 'badge overdue' : 'badge loop'}, 'loop'), loopText(detail.loop)));
@@ -314,12 +486,12 @@ function nodePanel(detail, versions) {
       row(() => reveal(link.id), el('span', {class: 'meta'}, link.outgoing ? `${link.rel} → ` : `← ${link.rel} `),
         el('span', {class: 'badge'}, link.type), link.label))));
   }
-  parts.push(historyPanel(versions));
+  parts.push(historyError ? el('p', {class: 'meta'}, `Could not load history: ${historyError}`) : historyPanel(versions));
   return parts;
 }
 
 function historyPanel(versions) {
-  if (!versions.length) return el('p', {class: 'meta'}, 'No history available.');
+  if (!versions.length) return el('p', {class: 'meta'}, 'No history recorded.');
   return [el('h3', {}, 'History and evidence'), versions.map(version => el('div', {class: 'version'},
     el('div', {class: 'meta'}, `v${version.version} · ${version.state} · ${when(version.recorded_at)}${version.actor ? ` · ${version.actor}` : ''}`),
     version.why ? el('div', {}, version.why) : null,
@@ -329,10 +501,12 @@ function historyPanel(versions) {
 
 async function reveal(id) {
   const graph = state.graph;
-  if (!graph) return;
+  if (!graph) return select(id);
   if (!graph.hasNode(id)) {
+    const current = claim('panel');
     try {
-      const data = await api('api/graph', {view: 'around', id, scope: state.scope});
+      const data = await api('api/graph', {view: 'around', id, scope: state.scope}, AbortSignal.timeout(GRAPH_TIMEOUT_MS));
+      if (!current() || state.graph !== graph) return;
       const anchor = data.nodes.map(node => node.id).find(node => graph.hasNode(node));
       const base = anchor ? graph.getNodeAttributes(anchor) : {x: 0, y: 0};
       for (const node of data.nodes) {
@@ -342,9 +516,11 @@ async function reveal(id) {
       updateFocus();
       status(summary(state.data));
     } catch (error) {
-      return status(`Could not open: ${error.message}`);
+      if (current() && state.graph === graph) status(`Could not open: ${error.message}`);
+      return;
     }
   }
+  if (!state.renderer) return select(id);
   const position = state.renderer.getNodeDisplayData(id);
   if (position) state.renderer.getCamera().animate({x: position.x, y: position.y, ratio: 0.25}, {duration: motion(400)});
   select(id);
@@ -357,32 +533,49 @@ function openPanel(children) {
   // Remember where the reader was so closing the details returns them there.
   state.returnFocus = panel.contains(document.activeElement) ? state.returnFocus : document.activeElement;
   panel.hidden = false;
+  cover(true);
   panel.scrollTop = 0;
   panel.focus({preventScroll: true});
 }
+// On narrow screens the details panel covers the page; keep the hidden page out of the tab order.
+const narrow = matchMedia('(max-width: 760px)');
+function cover(open) {
+  for (const node of [document.querySelector('header'), ...document.querySelectorAll('main > section')]) node.inert = open && narrow.matches;
+}
+narrow.addEventListener('change', () => cover(!$('panel').hidden));
 function closePanel() {
+  claim('panel');
   const panel = $('panel'), wasOpen = !panel.hidden, hadFocus = panel.contains(document.activeElement);
   panel.hidden = true;
+  cover(false);
   $('panel-body').replaceChildren();
   const target = state.returnFocus;
   state.returnFocus = null;
   if (wasOpen && hadFocus && target && target.isConnected && target !== document.body) target.focus({preventScroll: true});
 }
 
-async function search(event) {
+function search(event) {
   event.preventDefault();
-  const q = $('q').value.trim();
+  runSearch($('q').value.trim());
+}
+
+// Every new query, a cleared box or a scope change supersedes any search still in flight.
+async function runSearch(q) {
+  const current = claim('search');
+  state.searchQuery = q;
   state.sideCollapsed = false;
   if (!q) {
     state.matches = new Set(); state.searchResults = null;
   } else {
     if (state.view === 'unprocessed' || state.view === 'processing') setView('memories');
     try {
-      const {results} = await api('api/search', {q, scope: state.scope});
+      const {results} = await api('api/search', {q, scope: state.scope, limit: SEARCH_LIMIT});
+      if (!current()) return;
       state.searchResults = results;
       state.matches = new Set(results.map(item => item.id));
     } catch (error) {
-      return status(`Search failed: ${error.message}`);
+      if (current()) status(`Search failed: ${error.message}`);
+      return;
     }
   }
   updateFocus();
@@ -391,26 +584,63 @@ async function search(event) {
     if (state.matches.size) fitMatches();
     else state.renderer.getCamera().animatedReset({duration: motion(300)});
   }
+  if (state.mode === 'list' && state.data) renderList(state.data);
   if (state.graph && state.matches.size && !state.focus.size) status('No matches in this graph; pick a result to reveal it.');
   else if (state.data && state.graph) status(summary(state.data));
   sidelist();
 }
 
-async function loadConversations() {
-  const page = 50, {total, items} = await api('api/conversations', {offset: state.conv, limit: page});
-  $('conv-total').textContent = `(${total.toLocaleString()})`;
-  $('conversations').replaceChildren(...items.map(item => row(() => showConversation(item),
-    el('span', {class: 'badge'}, harness(item.source)), item.conversation_id,
-    el('div', {class: 'meta'}, `last activity ${when(item.latest_at)}` +
-      (item.parked ? ` · parked historical, not queued (live cursor ${item.live_cursor})` : '')))));
-  $('conv-prev').disabled = state.conv === 0;
-  $('conv-next').disabled = state.conv + page >= total;
+// Activity in the last 30 minutes keeps a conversation waiting unless it was compacted; this
+// label states only the observed activity, not the processor's admission decision.
+const IDLE_MS = 30 * 60 * 1000;
+function conversationState(item) {
+  if (item.parked) return ['deferred', 'Parked history'];
+  return Date.now() - new Date(item.latest_at).getTime() < IDLE_MS ? ['due', 'Active < 30 min'] : ['open', 'Idle'];
+}
+
+function listMessage(id, text) {
+  $(id).replaceChildren(el('li', {class: 'empty'}, text));
+}
+
+// Pages move only when the next page has loaded; the buttons wait while a page is in flight.
+const PAGE = 50;
+function pager(key, offset, loading) {
+  const total = state.totals[key];
+  $(`${key}-prev`).disabled = loading || offset === 0;
+  $(`${key}-next`).disabled = loading || !Number.isFinite(total) || offset + PAGE >= total;
+}
+
+async function loadConversations(offset = state.conv) {
+  const current = claim('conversations'), page = PAGE;
+  pager('conv', state.conv, true);
+  try {
+    const {total, items} = await api('api/conversations', {offset, limit: page});
+    if (!current()) return;
+    state.conv = offset;
+    state.totals.conv = total;
+    $('conv-total').textContent = `(${total.toLocaleString()})`;
+    if (!items.length) listMessage('conversations', 'No conversations are waiting for extraction.');
+    else $('conversations').replaceChildren(...items.map(item => {
+      const [cls, text] = conversationState(item);
+      return row(() => showConversation(item),
+        el('span', {class: 'badge'}, harness(item.source)), el('span', {class: `badge ${cls}`}, text),
+        `last activity ${when(item.latest_at)}`,
+        el('div', {class: 'meta'}, item.conversation_id + (item.parked ? ` · not queued (live cursor ${item.live_cursor})` : '')));
+    }));
+    pager('conv', state.conv, false);
+  } catch (error) {
+    if (!current()) return;
+    listMessage('conversations', `Could not load: ${error.message}`);
+    pager('conv', state.conv, false);
+  }
 }
 
 async function showConversation(item, after = item.cursor, previous = []) {
+  const current = claim('panel');
   if (!previous.length && $('panel').hidden) openPanel([el('p', {class: 'loading'}, 'Loading…')]);
   try {
     const {items} = await api('api/conversation', {source: item.source, conversation_id: item.conversation_id, after, limit: 50});
+    if (!current()) return;
     const episodes = previous.concat(items.map(episode => el('div', {class: 'episode'},
       el('div', {class: 'meta'}, `${episode.kind} · ${when(episode.at)}`),
       el('pre', {}, episode.text === null ? '[source text unavailable]' : episode.text + (episode.truncated ? '\n…' : '')))));
@@ -418,36 +648,50 @@ async function showConversation(item, after = item.cursor, previous = []) {
     openPanel([el('div', {class: 'meta'}, `${harness(item.source)} · ${item.conversation_id}`),
       el('h3', {}, 'Not yet extracted'), episodes.length ? episodes : el('p', {class: 'meta'}, 'No messages.'), more]);
   } catch (error) {
-    openPanel([el('p', {}, `Could not load conversation: ${error.message}`)]);
+    if (current()) openPanel([el('p', {}, `Could not load conversation: ${error.message}`)]);
   }
 }
 
-async function loadCandidates() {
-  const page = 50, {total, items} = await api('api/candidates', {q: state.candQuery, offset: state.cand, limit: page});
-  $('cand-total').textContent = `(${total.toLocaleString()})`;
-  $('candidates').replaceChildren(...items.map(item => row(() => showCandidate(item.id),
-    el('span', {class: 'badge'}, item.type), item.loop ? el('span', {class: 'badge loop'}, 'open loop') : null,
-    item.decision ? el('span', {class: 'badge'}, item.decision) : null, item.text,
-    el('div', {class: 'meta'}, `confidence ${item.confidence.toFixed(2)} · ${item.scope.join(' + ')} · ${when(item.recorded_at)}`))));
-  $('cand-prev').disabled = state.cand === 0;
-  $('cand-next').disabled = state.cand + page >= total;
+async function loadCandidates(offset = state.cand) {
+  const current = claim('candidates'), page = PAGE;
+  pager('cand', state.cand, true);
+  try {
+    const {total, items} = await api('api/candidates', {q: state.candQuery, offset, limit: page});
+    if (!current()) return;
+    state.cand = offset;
+    state.totals.cand = total;
+    $('cand-total').textContent = `(${total.toLocaleString()})`;
+    if (!items.length) listMessage('candidates', state.candQuery ? 'No candidates match.' : 'No candidates are waiting.');
+    else $('candidates').replaceChildren(...items.map(item => row(() => showCandidate(item.id),
+      el('span', {class: 'badge'}, item.type), item.loop ? el('span', {class: 'badge due'}, 'open loop') : null,
+      item.decision ? el('span', {class: 'badge'}, item.decision) : null, item.text,
+      el('div', {class: 'meta'}, `confidence ${item.confidence.toFixed(2)} · ${item.scope.join(' + ')} · ${when(item.recorded_at)}`))));
+    pager('cand', state.cand, false);
+  } catch (error) {
+    if (!current()) return;
+    listMessage('candidates', `Could not load: ${error.message}`);
+    pager('cand', state.cand, false);
+  }
 }
 
 async function showCandidate(id) {
+  const current = claim('panel');
+  state.selected = null;
   if ($('panel').hidden) openPanel([el('p', {class: 'loading'}, 'Loading…')]);
   try {
     const {versions} = await api(`../history/${encodeURIComponent(id)}`);
+    if (!current()) return;
     const first = versions[0] || {};
     openPanel([el('div', {class: 'meta'}, el('span', {class: 'badge'}, first.type || 'candidate'), 'unconfirmed candidate'),
       el('div', {class: 'text'}, first.text || ''), historyPanel(versions)]);
   } catch (error) {
-    openPanel([el('p', {}, `Could not load candidate: ${error.message}`)]);
+    if (current()) openPanel([el('p', {}, `Could not load candidate: ${error.message}`)]);
   }
 }
 
 // On narrow screens the filters sit behind a toggle; mark it while any filter narrows the view.
 function markFilters() {
-  const active = state.scope || state.all || (state.view === 'loops' && state.responsibility);
+  const active = state.scope || showAll() || (state.view === 'loops' && state.responsibility);
   $('filters-toggle').classList.toggle('active', Boolean(active));
   $('filters-toggle').setAttribute('aria-label', active ? 'Filters (active)' : 'Filters');
 }
@@ -464,22 +708,26 @@ function setView(view) {
   const unprocessed = view === 'unprocessed', processing = view === 'processing', graphless = unprocessed || processing;
   if (graphless) {
     abortGraph();
-    worker.postMessage({stop: true}); layoutRun++;
-    if (state.renderer) state.renderer.kill();
-    state.renderer = state.graph = null;
+    dropRenderer();
+    state.data = null;
   }
   $('graph-view').hidden = graphless;
   $('unprocessed-view').hidden = !unprocessed;
   $('processing-view').hidden = !processing;
   $('responsibility').hidden = view !== 'loops';
-  $('graph-tools').hidden = graphless;
+  // Scope, "Show all" and List/Graph apply only to the memory views; Unprocessed and Processing are global.
+  $('filters').hidden = graphless;
+  $('filters-toggle').hidden = graphless;
+  $('all-label').textContent = view === 'loops' ? 'All candidates' : 'Show all';
+  $('all').checked = showAll();
   markFilters();
   closePanel();
   if (!processing) stopProcessing();
   if (processing) {
     loadProcessing();
   } else if (unprocessed) {
-    Promise.all([loadConversations(), loadCandidates()]).catch(error => openPanel([el('p', {}, `Could not load: ${error.message}`)]));
+    loadConversations();
+    loadCandidates();
   } else {
     loadGraph();
   }
@@ -568,7 +816,25 @@ function processingCards(data) {
       metric('Messages not yet chunked', num(i.unprepared_episodes)),
       i.error ? metric('Indexing error', String(i.error)) : null,
     ], ['Index units are message chunks, memories, candidates and media segments, not messages. Search readiness is live; counts are the latest background count.']);
-  return [messages, extraction, consolidation, historical, indexed];
+  return [glance(data), messages, extraction, consolidation, historical, indexed];
+}
+
+// The few numbers that say whether work is flowing, ahead of the detailed cards.
+function glance(data) {
+  const x = data.extraction || {}, c = data.consolidation || {}, r = x.remaining || {}, search = (data.indexing || {}).search;
+  const sum = (...values) => values.every(Number.isFinite) ? values.reduce((a, b) => a + b, 0) : NaN;
+  const failed = sum(x.failed_jobs, c.failed_jobs);
+  const tiles = [
+    ['Ready to extract', num(r.admissible_messages), r.partial ? 'messages, at least' : 'messages'],
+    ['Waiting', num(r.waiting_messages), 'messages in active conversations'],
+    ['Jobs running', num(sum(x.leased_jobs, c.leased_jobs)), 'extraction + consolidation'],
+    ['Jobs failed', num(failed), 'extraction + consolidation', failed > 0],
+    ['Search', search ? (search.ready ? 'Ready' : 'Not ready') : '—',
+      search ? `live; cold storage ${search.cold_ready ? 'ready' : 'not ready'}` : 'live readiness', Boolean(search && !search.ready)],
+  ];
+  return el('section', {class: 'glance', 'aria-label': 'At a glance'}, tiles.map(([label, value, sub, warn]) =>
+    el('div', {class: warn ? 'tile warn' : 'tile'}, el('div', {class: 'tile-label'}, label),
+      el('div', {class: 'tile-value'}, value), el('div', {class: 'meta'}, sub))));
 }
 
 function renderProcessing() {
@@ -651,11 +917,26 @@ document.addEventListener('visibilitychange', () => {
 document.querySelectorAll('#tabs button').forEach(button => button.addEventListener('click', () => setView(button.dataset.view)));
 window.addEventListener('resize', centerActiveTab);
 $('search').addEventListener('submit', search);
-$('q').addEventListener('input', event => { if (!event.target.value && (state.matches.size || state.searchResults)) search(event); });
+$('q').addEventListener('input', event => { if (!event.target.value && state.searchQuery) runSearch(''); });
 const graphView = () => state.view !== 'unprocessed' && state.view !== 'processing';
-$('scope').addEventListener('change', event => { state.scope = event.target.value; markFilters(); graphView() && loadGraph(); });
+$('scope').addEventListener('change', event => {
+  state.scope = event.target.value; markFilters();
+  if (graphView()) loadGraph();
+  if (state.searchQuery) runSearch(state.searchQuery);
+});
+function setMode(mode) {
+  state.mode = mode;
+  for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  try { localStorage.setItem('memento-viewer-mode', mode); } catch { /* storage unavailable: keep the choice for this page only */ }
+  select(null);
+  renderData();
+}
+document.querySelectorAll('#mode button').forEach(button => button.addEventListener('click', () => setMode(button.dataset.mode)));
 $('responsibility').addEventListener('change', event => { state.responsibility = event.target.value; markFilters(); loadGraph(); });
-$('all').addEventListener('change', event => { state.all = event.target.checked; markFilters(); graphView() && loadGraph(); });
+$('all').addEventListener('change', event => {
+  if (state.view === 'loops') state.allCandidates = event.target.checked; else state.all = event.target.checked;
+  markFilters(); graphView() && loadGraph();
+});
 $('panel-close').addEventListener('click', () => select(null));
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('panel').hidden) select(null); });
 $('filters-toggle').addEventListener('click', () => {
@@ -669,9 +950,14 @@ $('legend-toggle').addEventListener('click', () => {
 $('zoom-in').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedZoom({duration: motion(200)}));
 $('zoom-out').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedUnzoom({duration: motion(200)}));
 $('zoom-fit').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedReset({duration: motion(300)}));
-$('conv-prev').addEventListener('click', () => { state.conv = Math.max(0, state.conv - 50); loadConversations(); });
-$('conv-next').addEventListener('click', () => { state.conv += 50; loadConversations(); });
-$('cand-prev').addEventListener('click', () => { state.cand = Math.max(0, state.cand - 50); loadCandidates(); });
-$('cand-next').addEventListener('click', () => { state.cand += 50; loadCandidates(); });
-$('cand-search').addEventListener('submit', event => { event.preventDefault(); state.candQuery = $('cand-q').value.trim(); state.cand = 0; loadCandidates(); });
+$('conv-prev').addEventListener('click', () => loadConversations(Math.max(0, state.conv - PAGE)));
+$('conv-next').addEventListener('click', () => loadConversations(state.conv + PAGE));
+$('cand-prev').addEventListener('click', () => loadCandidates(Math.max(0, state.cand - PAGE)));
+$('cand-next').addEventListener('click', () => loadCandidates(state.cand + PAGE));
+$('cand-search').addEventListener('submit', event => { event.preventDefault(); state.candQuery = $('cand-q').value.trim(); loadCandidates(0); });
+try {
+  const saved = localStorage.getItem('memento-viewer-mode');
+  if (saved === 'list' || saved === 'graph') state.mode = saved;
+} catch { /* storage unavailable: use the default list mode */ }
+for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
 setView('memories');

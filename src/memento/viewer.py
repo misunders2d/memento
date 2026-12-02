@@ -109,8 +109,23 @@ def _graph(db, scope, now, *, full_candidate_loops=False, responsibility=None):
     looped += [item['loop'] for item in candidates]
     candidate_limit = (0 if len(candidates) > MAX_NODES else MAX_NODES) if full_candidate_loops else 100
     loops = dict(open=sum(not loop['deferred'] for loop in looped), deferred=sum(loop['deferred'] for loop in looped),
+                 items=_loop_items(nodes, edges, within, edge_within),
                  candidates=dict(total=len(candidates), items=candidates[:candidate_limit]))
     return {key: value for key, value in nodes.items() if within(value)}, edges, loops
+
+
+def _loop_items(nodes, edges, within, edge_within):
+    """Readable open memory and relation loops, soonest due first; out-of-scope endpoints stay unnamed."""
+    items = [dict(id=item['id'], kind='memory', type=item['type'], label=item['label'], scope=item['scope'],
+                  loop=item['loop']) for item in nodes.values() if item['loop'] and within(item)]
+    for edge in edges.values():
+        if edge['loop'] and edge_within(edge):
+            ends = [(node['id'], node['label']) if within(node) else (None, '(memory in another scope)')
+                    for node in (nodes[edge['src']], nodes[edge['dst']])]
+            items.append(dict(id=edge['id'], kind='relation', rel=edge['rel'], src=ends[0][0], dst=ends[1][0],
+                              label=f"{ends[0][1]} — {edge['rel']} → {ends[1][1]}", loop=edge['loop']))
+    items.sort(key=lambda item: (item['loop']['deferred'], not item['loop']['due_at'], item['loop']['due_at'] or '', item['id']))
+    return items[:MAX_NODES]
 
 
 def _neighbors(nodes, edges, focus):
@@ -156,6 +171,8 @@ def install(app, allowed_hosts):
         with app.state.store.read_snapshot() as db:
             nodes, edges, loops = _graph(db, scope, now, full_candidate_loops=all and view == 'loops',
                                          responsibility=responsibility)
+        if view != 'loops':
+            loops = dict(loops, items=[])
         focus = set()
         if view == 'behaviors':
             focus = {key for key, value in nodes.items() if value['behavior']}
@@ -168,7 +185,7 @@ def install(app, allowed_hosts):
             if id not in nodes:
                 raise HTTPException(404, 'Memory not found in this scope')
             focus = {id}
-        if all and not (view == 'loops' and responsibility is not None):
+        if all and view != 'loops':
             chosen = set(nodes)
         elif view == 'memories':
             ranked = sorted(nodes.values(), key=lambda item: (-item['weight'], item['id']))

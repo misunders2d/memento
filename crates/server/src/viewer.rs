@@ -283,6 +283,75 @@ fn role<'a>(roles: &'a HashMap<String, Value>, target: &str) -> &'a str {
         .and_then(|value| value["responsibility"].as_str())
         .unwrap_or("unknown")
 }
+/// Readable list of the open memory and relation loops the loop view counts,
+/// soonest due first. A relation endpoint outside the scope is neither named nor linked.
+fn loop_list(
+    db: &Connection,
+    loop_state: &dyn Fn(&str) -> Value,
+    nodes: &[&String],
+    edges: &[&Value],
+    ends: &HashMap<String, bool>,
+    cap: usize,
+) -> Result<Vec<Value>> {
+    let visible = |id: &str| ends.get(id) == Some(&true);
+    let mut wanted = nodes.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+    for e in edges {
+        wanted.extend(
+            ["src", "dst"]
+                .map(|k| e[k].as_str().unwrap())
+                .into_iter()
+                .filter(|id| visible(id)),
+        );
+    }
+    let found = rows(
+        db,
+        &format!(
+            "SELECT n.id,n.type,substr(n.text,1,240) AS text,n.scope FROM node_versions n WHERE \
+            n.id IN (SELECT value FROM json_each(?1)) AND {CURRENT_NODE}"
+        ),
+        [serde_json::to_string(&wanted)?],
+    )?
+    .into_iter()
+    .map(|r| (r["id"].as_str().unwrap().to_owned(), r))
+    .collect::<HashMap<_, _>>();
+    let mut items = Vec::new();
+    for id in nodes {
+        if let Some(n) = found.get(id.as_str()) {
+            items.push(json!({"id":id,"kind":"memory","type":n["type"],
+                "label":label(n["text"].as_str().unwrap()),
+                "scope":query_rows::array(&n["scope"])?,"loop":loop_state(id)}));
+        }
+    }
+    for e in edges {
+        let end = |key: &str| {
+            let id = e[key].as_str().unwrap();
+            match found.get(id) {
+                Some(n) if visible(id) => (json!(id), label(n["text"].as_str().unwrap())),
+                _ => (Value::Null, "(memory in another scope)".into()),
+            }
+        };
+        let ((src, from), (dst, to)) = (end("src"), end("dst"));
+        let id = e["id"].as_str().unwrap();
+        items.push(
+            json!({"id":id,"kind":"relation","rel":e["rel"],"src":src,"dst":dst,
+            "label":format!("{from} — {} → {to}", e["rel"].as_str().unwrap_or("")),
+            "loop":loop_state(id)}),
+        );
+    }
+    // Deferred last; dated before undated; earliest due first.
+    let key = |v: &Value| {
+        let due = v["loop"]["due_at"].as_str().unwrap_or("");
+        (
+            v["loop"]["deferred"] == true,
+            due.is_empty(),
+            due.to_owned(),
+            v["id"].as_str().unwrap_or("").to_owned(),
+        )
+    };
+    items.sort_by_cached_key(key);
+    items.truncate(cap);
+    Ok(items)
+}
 pub fn graph(db: &Connection, q: &GraphQuery, now: &str) -> Result<Value> {
     graph_capped(db, q, now, MAX_NODES)
 }
@@ -328,12 +397,11 @@ pub(crate) fn graph_capped(
     .map(|row| (row["target"].as_str().unwrap().to_owned(), row))
     .collect::<HashMap<_, _>>();
     let targets = markers.keys().cloned().collect::<Vec<_>>();
-    let roles = loops::responsibilities(db, &targets)?;
     let loop_nodes = current(db, inside, &targets)?;
     let loop_edges = rows(
         db,
         &format!(
-            "SELECT e.id,e.src,e.dst FROM edge_versions e WHERE e.id IN (SELECT value FROM \
+            "SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE e.id IN (SELECT value FROM \
             json_each(?1)) AND {CURRENT_EDGE}"
         ),
         [serde_json::to_string(&targets)?],
@@ -361,6 +429,36 @@ pub(crate) fn graph_capped(
                 && ends.contains_key(e["dst"].as_str().unwrap())
         })
         .collect::<Vec<_>>();
+    let candidate_rows = loops::visible_loop_targets(
+        db,
+        rows(
+            db,
+            &format!(
+                "SELECT c.id,c.kind AS candidate_kind,c.src AS loop_src,c.dst AS \
+        loop_dst,substr(c.text,1,240) AS text,c.scope,l.due_at,l.deferred_until FROM loop_events l \
+        JOIN candidates c ON c.id=l.target WHERE {OPEN_LOOP} AND {ACTIVE_CANDIDATE} ORDER BY \
+        l.due_at IS NULL,l.due_at,c.rowid DESC"
+            ),
+            [],
+        )?,
+    )?;
+    // Roles are resolved only for loops this response can show or count: open
+    // markers on retired memories, edges or candidates never reach the page.
+    let shown = loop_nodes
+        .keys()
+        .cloned()
+        .chain(
+            loop_edges
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_owned()),
+        )
+        .chain(
+            candidate_rows
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned()),
+        )
+        .collect::<Vec<_>>();
+    let roles = loops::responsibilities(db, &shown)?;
     let unknown = |id: &str| role(&roles, id) == "unknown";
     let mut unresolved = loop_nodes
         .iter()
@@ -377,32 +475,37 @@ pub(crate) fn graph_capped(
         .into_iter()
         .filter(|e| keep(&roles, e["id"].as_str().unwrap()))
         .collect::<Vec<_>>();
-    let deferred = |target: &str| loop_value(&markers[target], now)["deferred"] == true;
-    let mut looped = loop_nodes
+    let listed_nodes = loop_nodes
         .iter()
         .filter(|(id, scoped)| **scoped && keep(&roles, id))
-        .map(|(id, _)| deferred(id))
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let listed_edges = loop_edges
+        .iter()
+        .filter(|e| ends[e["src"].as_str().unwrap()] || ends[e["dst"].as_str().unwrap()])
+        .collect::<Vec<_>>();
+    let loop_items = if q.view == "loops" {
+        let state = |id: &str| {
+            let mut row = markers[id].clone();
+            row["responsibility"] = json!(role(&roles, id));
+            loop_value(&row, now)
+        };
+        loop_list(db, &state, &listed_nodes, &listed_edges, &ends, cap)?
+    } else {
+        Vec::new()
+    };
+    let deferred = |target: &str| loop_value(&markers[target], now)["deferred"] == true;
+    let mut looped = listed_nodes
+        .iter()
+        .map(|id| deferred(id))
         .collect::<Vec<_>>();
     looped.extend(
-        loop_edges
+        listed_edges
             .iter()
-            .filter(|e| ends[e["src"].as_str().unwrap()] || ends[e["dst"].as_str().unwrap()])
             .map(|e| deferred(e["id"].as_str().unwrap())),
     );
     let mut candidates = Vec::new();
-    for row in loops::visible_loop_targets(
-        db,
-        rows(
-            db,
-            &format!(
-                "SELECT c.id,c.kind AS candidate_kind,c.src AS loop_src,c.dst AS \
-        loop_dst,substr(c.text,1,240) AS text,c.scope,l.due_at,l.deferred_until FROM loop_events l \
-        JOIN candidates c ON c.id=l.target WHERE {OPEN_LOOP} AND {ACTIVE_CANDIDATE} ORDER BY \
-        l.due_at IS NULL,l.due_at,c.rowid DESC"
-            ),
-            [],
-        )?,
-    )? {
+    for row in candidate_rows {
         let item = json!({
             "id":row["id"],
             "label":label(row["text"].as_str().unwrap()),
@@ -440,6 +543,7 @@ pub(crate) fn graph_capped(
         "open":looped.iter().filter(|d|!**d).count(),
         "deferred":looped.iter().filter(|d|**d).count(),
         "unresolved":unresolved,
+        "items":loop_items,
         "candidates":{"total":candidate_total,"items":items}
     });
     let mut result = json!({
@@ -459,7 +563,8 @@ pub(crate) fn graph_capped(
         }
         focus.insert(id);
     }
-    let all = q.all && !(q.view == "loops" && q.responsibility.is_some());
+    // In the loop view "Show all" lists every loop candidate; it never loads unrelated memories.
+    let all = q.all && q.view != "loops";
     // "Show all" is refused from the count alone, before any node is read.
     if (all && total_nodes > cap) || candidate_overflow {
         result["too_large"] = json!(true);
