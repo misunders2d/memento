@@ -352,8 +352,33 @@ fn loop_list(
     items.truncate(cap);
     Ok(items)
 }
+/// Stage clock for one graph request: names and elapsed microseconds only.
+struct Stages(std::time::Instant, Vec<(&'static str, u128)>);
+impl Stages {
+    fn new() -> Self {
+        Self(std::time::Instant::now(), Vec::new())
+    }
+    fn lap(&mut self, name: &'static str) {
+        self.1.push((name, self.0.elapsed().as_micros()));
+        self.0 = std::time::Instant::now();
+    }
+}
 pub fn graph(db: &Connection, q: &GraphQuery, now: &str) -> Result<Value> {
-    graph_capped(db, q, now, MAX_NODES)
+    let started = std::time::Instant::now();
+    let mut stages = Stages::new();
+    let result = graph_timed(db, q, now, MAX_NODES, &mut stages);
+    // One stderr line per request, like status_timing: no IDs, text or scope value.
+    let stages_us = stages
+        .1
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), json!(v as u64)))
+        .collect::<serde_json::Map<_, _>>();
+    eprintln!(
+        "{}",
+        json!({"event":"viewer_timing","view":q.view,"scoped":q.scope.is_some(),
+            "ok":result.is_ok(),"total_us":started.elapsed().as_micros() as u64,"stages_us":stages_us})
+    );
+    result
 }
 /// Each view selects its nodes in SQL; labels, behaviors and loop roles are
 /// resolved only for what is returned. Header counts stay whole-graph.
@@ -362,6 +387,15 @@ pub(crate) fn graph_capped(
     q: &GraphQuery,
     now: &str,
     cap: usize,
+) -> Result<Value> {
+    graph_timed(db, q, now, cap, &mut Stages::new())
+}
+fn graph_timed(
+    db: &Connection,
+    q: &GraphQuery,
+    now: &str,
+    cap: usize,
+    stages: &mut Stages,
 ) -> Result<Value> {
     scope(q.scope.as_deref())?;
     if q.responsibility
@@ -385,9 +419,11 @@ pub(crate) fn graph_capped(
         [inside],
         |r| r.get(0),
     )?;
+    stages.lap("total_nodes");
     let total_edges: usize = db.query_row(&format!("SELECT count(*) FROM edge_versions e WHERE {CURRENT_EDGE} AND EXISTS(SELECT 1 FROM {NODES} \
         WHERE n.id=e.src AND {CURRENT_NODE} AND {IN_SCOPE}) AND EXISTS(SELECT 1 FROM {NODES} WHERE \
         n.id=e.dst AND {CURRENT_NODE} AND {IN_SCOPE})"), [inside], |r| r.get(0))?;
+    stages.lap("total_edges");
     let markers = rows(
         db,
         &format!("SELECT l.target,l.due_at,l.deferred_until FROM loop_events l WHERE {OPEN_LOOP}"),
@@ -397,6 +433,7 @@ pub(crate) fn graph_capped(
     .map(|row| (row["target"].as_str().unwrap().to_owned(), row))
     .collect::<HashMap<_, _>>();
     let targets = markers.keys().cloned().collect::<Vec<_>>();
+    stages.lap("markers");
     let loop_nodes = current(db, inside, &targets)?;
     let loop_edges = rows(
         db,
@@ -429,6 +466,7 @@ pub(crate) fn graph_capped(
                 && ends.contains_key(e["dst"].as_str().unwrap())
         })
         .collect::<Vec<_>>();
+    stages.lap("loop_targets");
     let candidate_rows = loops::visible_loop_targets(
         db,
         rows(
@@ -458,7 +496,9 @@ pub(crate) fn graph_capped(
                 .map(|r| r["id"].as_str().unwrap().to_owned()),
         )
         .collect::<Vec<_>>();
+    stages.lap("loop_candidates");
     let roles = loops::responsibilities(db, &shown)?;
+    stages.lap("responsibilities");
     let unknown = |id: &str| role(&roles, id) == "unknown";
     let mut unresolved = loop_nodes
         .iter()
@@ -555,6 +595,7 @@ pub(crate) fn graph_capped(
         "nodes":[],
         "edges":[]
     });
+    stages.lap("loop_counts");
     let mut focus = HashSet::new();
     if q.view == "around" {
         let id = q.id.clone().unwrap_or_default();
@@ -658,6 +699,7 @@ pub(crate) fn graph_capped(
         weight FROM {NODES} LEFT JOIN node_stats s ON s.node_id=n.id WHERE {CURRENT_NODE} AND \
         {IN_SCOPE}"
     );
+    stages.lap("select");
     let found = match &chosen {
         None => rows(db, &select, [inside])?,
         Some(chosen) => rows(
@@ -690,6 +732,7 @@ pub(crate) fn graph_capped(
         .iter()
         .map(|n| n["id"].as_str().unwrap().to_owned())
         .collect::<HashSet<_>>();
+    stages.lap("nodes");
     let mut edges = match chosen {
         None => rows(db, &format!("SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE {CURRENT_EDGE} ORDER BY e.rowid"), [])?
             .into_iter()
@@ -706,6 +749,7 @@ pub(crate) fn graph_capped(
             [serde_json::to_string(&returned)?],
         )?,
     };
+    stages.lap("edges");
     let behaviors = match behaviors {
         Some(map) => map,
         None => behavior_map(
@@ -741,6 +785,7 @@ pub(crate) fn graph_capped(
             .filter(|_| !loop_nodes.contains_key(&id))
             .unwrap_or(Value::Null);
     }
+    stages.lap("behaviors");
     result["nodes"] = json!(nodes);
     result["edges"] = json!(edges);
     Ok(result)
