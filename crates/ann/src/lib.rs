@@ -447,21 +447,33 @@ fn finish_build(shard: &EdgeShard, path: &Path, checkpoint: &mut Checkpoint) -> 
 fn reconcile_raw_tiers(store: &Store) -> Result<()> {
     let mut next = i64::MIN;
     loop {
-        let last = store.write(|tx| {
+        // A restored store can have millions of already-Cold episode vectors.
+        // Keep the candidate scan outside the writer transaction.
+        let ids = store.read(|tx| {
             let mut query = tx.sql().prepare("SELECT i.seq FROM vector_items i JOIN vector_blobs b ON b.seq=i.seq WHERE i.kind='episode' \
                 AND i.seq>=?1 AND b.tier='hot' ORDER BY i.seq LIMIT ?2")?;
-            let ids = query
+            Ok(query
                 .query_map(params![next, BATCH], |r| r.get::<_, i64>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(query);
-            for id in &ids {
-                tx.sql().execute("UPDATE vector_blobs SET tier='cold' WHERE seq=?", [id])?;
-                tx.touch_vector(*id, Tier::Hot)?;
-                tx.touch_vector(*id, Tier::Cold)?;
-            }
-            Ok(ids.last().copied())
+                .collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
-        match last.and_then(|seq| seq.checked_add(1)) {
+        let Some(last) = ids.last().copied() else {
+            return Ok(());
+        };
+        store.write(|tx| {
+            for id in &ids {
+                let moved = tx.sql().execute(
+                    "UPDATE vector_blobs SET tier='cold' WHERE seq=?1 AND tier='hot' AND EXISTS \
+                     (SELECT 1 FROM vector_items WHERE seq=?1 AND kind='episode')",
+                    [id],
+                )?;
+                if moved != 0 {
+                    tx.touch_vector(*id, Tier::Hot)?;
+                    tx.touch_vector(*id, Tier::Cold)?;
+                }
+            }
+            Ok(())
+        })?;
+        match last.checked_add(1) {
             Some(after) => next = after,
             None => return Ok(()),
         }
