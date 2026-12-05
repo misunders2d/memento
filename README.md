@@ -138,6 +138,8 @@ The expandable sections retain the full installation, agent and operator instruc
 
 Compose builds `Dockerfile.native`: the Rust service and native owner/import tools, with pinned ONNX Runtime and media libraries. The baseline Python `Dockerfile` and `pyproject.toml` remain available for comparison/development; Compose does not select them.
 
+The native build downloads ONNX Runtime from Microsoft's NuGet package and verifies both the package and the Linux x86_64 library against pinned SHA-256 checksums.
+
 Clone the repository, then enter it:
 
 ```sh

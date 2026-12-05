@@ -11,7 +11,19 @@ import assemble_native_media as media
 
 WHEELS = [{'project': 'av', 'version': '19.0.1', 'filename': 'av-19.0.1-cp312-abi3-manylinux_2_28_x86_64.whl', 'url': 'https://files.pythonhosted.org/packages/c8/97/5fb45934ac64e8afc2c6869a7dcb8cb2af1ddab09a725367548856cbb59f/av-19.0.1-cp312-abi3-manylinux_2_28_x86_64.whl', 'bytes': 34983451, 'sha256': '1bea5b6134209305199bce7627ac3d33964de2cf2b09c77d08e7f67cf8bd4170'}, {'project': 'pillow', 'version': '12.3.0', 'filename': 'pillow-12.3.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl', 'url': 'https://files.pythonhosted.org/packages/5c/44/c85361f65dbe00eea8576ee467c768d25129989efb76e94f205e9ca9bb46/pillow-12.3.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl', 'bytes': 6936962, 'sha256': '251bf95b67017e27b13d82f5b326234ca62d70f9cf4c2b9032de2358a3b12c7b'}, {'project': 'pillow-heif', 'version': '1.8.1', 'filename': 'pillow_heif-1.8.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl', 'url': 'https://files.pythonhosted.org/packages/51/5a/0b3961c9a0bd7f54c65aa8cf06ac2ff806850d9d14fae78a3835148488b9/pillow_heif-1.8.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl', 'bytes': 5708943, 'sha256': '6045ef6f9bd7107713b95c8b1ac02418fee08f5b116a9e3cd1e11a5d95007f38'}, {'project': 'pypdfium2', 'version': '5.14.0', 'filename': 'pypdfium2-5.14.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl', 'url': 'https://files.pythonhosted.org/packages/4f/a3/c9cc797fc8bdfb8f37b9b0f8b9d02a5fc196b2015f408d53624cab5b0519/pypdfium2-5.14.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl', 'bytes': 3799581, 'sha256': '11f281613fa22313d9c7ab89947665e84eccf8ebe40e1198a84a88352305648d'}]
 FFMPEG = {'url': 'https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz', 'bytes': 12040788, 'sha256': '8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e', 'primary_source': 'officialFFmpeg release, exactversion9.0.2; checksumfrozenfromHTTPS notclaimingvendorpublishedchecksum'}
-ORT = {'url': 'https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz', 'bytes': 11408003, 'sha256': 'cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57', 'library_path_in_archive': 'onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0', 'library_sha256': '469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e', 'license': 'MIT', 'notice_files': [{'path_in_archive': 'onnxruntime-linux-x64-1.31.0/LICENSE', 'bytes': 1073, 'sha256': '2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c'}, {'path_in_archive': 'onnxruntime-linux-x64-1.31.0/ThirdPartyNotices.txt', 'bytes': 338088, 'sha256': '143764b952fdb1a7c69ce653bfba74a7744d6a8a573bfb73e235fba356c83de3'}, {'path_in_archive': 'onnxruntime-linux-x64-1.31.0/Privacy.md', 'bytes': 6571, 'sha256': 'ea592b16d154ff2de759ba5210350c64593c378c1bbd0a2aa4ddef777edbf358'}]}
+# Microsoft's NuGet package contains the same pinned Linux x64 library.
+ORT = {
+    'url': 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg',
+    'bytes': 159626085,
+    'sha256': '7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b',
+    'library_path_in_archive': 'runtimes/linux-x64/native/libonnxruntime.so',
+    'library_sha256': '469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e',
+    'notice_files': {
+        'LICENSE': (1073, '2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c'),
+        'ThirdPartyNotices.txt': (338088, '143764b952fdb1a7c69ce653bfba74a7744d6a8a573bfb73e235fba356c83de3'),
+        'Privacy.md': (6571, 'ea592b16d154ff2de759ba5210350c64593c378c1bbd0a2aa4ddef777edbf358'),
+    },
+}
 
 def digest(data): return hashlib.sha256(data).hexdigest()
 def checked(spec, cache):
@@ -50,30 +62,33 @@ def extract_wheels(cache, packages):
                 destination.write_bytes(archive.read(item))
 
 def prepare_ort(cache, runtime, sdk):
-    prefix='onnxruntime-linux-x64-1.31.0/'
-    library=prefix+'lib/libonnxruntime.so.1.31.0'
-    lib=runtime/'lib';lib.mkdir(parents=True,exist_ok=True)
-    licenses=runtime/'licenses';licenses.mkdir(exist_ok=True)
-    notices={v['path_in_archive']:v for v in ORT['notice_files']}
-    found=set()
-    with tarfile.open(fileobj=io.BytesIO(checked(ORT,cache)),mode='r:gz')as archive:
-        for member in archive:
-            if not member.isfile():continue
-            name=member.name
-            if name==library:
-                data=archive.extractfile(member).read()
-                if digest(data)!=ORT['library_sha256']:raise RuntimeError('ORT DLL checksum mismatch')
-                (lib/'libonnxruntime.so.1.31.0').write_bytes(data);found.add(name)
-            elif name in notices:
-                data=archive.extractfile(member).read();spec=notices[name]
-                if len(data)!=spec['bytes']or digest(data)!=spec['sha256']:raise RuntimeError('ORT notice checksum mismatch')
-                (licenses/Path(name).name).write_bytes(data);found.add(name)
-            elif name.startswith(prefix+'include/')and name.endswith('.h'):
-                relative=PurePosixPath(name.removeprefix(prefix+'include/'))
-                if relative.is_absolute()or'..'in relative.parts:raise RuntimeError('unsafe ORT header')
-                target=sdk/'include/onnxruntime'/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(archive.extractfile(member).read())
-    if found!={library,*notices}:raise RuntimeError('ORT DLL/notices incomplete')
-    (lib/'libonnxruntime.so.1').symlink_to('libonnxruntime.so.1.31.0')
+    lib = runtime / 'lib'
+    lib.mkdir(parents=True, exist_ok=True)
+    licenses = runtime / 'licenses'
+    licenses.mkdir(exist_ok=True)
+    headers_prefix = 'build/native/include/'
+    with zipfile.ZipFile(io.BytesIO(checked(ORT, cache))) as archive:
+        library = archive.read(ORT['library_path_in_archive'])
+        if digest(library) != ORT['library_sha256']:
+            raise RuntimeError('ORT library checksum mismatch')
+        (lib / 'libonnxruntime.so.1.31.0').write_bytes(library)
+
+        for name, (size, sha256) in ORT['notice_files'].items():
+            data = archive.read(name).replace(b'\r\n', b'\n')
+            if len(data) != size or digest(data) != sha256:
+                raise RuntimeError('ORT notice checksum mismatch')
+            (licenses / name).write_bytes(data)
+
+        for name in archive.namelist():
+            if not name.startswith(headers_prefix) or not name.endswith('.h'):
+                continue
+            relative = PurePosixPath(name.removeprefix(headers_prefix))
+            if relative.is_absolute() or '..' in relative.parts:
+                raise RuntimeError('unsafe ORT header')
+            target = sdk / 'include/onnxruntime' / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+    (lib / 'libonnxruntime.so.1').symlink_to('libonnxruntime.so.1.31.0')
 
 def prepare_sdk(cache, sdk, runtime, media_runtime, work):
     # Official FFmpeg target installs public/generated headers and pkgconfig;
