@@ -1818,6 +1818,8 @@ def test_owner_import_explicit_flags_full_verify_and_preserves_restore_default(t
     'https://evil.drive.google.com/file/d/1AbCdEf/view',
     'https://user@drive.google.com/file/d/1AbCdEf/view',
     'https://drive.google.com:443/file/d/1AbCdEf/view',
+    'https://[drive.google.com/file/d/1AbCdEf/view',
+    'https://drive.google.com＠example.com/file/d/1AbCdEf/view',
     'https://drive.google.com/drive/folders/1AbCdEf',
     'https://drive.google.com/open?id=1AbCdEf',
     'https://drive.google.com/uc?id=1AbCdEf',

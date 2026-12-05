@@ -1164,15 +1164,18 @@ DRIVE_LINK_QUERY_KEYS = frozenset({'usp', 'resourcekey', 'pli'})
 
 def parse_import_address(address):
     """Accept only a verified Drive backup ID or canonical drive.google.com file link."""
+    invalid = ('import address must be a verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) '
+               'or canonical https://drive.google.com/file/d/<ID>/view link')
     if (not isinstance(address, str) or not address or '\\' in address
             or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in address)):
-        raise RunnerError(
-            'import address must be a verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) '
-            'or canonical https://drive.google.com/file/d/<ID>/view link')
+        raise RunnerError(invalid)
     if BACKUP_ID_PATTERN.fullmatch(address):
         return 'backup_id', address
     if address[:8].lower() == 'https://':
-        parsed = urllib.parse.urlsplit(address)
+        try:
+            parsed = urllib.parse.urlsplit(address)
+        except ValueError as exc:
+            raise RunnerError(invalid) from exc
         match = DRIVE_FILE_LINK_PATH.fullmatch(parsed.path)
         if (parsed.scheme == 'https' and parsed.netloc.lower() == 'drive.google.com'
                 and not parsed.fragment and match):
@@ -1185,9 +1188,7 @@ def parse_import_address(address):
                     match = None
             if match:
                 return 'drive_file_id', match.group(1)
-    raise RunnerError(
-        'import address must be a verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) '
-        'or canonical https://drive.google.com/file/d/<ID>/view link')
+    raise RunnerError(invalid)
 
 
 def owner_import_defaults():

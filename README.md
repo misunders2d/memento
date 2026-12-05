@@ -691,6 +691,8 @@ memento import 'https://drive.google.com/file/d/FILE_ID/view'
 
 By default it uses `--connection ${MEMENTO_DATA_DIR:-./data}/drive-oauth.json`, restores into empty `${MEMENTO_DATA_DIR:-./data}/instance` (ready for Compose's `./data/instance:/data` override below), and passes `--verify quick` to `memento-restore` for faster verification of your own trusted Drive backup; pass `--verify full` for full verification (`memento restore` and direct `memento-restore` retain full verification as their default). Canonical `https://drive.google.com/file/d/<ID>/view` links are resolved against the scoped `memento-restore --connection` listing and must match exactly one verified backup in the configured Drive folder; arbitrary URLs are rejected. Pass `--connection PATH`, `--destination PATH` or `--allow-incomplete` for unusual deployments. On a fresh host without `drive-oauth.json`, first obtain owner-private `drive.file` consent for the original Desktop OAuth client, account and dedicated folder (for example via standalone `memento-drive connect --client-json ... --account ... --folder-id ... --output ...`, mode `0600` owned by the service UID), then run `memento import` as the service owner before starting Compose.
 
+Quick verification checks the downloaded snapshot, SQLite structure, foreign keys, and registered file references. The restore receipt records the verification level. Use full verification for the exhaustive index and packed-history audit.
+
 Drive copies are **plaintext**, and retained versions consume quota. Protect local disks, private configs, model-provider accounts and backups according to your threat model.
 
 ### Database export and host migration
