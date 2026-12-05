@@ -151,6 +151,19 @@ pub(crate) fn integrity(db: &Connection, verify: Verify) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn reindex_episode_activity(db: &Connection) -> Result<()> {
+    // The source SQLite release may have stored different julianday() rounding
+    // in this expression index. Rebuild it with the destination runtime.
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='episodes_activity')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        db.execute_batch("REINDEX episodes_activity")?;
+    }
+    Ok(())
+}
 /// Rebase may change only host transfer state and blob locations. Compare exact
 /// typed authority rows around those writes, including user-defined triggers.
 pub(crate) fn authority_fingerprint(db: &Connection) -> Result<BTreeMap<String, (String, u64)>> {
@@ -801,10 +814,7 @@ pub fn import_archive_with(
     db.execute_batch(
         "DELETE FROM cold_transfers; DELETE FROM cold_failures; DELETE FROM backups;",
     )?;
-    let has_index: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='episodes_activity')", [], |r| r.get(0))?;
-    if has_index {
-        db.execute_batch("REINDEX episodes_activity")?;
-    }
+    reindex_episode_activity(&db)?;
     db.execute_batch("COMMIT; PRAGMA journal_mode=DELETE;")?;
     if original_authority != authority_fingerprint(&db)? {
         return Err(Error::Validation(

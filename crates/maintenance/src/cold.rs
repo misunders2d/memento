@@ -771,9 +771,12 @@ impl ColdManager {
             &serde_json::to_vec(backend.binding())?,
         )?;
         let original_authority = portable::authority_fingerprint(&db)?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
         db.execute_batch(
             "DELETE FROM cold_transfers; DELETE FROM cold_failures; DELETE FROM backups;",
         )?;
+        portable::reindex_episode_activity(&db)?;
+        db.execute_batch("COMMIT; PRAGMA journal_mode=DELETE;")?;
         if original_authority != portable::authority_fingerprint(&db)? {
             return Err(Error::Validation(
                 "Backup authority changed outside permitted restore rebasing",
