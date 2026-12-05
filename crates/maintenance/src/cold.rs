@@ -86,6 +86,7 @@ pub struct RestoreReport {
     pub complete: bool,
     pub gap_count: u64,
     pub destination_header: i64,
+    pub verification: portable::Verify,
 }
 pub struct ColdManager {
     pub store: Arc<Store>,
@@ -682,6 +683,21 @@ impl ColdManager {
         destination: &Path,
         allow_incomplete: bool,
     ) -> Result<RestoreReport> {
+        Self::restore_from_with(
+            backend,
+            id,
+            destination,
+            allow_incomplete,
+            portable::Verify::Full,
+        )
+    }
+    pub fn restore_from_with(
+        backend: &dyn ColdStore,
+        id: &str,
+        destination: &Path,
+        allow_incomplete: bool,
+        verify: portable::Verify,
+    ) -> Result<RestoreReport> {
         backend.binding().validate()?;
         let selected = backend
             .list_backups()?
@@ -795,8 +811,14 @@ impl ColdManager {
             .recursive(true)
             .mode(0o700)
             .create(publish.join("blobs"))?;
+        // Quick applies only to native header-5 authority; converted legacy stays full.
+        let verify = if header == 5 {
+            verify
+        } else {
+            portable::Verify::Full
+        };
         let db = portable::open_read(&publish.join("memory.sqlite"))?;
-        portable::validate_native_with_gaps(&db, publish, &gaps)?;
+        portable::validate_native_verified(&db, publish, &gaps, verify)?;
         drop(db);
         fs_safe::sync_tree(publish)?;
         identity.publish(publish, &destination)?;
@@ -806,6 +828,7 @@ impl ColdManager {
             complete: gaps.is_empty(),
             gap_count: gaps.len() as u64,
             destination_header: 5,
+            verification: verify,
         })
     }
 }

@@ -809,6 +809,41 @@ fn restore_cli_archive_dispatch_is_native_offline_complete_and_options_fail_befo
             .unwrap(),
         TEXT
     );
+    // --verify quick is explicit opt-in, reported in the receipt; default stays full.
+    assert_eq!(result["verification"], "full");
+    let quick_destination = f.dir.path().join("restored-quick");
+    let quick = restore_cli::parse(&argv(&[
+        "--archive",
+        archive.to_str().unwrap(),
+        "--destination",
+        quick_destination.to_str().unwrap(),
+        "--verify",
+        "quick",
+    ]))
+    .unwrap();
+    let result = restore_cli::execute(&quick, Arc::new(NeverNetwork)).unwrap();
+    assert_eq!(result["verification"], "quick");
+    assert_eq!(result["complete"], true);
+    assert!(
+        restore_cli::parse(&argv(&[
+            "--connection",
+            "x",
+            "--backup-id",
+            "i",
+            "--destination",
+            "d",
+            "--verify",
+            "quick"
+        ]))
+        .is_ok()
+    );
+    for values in [
+        vec!["--archive", "x", "--destination", "y", "--verify", "fast"],
+        vec!["--archive", "x", "--destination", "y", "--verify"],
+        vec!["--connection", "x", "--verify", "quick"],
+    ] {
+        assert_eq!(restore_cli::parse(&argv(&values)).unwrap_err().status, 2);
+    }
     for values in [
         vec![],
         vec!["--archive", "x"],

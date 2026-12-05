@@ -31,6 +31,25 @@ pub struct FileRecord {
     pub sha256: String,
     pub size: u64,
 }
+/// Authority verification depth for an offline restore. `Full` is the default;
+/// `Quick` is an explicit owner opt-in that defers the exhaustive SQLite
+/// `integrity_check`, the physical packed-frame decode and per-episode readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verify {
+    #[default]
+    Full,
+    Quick,
+}
+impl Verify {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "quick" => Some(Self::Quick),
+            _ => None,
+        }
+    }
+}
 #[derive(Serialize)]
 pub struct ArchiveReport {
     pub path: String,
@@ -48,6 +67,7 @@ pub struct ArchiveReport {
     pub destination_header: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebased: Option<Vec<&'static str>>,
+    pub verification: Verify,
 }
 #[derive(Clone)]
 pub(crate) struct Registered {
@@ -106,8 +126,11 @@ pub(crate) fn registered(db: &Connection) -> Result<Vec<Registered>> {
     }
     Ok(rows)
 }
-pub(crate) fn integrity(db: &Connection) -> Result<()> {
-    let mut q = db.prepare("PRAGMA integrity_check")?;
+pub(crate) fn integrity(db: &Connection, verify: Verify) -> Result<()> {
+    let mut q = db.prepare(match verify {
+        Verify::Full => "PRAGMA integrity_check",
+        Verify::Quick => "PRAGMA quick_check",
+    })?;
     let values = q
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -185,12 +208,23 @@ pub(crate) fn validate_native_with_gaps(
     data: &Path,
     allowed_missing: &BTreeSet<String>,
 ) -> Result<Vec<Registered>> {
+    validate_native_verified(db, data, allowed_missing, Verify::Full)
+}
+/// `Quick` keeps archive/blob hashes, reference binding, foreign keys and every
+/// structural raw-source check, and defers only the exhaustive SQLite
+/// `integrity_check`, physical frame decode and per-episode original readback.
+pub(crate) fn validate_native_verified(
+    db: &Connection,
+    data: &Path,
+    allowed_missing: &BTreeSet<String>,
+    verify: Verify,
+) -> Result<Vec<Registered>> {
     if header(db)? != 5 {
         return Err(Error::Validation(
             "Legacy authority must be imported before native validation",
         ));
     }
-    integrity(db)?;
+    integrity(db, verify)?;
     let rows = registered(db)?;
     let map: BTreeMap<_, _> = rows.iter().map(|r| (r.sha.as_str(), r)).collect();
     for row in &rows {
@@ -236,7 +270,9 @@ pub(crate) fn validate_native_with_gaps(
             ));
         }
     }
-    raw::validate_frames(db)?;
+    if verify == Verify::Full {
+        raw::validate_frames(db)?;
+    }
     let mut q = db.prepare(
         "SELECT id,text_runs,raw_frame,text_sha256 FROM episodes WHERE text_runs IS NOT NULL OR \
         raw_frame IS NOT NULL",
@@ -284,7 +320,7 @@ pub(crate) fn validate_native_with_gaps(
                 }
             }
         }
-        if all_local {
+        if all_local && verify == Verify::Full {
             raw::read_original(db, data, &id)?;
         }
     }
@@ -490,6 +526,7 @@ pub fn export_archive(data: &Path, output: &Path) -> Result<ArchiveReport> {
         source_header: Some(original_header),
         destination_header: None,
         rebased: None,
+        verification: Verify::Full,
     })
 }
 // Recursive duplicate-key rejection: serde_json::Value alone silently keeps the
@@ -670,6 +707,13 @@ fn extract(file: &mut File, target: &Path, info: &FileRecord) -> Result<()> {
     padding(file, info.size)
 }
 pub fn import_archive(archive: &Path, destination: &Path) -> Result<ArchiveReport> {
+    import_archive_with(archive, destination, Verify::Full)
+}
+pub fn import_archive_with(
+    archive: &Path,
+    destination: &Path,
+    verify: Verify,
+) -> Result<ArchiveReport> {
     let destination = fs_safe::plain(destination)?;
     let parent = fs_safe::private_dir(
         destination
@@ -777,8 +821,14 @@ pub fn import_archive(archive: &Path, destination: &Path) -> Result<ArchiveRepor
         .as_ref()
         .map(|v| v.0.as_path())
         .unwrap_or(&stage.0);
+    // Quick applies only to native header-5 authority; converted legacy stays full.
+    let verify = if source_header == 5 {
+        verify
+    } else {
+        Verify::Full
+    };
     let db = open_read(&publish.join("memory.sqlite"))?;
-    validate_native(&db, publish)?;
+    validate_native_verified(&db, publish, &BTreeSet::new(), verify)?;
     drop(db);
     fs_safe::sync_tree(publish)?;
     identity.publish(publish, &destination)?;
@@ -800,5 +850,6 @@ pub fn import_archive(archive: &Path, destination: &Path) -> Result<ArchiveRepor
             "cold_failures",
             "backups",
         ]),
+        verification: verify,
     })
 }

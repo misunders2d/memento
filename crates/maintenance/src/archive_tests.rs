@@ -433,3 +433,62 @@ fn snapshot_finishes_while_another_connection_keeps_writing() {
         8000
     );
 }
+#[test]
+fn quick_verify_defers_only_exhaustive_frame_decode_and_keeps_archive_checks() {
+    let parent = private();
+    let data = parent.path().join("source");
+    let _store = fixture(&data);
+    let good = parent.path().join("good.tar");
+    export_archive(&data, &good).unwrap();
+    // Default and explicit full are unchanged and report their level.
+    let full = import_archive(&good, &parent.path().join("full")).unwrap();
+    assert_eq!(full.verification, Verify::Full);
+    assert_eq!(serde_json::to_value(&full).unwrap()["verification"], "full");
+    let quick = import_archive_with(&good, &parent.path().join("quick"), Verify::Quick).unwrap();
+    assert_eq!(quick.verification, Verify::Quick);
+    assert_eq!(
+        serde_json::to_value(&quick).unwrap()["verification"],
+        "quick"
+    );
+    Store::open(parent.path().join("quick")).unwrap();
+    // Authenticated archive whose retained packed frame is undecodable: only the
+    // deferred exhaustive frame decode notices.
+    let poisoned = parent.path().join("poisoned.tar");
+    rewrite(&good, &poisoned, |entries| {
+        let work = parent.path().join("poison.sqlite");
+        fs::write(&work, &entries[1].1).unwrap();
+        let db = Connection::open(&work).unwrap();
+        db.execute(
+            "INSERT INTO raw_frames(source,conversation_id,raw_size,record_count,sha256,data) \
+            VALUES('s','c',10,1,?,x'00')",
+            [&"0".repeat(64)],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        drop(db);
+        entries[1].1 = fs::read(&work).unwrap();
+        let (sha, size) = hash_file(&work).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
+        manifest["files"]["memory.sqlite"] = json!({"sha256":sha,"size":size});
+        entries[0].1 = serde_json::to_vec(&manifest).unwrap();
+        let length = entries[0].1.len() as u64;
+        entries[0].0.set_size(length);
+        entries[1].0.set_size(size);
+    });
+    assert!(import_archive(&poisoned, &parent.path().join("p-full")).is_err());
+    assert!(!parent.path().join("p-full").exists());
+    assert_eq!(
+        import_archive_with(&poisoned, &parent.path().join("p-quick"), Verify::Quick)
+            .unwrap()
+            .verification,
+        Verify::Quick
+    );
+    // Archive sha and exact-blob checks stay mandatory in quick mode.
+    let tampered = parent.path().join("tampered.tar");
+    rewrite(&good, &tampered, |entries| {
+        entries.last_mut().unwrap().1[0] ^= 1
+    });
+    let dest = parent.path().join("t-quick");
+    assert!(import_archive_with(&tampered, &dest, Verify::Quick).is_err());
+    assert!(!dest.exists());
+}

@@ -328,6 +328,36 @@ fn complete_disk_loss_restore_needs_only_remote_backup_and_pinned_binding() {
     );
 }
 #[test]
+fn quick_drive_restore_reports_level_and_keeps_original_checks() {
+    let temp = private();
+    let (store, manager, backend) = setup(temp.path());
+    let sha = blob(&store, b"quick restore original", "image/png");
+    let backup = manager.backup().unwrap();
+    let full =
+        ColdManager::restore_from(backend.as_ref(), &backup.id, &temp.path().join("f"), false)
+            .unwrap();
+    assert_eq!(full.verification, portable::Verify::Full);
+    let dest = temp.path().join("q");
+    let quick = ColdManager::restore_from_with(
+        backend.as_ref(),
+        &backup.id,
+        &dest,
+        false,
+        portable::Verify::Quick,
+    )
+    .unwrap();
+    assert!(quick.complete);
+    assert_eq!(
+        serde_json::to_value(&quick).unwrap()["verification"],
+        "quick"
+    );
+    assert_eq!(
+        fs::read(dest.join(portable::blob_name(&sha))).unwrap(),
+        b"quick restore original"
+    );
+    Store::open(&dest).unwrap();
+}
+#[test]
 fn incomplete_backup_gap_is_explicit_and_default_restore_never_publishes() {
     let temp = private();
     let (store, manager, backend) = setup(temp.path());
