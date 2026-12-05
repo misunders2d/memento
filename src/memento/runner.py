@@ -24,6 +24,7 @@ import math
 import mimetypes
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import shutil
@@ -1156,8 +1157,158 @@ def media_save(args):
     return 0
 
 
+BACKUP_ID_PATTERN = re.compile(r'\A[0-9]{8}T[0-9]{6}-[a-f0-9]{12}\Z')
+DRIVE_FILE_LINK_PATH = re.compile(r'\A/file/d/([A-Za-z0-9_-]{1,256})(?:/view)?/?\Z')
+DRIVE_LINK_QUERY_KEYS = frozenset({'usp', 'resourcekey', 'pli'})
+
+
+def parse_import_address(address):
+    """Accept only a verified Drive backup ID or canonical drive.google.com file link."""
+    if (not isinstance(address, str) or not address or '\\' in address
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in address)):
+        raise RunnerError(
+            'import address must be a verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) '
+            'or canonical https://drive.google.com/file/d/<ID>/view link')
+    if BACKUP_ID_PATTERN.fullmatch(address):
+        return 'backup_id', address
+    if address[:8].lower() == 'https://':
+        parsed = urllib.parse.urlsplit(address)
+        match = DRIVE_FILE_LINK_PATH.fullmatch(parsed.path)
+        if (parsed.scheme == 'https' and parsed.netloc.lower() == 'drive.google.com'
+                and not parsed.fragment and match):
+            if parsed.query:
+                try:
+                    params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+                except ValueError:
+                    params = None
+                if params is None or any(key not in DRIVE_LINK_QUERY_KEYS for key, _ in params):
+                    match = None
+            if match:
+                return 'drive_file_id', match.group(1)
+    raise RunnerError(
+        'import address must be a verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) '
+        'or canonical https://drive.google.com/file/d/<ID>/view link')
+
+
+def owner_import_defaults():
+    data_dir = Path(os.environ.get('MEMENTO_DATA_DIR') or './data')
+    return data_dir / 'drive-oauth.json', data_dir / 'instance'
+
+
+def _restore_error_detail(stderr):
+    """Extract only a short single-line sanitized error message from memento-restore stderr."""
+    text = (stderr or '').strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get('error'), str):
+        message = ' '.join(parsed['error'].split())
+        if message:
+            return message[:200]
+    return None
+
+
+def resolve_drive_backup_id(command, connection, file_id):
+    """Resolve a canonical Drive file link to exact one verified backup in the configured folder."""
+    listing = subprocess.run(
+        [command, '--connection', str(connection)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if listing.returncode != 0:
+        detail = _restore_error_detail(listing.stderr)
+        if detail:
+            raise RunnerError(f'failed to list verified Drive backups: {detail}')
+        raise RunnerError(f'memento-restore failed to list verified Drive backups (exit {listing.returncode})')
+    try:
+        backups = json.loads(listing.stdout)
+    except ValueError as exc:
+        raise RunnerError('memento-restore returned an invalid backup listing') from exc
+    if not isinstance(backups, list):
+        raise RunnerError('memento-restore returned an unexpected backup listing')
+    matches = [item for item in backups if isinstance(item, dict) and item.get('remote_id') == file_id]
+    if not matches:
+        raise RunnerError('Drive file link does not match any verified backup in the configured Drive folder')
+    if len(matches) != 1:
+        raise RunnerError('Drive file link matched multiple verified backups in the configured Drive folder')
+    backup_id = matches[0].get('id')
+    if not isinstance(backup_id, str) or not BACKUP_ID_PATTERN.fullmatch(backup_id):
+        raise RunnerError('verified backup listing returned an invalid backup ID')
+    return backup_id
+
+
+def owner_import(arguments):
+    """Import an owner's own verified Drive backup into an empty instance directory via memento-restore."""
+    default_connection, default_destination = owner_import_defaults()
+    owner = argparse.ArgumentParser(
+        prog='memento import',
+        description=(
+            'Import an owner-verified Google Drive backup into an empty private instance directory '
+            'using native memento-restore. Defaults to quick verification (--verify quick) for '
+            'trusted own-Drive backups; pass --verify full for full verification (memento restore '
+            'retains full as default). Requires an existing owner-private drive-oauth.json with '
+            'drive.file consent for the original Desktop OAuth client, account and dedicated folder.'
+        ))
+    owner.add_argument(
+        'address',
+        help='verified Drive backup ID (YYYYMMDDTHHMMSS-12hex) or canonical '
+             'https://drive.google.com/file/d/<ID>/view link within the configured Drive folder')
+    owner.add_argument(
+        '--connection', type=Path, default=default_connection,
+        help=f'owner-private drive-oauth.json (default: {default_connection})')
+    owner.add_argument(
+        '--destination', type=Path, default=default_destination,
+        help=f'empty private instance directory ready for Compose (default: {default_destination})')
+    owner.add_argument(
+        '--verify', choices=('quick', 'full'), default='quick',
+        help='verification mode passed to memento-restore '
+             '(default: quick for trusted own-Drive imports; full matches memento restore)')
+    owner.add_argument(
+        '--allow-incomplete', action='store_true',
+        help='explicitly recover metadata and available artifacts from a backup with recorded gaps')
+    args = owner.parse_args(arguments)
+    kind, value = parse_import_address(args.address)
+    command = shutil.which('memento-restore')
+    if command is None:
+        raise RunnerError('owner export/restore/import requires the installed native owner tools on the service host')
+    connection = args.connection.expanduser()
+    destination = args.destination.expanduser()
+    # Check presence/access without opening or reading credential contents.
+    try:
+        os.lstat(connection)
+    except FileNotFoundError as exc:
+        raise RunnerError(
+            f'owner-private Drive connection not found: {connection}; '
+            'first obtain drive.file consent for the original Desktop OAuth client, account and '
+            'dedicated folder (for example via memento-drive connect --client-json ... --account ... '
+            '--folder-id ... --output ...), or pass --connection PATH') from exc
+    except PermissionError as exc:
+        raise RunnerError(
+            f'owner-private Drive connection is not accessible: {connection}; '
+            'run memento import as the service owner with access to drive-oauth.json') from exc
+    backup_id = value if kind == 'backup_id' else resolve_drive_backup_id(command, connection, value)
+    if args.verify == 'quick':
+        print('memento import: using quick verification (--verify quick) for trusted Drive backup; '
+              'pass --verify full for full verification.', file=sys.stderr)
+    else:
+        print('memento import: using full verification (--verify full).', file=sys.stderr)
+    argv = [
+        command,
+        '--connection', str(connection),
+        '--backup-id', backup_id,
+        '--destination', str(destination),
+        '--verify', args.verify,
+    ]
+    if args.allow_incomplete:
+        argv.append('--allow-incomplete')
+    return subprocess.call(argv)
+
+
 def owner_command(operation, arguments):
     """Delegate only to the installed native owner tools on the service host."""
+    if operation == 'import':
+        return owner_import(arguments)
     command = shutil.which('memento-admin' if operation == 'export' else 'memento-restore')
     if command is None:
         raise RunnerError('owner export/restore requires the installed native owner tools on the service host')
@@ -1281,7 +1432,7 @@ def load_config(path):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] and argv[0] in ('export', 'restore'):
+    if argv[:1] and argv[0] in ('export', 'restore', 'import'):
         try:
             return owner_command(argv[0], argv[1:])
         except RunnerError as exc:

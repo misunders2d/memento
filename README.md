@@ -682,6 +682,15 @@ On a separate recovery host, the intended service owner uses a human-provided pr
 
 The first command lists verified backups. The second restores the database and available hot artifacts to an **empty private directory**. Incomplete snapshots are refused unless the operator deliberately supplies `--allow-incomplete`; inspect the gap manifest. Keep the original Desktop client securely off-box so the human can re-consent after disk loss. Restore correct data/credential ownership before starting Compose.
 
+On a host with native `memento-restore` installed and an existing owner-private Drive connection, `memento import` provides a direct owner front door for importing one of your own trusted, verified Drive backups into the empty Compose instance directory:
+
+```sh
+memento import BACKUP_ID
+memento import 'https://drive.google.com/file/d/FILE_ID/view'
+```
+
+By default it uses `--connection ${MEMENTO_DATA_DIR:-./data}/drive-oauth.json`, restores into empty `${MEMENTO_DATA_DIR:-./data}/instance` (ready for Compose's `./data/instance:/data` override below), and passes `--verify quick` to `memento-restore` for faster verification of your own trusted Drive backup; pass `--verify full` for full verification (`memento restore` and direct `memento-restore` retain full verification as their default). Canonical `https://drive.google.com/file/d/<ID>/view` links are resolved against the scoped `memento-restore --connection` listing and must match exactly one verified backup in the configured Drive folder; arbitrary URLs are rejected. Pass `--connection PATH`, `--destination PATH` or `--allow-incomplete` for unusual deployments. On a fresh host without `drive-oauth.json`, first obtain owner-private `drive.file` consent for the original Desktop OAuth client, account and dedicated folder (for example via standalone `memento-drive connect --client-json ... --account ... --folder-id ... --output ...`, mode `0600` owned by the service UID), then run `memento import` as the service owner before starting Compose.
+
 Drive copies are **plaintext**, and retained versions consume quota. Protect local disks, private configs, model-provider accounts and backups according to your threat model.
 
 ### Database export and host migration
@@ -690,7 +699,7 @@ The service owner can export a **single private database archive**. It includes 
 
 The archive records the original Drive account, folder and public client ID, without tokens or client secrets. Restore reports that connection identity; reconnect the original binding to read referenced files. Export and database restoration need no active Drive connection. An archive with remote references is not an offline copy of those files. `memento status` reports local-only payload bytes separately from verified remote bytes.
 
-The portable client runner supports `memento export --data-dir DIR --output NEW_ARCHIVE` on the service host as its owner, and `memento restore --archive FILE --destination EMPTY` on the destination, when the native owner tools are installed on that host. These delegate to `memento-admin` and `memento-restore`; the downloaded runner contains no archive engine. The daemon binary named `memento` inside the native container is the service entrypoint: use the explicit owner-tool commands below there. Export retains its interactive human confirmation.
+The portable client runner supports `memento export --data-dir DIR --output NEW_ARCHIVE` on the service host as its owner, `memento restore --archive FILE --destination EMPTY` on the destination, and `memento import BACKUP_ID|DRIVE_FILE_LINK` for an existing verified Drive backup, when the native owner tools are installed on that host. These delegate to `memento-admin` and `memento-restore`; the downloaded runner contains no archive engine. The daemon binary named `memento` inside the native container is the service entrypoint: use the explicit owner-tool commands below there. Export retains its interactive human confirmation.
 
 Import only archives you exported and kept private. Checksums detect corruption; they do not authenticate an archive against a malicious author.
 

@@ -78,6 +78,7 @@ def test_quote_save_flushes_real_bridge_subprocess_before_media_submit(tmp_path,
     ['setup', '--agent', 'pi'], ['status'], ['upload'], ['media', 'status', 'job'],
     ['export', '--data-dir', '/private/data', '--output', '/private/archive'],
     ['restore', '--archive', '/private/archive', '--destination', '/private/empty'],
+    ['import', '20261115T023000-0123456789ab'],
     ['--config', '/private/config', 'status'],
 ])
 def test_packaged_frontdoor_routes_supported_operations(arguments, monkeypatch):
@@ -1673,3 +1674,228 @@ def test_cli_check_runs_once_after_heartbeats_start_and_keeps_both_leases_alive(
     # Both leases were renewed while the single check was still blocking.
     renewed_during = {ident for stamp, ident in server.renewals if checks[0][2] < stamp < finished['at']}
     assert renewed_during == {'consolidate-1', 'extract-1'}
+
+
+def test_owner_import_backup_id_uses_defaults_and_quick_verify_disclosure(tmp_path, monkeypatch, capsys):
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir(mode=0o700)
+    connection = data_dir / 'drive-oauth.json'
+    connection.write_text('{"refresh_token": "DO-NOT-LEAK-TOKEN"}')
+    connection.chmod(0o600)
+    monkeypatch.setenv('MEMENTO_DATA_DIR', str(data_dir))
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('backup ID needs no extra listing call'))
+    observed = []
+    monkeypatch.setattr(runner.subprocess, 'call', lambda argv: observed.append(argv) or 0)
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert '--verify quick' in captured.err and '--verify full' in captured.err
+    assert 'DO-NOT-LEAK-TOKEN' not in captured.err and 'DO-NOT-LEAK-TOKEN' not in captured.out
+    assert observed == [[
+        '/usr/local/bin/memento-restore',
+        '--connection', str(connection),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(data_dir / 'instance'),
+        '--verify', 'quick',
+    ]]
+
+
+def test_owner_import_defaults_to_cwd_data_dir_when_env_unset(tmp_path, monkeypatch):
+    monkeypatch.delenv('MEMENTO_DATA_DIR', raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'data').mkdir(mode=0o700)
+    (tmp_path / 'data' / 'drive-oauth.json').write_text('{}')
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    observed = []
+    monkeypatch.setattr(runner.subprocess, 'call', lambda argv: observed.append(argv) or 0)
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 0
+    assert observed == [[
+        '/usr/local/bin/memento-restore',
+        '--connection', 'data/drive-oauth.json',
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', 'data/instance',
+        '--verify', 'quick',
+    ]]
+
+
+@pytest.mark.parametrize('address', [
+    'https://drive.google.com/file/d/1AbCd_Ef-09/view',
+    'https://drive.google.com/file/d/1AbCd_Ef-09/view?usp=sharing',
+    'https://drive.google.com/file/d/1AbCd_Ef-09/view?usp=drive_link',
+    'https://drive.google.com/file/d/1AbCd_Ef-09',
+    'https://drive.google.com/file/d/1AbCd_Ef-09/',
+    'https://DRIVE.GOOGLE.COM/file/d/1AbCd_Ef-09/view?resourcekey=0-xyz&pli=1',
+])
+def test_owner_import_resolves_canonical_drive_link_via_scoped_listing(tmp_path, monkeypatch, address):
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir(mode=0o700)
+    connection = data_dir / 'drive-oauth.json'
+    connection.write_text('{}')
+    monkeypatch.setenv('MEMENTO_DATA_DIR', str(data_dir))
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    listed = []
+    restored = []
+    listing_payload = json.dumps([
+        {'id': '20261114T010000-aaaaaaaaaaaa', 'remote_id': 'other-file-id', 'sha256': 'a' * 64,
+         'size': 100, 'gap_count': 0, 'complete': True},
+        {'id': '20261115T023000-0123456789ab', 'remote_id': '1AbCd_Ef-09', 'sha256': 'b' * 64,
+         'size': 200, 'gap_count': 0, 'complete': True},
+    ])
+
+    def fake_run(argv, **kwargs):
+        listed.append(argv)
+        return runner.subprocess.CompletedProcess(argv, 0, stdout=listing_payload, stderr='')
+
+    monkeypatch.setattr(runner.subprocess, 'run', fake_run)
+    monkeypatch.setattr(runner.subprocess, 'call', lambda argv: restored.append(argv) or 0)
+    assert runner.main(['import', address]) == 0
+    assert listed == [['/usr/local/bin/memento-restore', '--connection', str(connection)]]
+    assert restored == [[
+        '/usr/local/bin/memento-restore',
+        '--connection', str(connection),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(data_dir / 'instance'),
+        '--verify', 'quick',
+    ]]
+
+
+def test_owner_import_explicit_flags_full_verify_and_preserves_restore_default(tmp_path, monkeypatch, capsys):
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir(mode=0o700)
+    external_conn = tmp_path / 'elsewhere' / 'drive-oauth.json'
+    external_conn.parent.mkdir(mode=0o700)
+    external_conn.write_text('{}')
+    custom_dest = tmp_path / 'custom' / 'instance'
+    monkeypatch.setenv('MEMENTO_DATA_DIR', str(data_dir))
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    observed = []
+    monkeypatch.setattr(runner.subprocess, 'call', lambda argv: observed.append(argv) or 0)
+    # Explicit --connection alone must never infer --destination from the credential path.
+    assert runner.main(['import', '20261115T023000-0123456789ab', '--connection', str(external_conn)]) == 0
+    assert observed[-1] == [
+        '/usr/local/bin/memento-restore',
+        '--connection', str(external_conn),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(data_dir / 'instance'),
+        '--verify', 'quick',
+    ]
+    capsys.readouterr()
+    assert runner.main([
+        'import', '20261115T023000-0123456789ab',
+        '--connection', str(external_conn),
+        '--destination', str(custom_dest),
+        '--verify', 'full',
+        '--allow-incomplete',
+    ]) == 0
+    assert '--verify full' in capsys.readouterr().err
+    assert observed[-1] == [
+        '/usr/local/bin/memento-restore',
+        '--connection', str(external_conn),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(custom_dest),
+        '--verify', 'full',
+        '--allow-incomplete',
+    ]
+    # Existing memento restore keeps full as native default without injecting --verify quick.
+    assert runner.main([
+        'restore', '--connection', str(external_conn),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(custom_dest),
+    ]) == 0
+    assert observed[-1] == [
+        '/usr/local/bin/memento-restore',
+        '--connection', str(external_conn),
+        '--backup-id', '20261115T023000-0123456789ab',
+        '--destination', str(custom_dest),
+    ]
+
+
+@pytest.mark.parametrize('address', [
+    'http://drive.google.com/file/d/1AbCdEf/view',
+    'https://example.com/file/d/1AbCdEf/view',
+    'https://drive.google.com.evil.com/file/d/1AbCdEf/view',
+    'https://evil.drive.google.com/file/d/1AbCdEf/view',
+    'https://user@drive.google.com/file/d/1AbCdEf/view',
+    'https://drive.google.com:443/file/d/1AbCdEf/view',
+    'https://drive.google.com/drive/folders/1AbCdEf',
+    'https://drive.google.com/open?id=1AbCdEf',
+    'https://drive.google.com/uc?id=1AbCdEf',
+    'https://drive.google.com/file/d/1AbCdEf/edit',
+    'https://drive.google.com/file/d/1AbCdEf/view?id=other',
+    'https://drive.google.com/file/d/1AbCdEf/view#frag',
+    'https://drive.google.com/file/d/../1AbCdEf/view',
+    'file:///private/memory.sqlite',
+    '/private/memento.tar',
+    '1AbCdEfGhIjKlMn',
+    '20261115T023000-0123456789ab\n',
+    '',
+])
+def test_owner_import_rejects_arbitrary_urls_and_invalid_addresses(monkeypatch, capsys, address):
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('must reject before subprocess'))
+    monkeypatch.setattr(runner.subprocess, 'call', lambda *a, **kw: pytest.fail('must reject before subprocess'))
+    assert runner.main(['import', address]) == 1
+    assert 'memento:' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('listing_result,expected_text,forbidden_text', [
+    (runner.subprocess.CompletedProcess([], 0, stdout='[]', stderr=''),
+     'does not match any verified backup', None),
+    (runner.subprocess.CompletedProcess([], 0, stdout=json.dumps([
+        {'id': '20261115T023000-0123456789ab', 'remote_id': '1AbCd_Ef-09'},
+        {'id': '20261116T023000-0123456789cd', 'remote_id': '1AbCd_Ef-09'},
+    ]), stderr=''),
+     'matched multiple verified backups', None),
+    (runner.subprocess.CompletedProcess([], 1, stdout='', stderr='{"error":"Drive connection must grant only drive.file"}\n'),
+     'Drive connection must grant only drive.file', None),
+    (runner.subprocess.CompletedProcess([], 1, stdout='', stderr='raw provider secret-token-value'),
+     'failed to list verified Drive backups', 'secret-token-value'),
+    (runner.subprocess.CompletedProcess([], 0, stdout='not-json', stderr=''),
+     'invalid backup listing', None),
+    (runner.subprocess.CompletedProcess([], 0, stdout=json.dumps([
+        {'id': 'bad-id', 'remote_id': '1AbCd_Ef-09'},
+    ]), stderr=''),
+     'invalid backup ID', None),
+])
+def test_owner_import_drive_link_requires_exact_one_match_and_sanitizes_listing_errors(
+        tmp_path, monkeypatch, capsys, listing_result, expected_text, forbidden_text):
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir(mode=0o700)
+    (data_dir / 'drive-oauth.json').write_text('{}')
+    monkeypatch.setenv('MEMENTO_DATA_DIR', str(data_dir))
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: listing_result)
+    monkeypatch.setattr(runner.subprocess, 'call', lambda *a, **kw: pytest.fail('must not restore on listing failure'))
+    assert runner.main(['import', 'https://drive.google.com/file/d/1AbCd_Ef-09/view']) == 1
+    stderr = capsys.readouterr().err
+    assert expected_text in stderr
+    if forbidden_text:
+        assert forbidden_text not in stderr
+
+
+def test_owner_import_reports_fresh_host_drive_prerequisite_and_help(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('MEMENTO_DATA_DIR', str(tmp_path / 'empty-data'))
+    monkeypatch.setattr(runner.subprocess, 'call', lambda *a, **kw: pytest.fail('must not call restore'))
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: None)
+    # --help works even without memento-restore installed and discloses quick vs full verification.
+    with pytest.raises(SystemExit) as exc:
+        runner.main(['import', '--help'])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert '--verify quick' in help_text and '--verify full' in help_text and 'drive.file' in help_text
+    # Missing native owner binary fails cleanly.
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 1
+    assert 'installed native owner tools' in capsys.readouterr().err
+    # Missing drive-oauth.json reports exact fresh-host Drive consent prerequisite.
+    monkeypatch.setattr(runner.shutil, 'which', lambda name: '/usr/local/bin/memento-restore' if name == 'memento-restore' else None)
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 1
+    err = capsys.readouterr().err
+    assert 'drive-oauth.json' in err and 'drive.file' in err and 'memento-drive connect' in err
+    # Unreadable connection directory surfaces service-owner gate.
+    monkeypatch.setattr(runner.os, 'lstat', lambda _path: (_ for _ in ()).throw(PermissionError('denied')))
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 1
+    assert 'service owner' in capsys.readouterr().err
+    # Nonzero exit from memento-restore propagates verbatim.
+    monkeypatch.setattr(runner.os, 'lstat', lambda _path: None)
+    monkeypatch.setattr(runner.subprocess, 'call', lambda _argv: 2)
+    assert runner.main(['import', '20261115T023000-0123456789ab']) == 2
