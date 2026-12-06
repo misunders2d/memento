@@ -4023,6 +4023,9 @@ mod tests {
         let mut f = Fixture::new();
         let one = f.add("Mark Petrov", "person", "2020-01-01T00:00:00Z", 0.5, 0.82, "personal");
         let two = f.add("Mark Petrov", "person", "2020-01-01T00:00:00Z", 0.5, 0.81, "personal");
+        let lab = f.add("Quartz Lab", "project", "2020-01-01T00:00:00Z", 0.5, 0.8, "personal");
+        f.connect(&one, &lab);
+        f.connect(&two, &lab);
         crate::name_index::build_now(&f.store);
         let (rows, _) = early_rows(&f, &early_request("What did Mark Petrov send?", Some("personal")));
         let rows = rows.unwrap();
