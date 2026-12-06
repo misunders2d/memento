@@ -3984,7 +3984,9 @@ mod tests {
         let lena = f.add("Lena Marsh", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
         let server = f.add("Server", "concept", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
         f.add("Unconnected Name", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        let may = f.add("May", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
         f.connect(&lena, &server);
+        f.connect(&may, &server);
         crate::name_index::build_now(&f.store);
         let prompt = "Ask Lena Marsh about the server";
         assert!(early_rows(&f, &early_request(prompt, Some("personal"))).0.is_some());
@@ -3993,6 +3995,8 @@ mod tests {
         // A one-word non-person name may be a common word in prose: left to the full request.
         let (rows, _) = early_rows(&f, &early_request("the server is down", Some("personal")));
         assert!(rows.is_none());
+        // A one-word person name can also be ordinary prose, even with a recorded edge.
+        assert!(early_rows(&f, &early_request("May we deploy this?", Some("personal"))).0.is_none());
         // A bare name offers no connected evidence and leaves the foreground wait intact.
         assert!(early_rows(&f, &early_request("Ask Unconnected Name", Some("personal"))).0.is_none());
         // Not an automatic early request, or a period/raw-history filter: no early offer.

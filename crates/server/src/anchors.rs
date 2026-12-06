@@ -297,14 +297,9 @@ fn fill_in(
     let mut found = BTreeMap::<String, (Value, bool)>::new();
     if let crate::name_index::Lookup::Ready(proposed) = &lookup {
         for (id, row) in resolve(db, &request, scope, proposed)? {
-            // Before full ranking, keep specific names. One-word aliases and
-            // non-person names may be common words in prose or pasted logs.
-            let alias = row["alias"].as_str();
-            let spelling = alias.or_else(|| row["text"].as_str()).unwrap_or("");
-            if legacy_found.is_some()
-                || (row["type"] == "person" && alias.is_none())
-                || tokens(spelling).len() > 1
-            {
+            // Single words can be ordinary prose or ambiguous across aliases and types.
+            let spelling = row["alias"].as_str().or_else(|| row["text"].as_str()).unwrap_or("");
+            if !window_first || tokens(spelling).len() > 1 {
                 found.insert(id, (row, true));
             }
         }

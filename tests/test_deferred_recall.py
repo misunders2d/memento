@@ -810,9 +810,7 @@ def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_
     client.routes['long paste'] = gate, {'memories': [ORLA, INVOICE]}
     started = time.monotonic()
     offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
-    # Handed over as soon as the early pass returned, not held for the end of the 3 s wait
-    # (the previous hand-over came at 2.75 s; this bound leaves room for a loaded worker start).
-    assert time.monotonic() - started < 2.2
+    assert bridge.RECALL_WAIT - bridge.EARLY_MARGIN <= time.monotonic() - started < 3.5
     assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
     assert 'Recall partial (semantic_pending)' in offered['context'] and '[memory:orla]' in offered['context']
     assert 'part of memory search failed' not in offered['context']
@@ -854,14 +852,14 @@ EARLY_ITEM = dict(id='orla', prefix='[memory:orla] [fact] ', suggestion=False, m
                   text=ORLA['text'], rationale='', identity_version=1, version=None)
 
 
-def test_available_early_offer_is_delivered_at_once_not_at_the_end_of_the_wait(client):
-    # The full request has not returned and nothing else is ready: the validated early offer
-    # is handed over on the first look, labelled partial, with the demand's token for the
-    # late follow-up. No new HTTP request (no owner is started for a demand already running).
+def test_available_early_offer_is_delivered_once_at_handover(client, monkeypatch):
+    # No owner is started for a demand already running.
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .6)
+    monkeypatch.setattr(bridge, 'EARLY_MARGIN', .2)
     seed_early(client.spool, 's', 'long paste', [EARLY_ITEM])
     started = time.monotonic()
     offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
-    assert time.monotonic() - started < .5
+    assert .4 <= time.monotonic() - started < .8
     assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
     assert 'Recall partial (semantic_pending): early context only.' in offered['context']
     assert '[memory:orla]' in offered['context'] and offered['recall_token'] == 'seed-token'
@@ -894,10 +892,13 @@ def test_full_result_ready_with_the_early_offer_is_delivered_instead_of_it(clien
     assert 'early_shown' not in bridge.recall_state(client.spool, 's')
 
 
-@pytest.mark.parametrize('harness,oversized', [('pi', True), ('claude', False), ('agy', False),
-                                               ('codex', False)])
+@pytest.mark.parametrize('harness,oversized', [('pi', True), ('pi', False), ('omp', False),
+                                               ('claude', False), ('agy', False), ('codex', False)])
 def test_full_result_keeps_its_foreground_window_when_early_cannot_help(
         client, monkeypatch, harness, oversized):
+    if oversized:
+        # Take the early branch on the first poll and confirm that failed packing rolls back.
+        monkeypatch.setattr(bridge, 'EARLY_MARGIN', bridge.RECALL_WAIT)
     item = dict(EARLY_ITEM, text='x' * 1000) if oversized else EARLY_ITEM
     seed_early(client.spool, 's', 'long paste', [item])
     invoice = dict(EARLY_ITEM, id='invoice', prefix='[memory:invoice] [fact] ', text=INVOICE['text'])

@@ -46,7 +46,7 @@ STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
-# Leave the old full-result window for clients without a reliable same-turn claim.
+# Reserve the foreground for full recall until an early offer must be handed over.
 EARLY_MARGIN = .25
 # The service answers an automatic request within its own 15 s deadline counted from
 # that request's start; a full request that follows an early pass gets the worker
@@ -1343,14 +1343,14 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
             break
         early = state.get('early')
         if (early_fits and not state.get('ready') and early and early['token'] == demand['token']
-                and early['items'] and (harness in ('pi', 'omp') or time.monotonic() >= handover)):
-            # Pi/OMP can claim the rest before the next model request in this turn. Other
-            # clients leave the existing foreground window for a complete result.
+                and early['items'] and time.monotonic() >= handover):
+            # Prefer a full result throughout the foreground wait. Offer partial context
+            # near its end if the complete result is still in flight.
             spool.db.execute('BEGIN IMMEDIATE')
             state = recall_state(spool, conversation)
             early = state.get('early')
             if (state.get('turn') == turn and not state.get('ready') and early
-                    and early['token'] == demand['token']):
+                    and early['token'] == demand['token'] and early['items']):
                 state.pop('early')
                 save_recall_state(spool, conversation, state)
                 offered = recall_offer(spool, conversation, query, early, **options)
