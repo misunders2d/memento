@@ -577,3 +577,129 @@ fn the_probe_does_not_scale_with_ordinary_records_that_carry_the_word() {
     let (hit, bare) = steps("Rory");
     assert!(!hit && bare < 60_000, "bare ask on a common word: hit {hit}, {bare} VM steps");
 }
+
+// The collision key drops combining marks before it splits a name: a mark with no precomposed
+// letter is not a word character, so splitting first cut `Ива\u{301}н` into `ива` and `н` and the
+// rival was never seen. Case-fold pairs (`ß`/`ss`, final `ς`/`σ`, `ẞ`) collide as well.
+#[test]
+fn a_rival_spelled_with_a_non_composing_mark_or_a_fold_pair_blocks_the_first_name_match() {
+    let hit = |person: &str, word: &str, rival: Option<&str>| {
+        let mut f = Fixture::new();
+        let id = f.add(person, "person", NAME_DATE, 0.5, 0.99, "professional");
+        let org = f.add("Cobalt Quay", "organization", NAME_DATE, 0.2, 0.7, "professional");
+        f.store.write(|tx| connected_fixture_edge(tx.sql(), "z-works", &id, "works_in", &org)).unwrap();
+        if let Some(rival) = rival {
+            f.add(rival, "person", NAME_DATE, 0.5, 0.9, "professional");
+        }
+        crate::name_index::build_now(&f.store);
+        let ask = format!("Who is {word}?");
+        let early = early_rows(&f, &early_request(&ask, Some("professional"))).0.is_some();
+        let full = !identity_rows(&f.recall(&ask, 6, true, Some("professional"))).is_empty();
+        assert_eq!(early, full, "{person:?} {word:?} {rival:?}");
+        early
+    };
+    // Without a rival each is a hit, so the declines below are the rival's doing.
+    for (person, word) in [
+        ("\u{418}\u{432}\u{430}\u{43d} \u{421}\u{438}\u{434}\u{43e}\u{440}\u{43e}\u{432}", "\u{418}\u{432}\u{430}\u{43d}"),
+        ("Stra\u{df}e Hart", "Stra\u{df}e"),
+        ("Strasse Hart", "Strasse"),
+        ("\u{39f}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c2} Hart", "\u{39f}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c2}"),
+    ] {
+        assert!(hit(person, word, None), "{person:?}");
+    }
+    // Cyrillic `Ива\u{301}н`: the acute has no precomposed form, so it is a lone combining mark.
+    let ivan = ("\u{418}\u{432}\u{430}\u{43d} \u{421}\u{438}\u{434}\u{43e}\u{440}\u{43e}\u{432}", "\u{418}\u{432}\u{430}\u{43d}");
+    for rival in ["\u{418}\u{432}\u{430}\u{301}\u{43d} \u{41a}\u{43e}\u{437}\u{43b}\u{43e}\u{432}", "\u{41a}\u{43e}\u{437}\u{43b}\u{43e}\u{432} \u{418}\u{432}\u{430}\u{301}\u{43d}", "\u{418}\u{412}\u{410}\u{301}\u{41d} \u{41a}\u{43e}\u{437}\u{43b}\u{43e}\u{432}"] {
+        assert!(!hit(ivan.0, ivan.1, Some(rival)), "{rival:?}");
+    }
+    // The fold pairs.
+    for (person, word, rival) in [
+        ("Stra\u{df}e Hart", "Stra\u{df}e", "Strasse Vale"),
+        ("Strasse Hart", "Strasse", "STRA\u{df}E Vale"),
+        ("Strasse Hart", "Strasse", "STRA\u{1e9e}E Vale"),
+        ("\u{39f}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c2} Hart", "\u{39f}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c2}", "\u{39f}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3c5}\u{3c3} Vale"),
+    ] {
+        assert!(!hit(person, word, Some(rival)), "{rival:?}");
+    }
+    // Unit level: the same fold on the key itself.
+    use memento_domain::unicode::collision_tokens;
+    assert_eq!(collision_tokens("\u{418}\u{432}\u{430}\u{301}\u{43d} \u{421}\u{438}\u{434}\u{43e}\u{440}\u{43e}\u{432}"), ["\u{438}\u{432}\u{430}\u{43d}", "\u{441}\u{438}\u{434}\u{43e}\u{440}\u{43e}\u{432}"]);
+    assert_eq!(collision_tokens("Arle\u{301}n"), ["arlen"]);
+    assert_eq!(collision_tokens("Stra\u{1e9e}e"), collision_tokens("STRASSE"));
+}
+
+// `limit=1`: a retained fact keeps the slot (the lead fact is never pushed out), but rows that
+// are not retained facts (raw evidence, media, historical rows) are not a lead fact: an explicit
+// identity ask whose person has a recorded connection takes the slot ahead of them.
+#[test]
+fn an_explicit_ask_at_limit_one_beats_decoys_but_never_a_retained_fact() {
+    // Notes the ranking retrieves are retained facts: the lead fact keeps the only slot.
+    let a = arlen();
+    let one = a.f.recall("Who is Arlen?", 1, true, Some("professional"));
+    assert_eq!(one.len(), 1);
+    assert!(identity_rows(&one).is_empty() && one[0]["category"] != "entity_context", "{one:?}");
+    // Notes it does not retrieve: only decoys (raw evidence of the same word) can be present; the
+    // supported person wins the single slot for an explicit ask, not for a bare or topic one.
+    let a = arlen_notes(0.0);
+    // A media reference that matches the ask strongly leads the ranked rows: not a retained fact.
+    let decoy = "arlen-photo";
+    let text = "Arlen harbor photo attachment";
+    let source = a.f.store.capture(serde_json::from_value(json!({
+        "source":"synthetic:media","event_id":decoy,"conversation_id":decoy,"kind":"user","text":text,
+        "occurred_at":NAME_DATE,"metadata":{}
+    })).unwrap()).unwrap();
+    let context = memento_core::CommandContext { command_id: decoy.into(), actor: "fixture".into(), why: "Exact attachment evidence".into() };
+    let (sha, segment) = ("c".repeat(64), format!("{decoy}-segment"));
+    a.f.store.command(&context, &json!({"op":"fixture_media"}), |tx, commit| {
+        tx.touch_target(decoy)?;
+        tx.sql().execute("INSERT INTO node_versions(id,version,commit_id,type,text,state,pinned,scope) VALUES(?,1,?,'media',?,'active',0,'[\"professional\"]')", params![decoy, commit, text])?;
+        tx.sql().execute("INSERT INTO media_files VALUES(?,?,'synthetic.png','image',?)", params![decoy, sha, commit])?;
+        tx.sql().execute("INSERT INTO graph_evidence VALUES(?,1,?,0,?,?)", params![decoy, source.id, text.chars().count() as i64, text])?;
+        tx.sql().execute("INSERT INTO segments(id,node_id,modality,text,artifact_sha256) VALUES(?,?,'image','',?)", params![segment, decoy, sha])?;
+        Ok(json!({"id":decoy}))
+    }).unwrap();
+    hot_vector(&a.f, &segment, VectorKind::Segment, 0.95, 903);
+    let ranked = a.f.recall("Who is Arlen?", 6, true, Some("professional"));
+    assert!(ranked.iter().any(|r| r["id"] == decoy && r["category"] == "media_reference"), "the decoy must rank: {ranked:?}");
+    for scope in [None, Some("professional")] {
+        let one = a.f.recall("Who is Arlen?", 1, true, scope);
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!((one[0]["id"].as_str(), one[0]["category"].as_str()), (Some(a.person.as_str()), Some("entity_context")), "{one:?}");
+        assert!(one[0]["text"].as_str().unwrap().starts_with(LABEL), "{one:?}");
+    }
+}
+
+// A bare word or topic frame is never offered eagerly: its early request reaches neither the
+// database nor the name index, and a full request with no free slot for it does not either.
+#[test]
+fn a_bare_or_topic_ask_does_no_first_name_work_early_or_without_a_free_slot() {
+    use crate::anchors::FIRST_NAME_PROBES as PROBES;
+    let probes = || PROBES.with(|probes| probes.replace(0));
+    let bare = ["Rory", "rory?", "Tell me about Rory.", "What do you know about Rory?", "Do you know Rory"];
+    let (mut f, _person) = rory(3);
+    probes();
+    for prompt in bare {
+        assert!(early_rows(&f, &early_request(prompt, Some("professional"))).0.is_none(), "{prompt}");
+        assert_eq!(probes(), 0, "early {prompt}");
+    }
+    // The explicit frame is the only early probe.
+    assert!(early_rows(&f, &early_request("Who is Rory?", Some("professional"))).0.is_some());
+    assert_eq!(probes(), 1);
+    // With room, the full request probes (the control; what the probe answers is judged under its
+    // 200 ms bound by `a_bare_or_topic_ask_needs_a_word_few_records_carry`, not by a loaded run).
+    for prompt in bare {
+        f.recall(prompt, 6, true, Some("professional"));
+        assert_eq!(probes(), 1, "full {prompt}");
+    }
+    // Full budget: a retained fact fills the only slot. A bare or topic ask has nothing to fill and
+    // never probes; an explicit identity ask still decides for itself (the lead fact keeps the slot).
+    let fact = f.add("Rory pitched the harbor survey plan", "knowledge", NAME_DATE, 0.9, 0.95, "professional");
+    for prompt in bare {
+        let one = f.recall(prompt, 1, true, Some("professional"));
+        assert_eq!(probes(), 0, "full budget {prompt}");
+        assert_eq!(one.iter().map(|r| r["id"].as_str()).collect::<Vec<_>>(), [Some(fact.as_str())], "{prompt}: {one:?}");
+    }
+    let one = f.recall("Who is Rory?", 1, true, Some("professional"));
+    assert_eq!(probes(), 1);
+    assert_eq!(one.iter().map(|r| r["id"].as_str()).collect::<Vec<_>>(), [Some(fact.as_str())], "{one:?}");
+}

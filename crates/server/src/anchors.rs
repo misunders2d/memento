@@ -254,7 +254,7 @@ pub fn legacy(
 /// The one current person a narrow identity ask (`Who is Arlen?`, bare `Arlen`) names by given
 /// name alone, labelled a first-name match, or `None` whenever anything else could answer to the
 /// word (see `first_name`).
-pub use first_name::{identity as first_name_identity, place as place_first_name};
+pub use first_name::{ask_is_explicit as first_name_ask, identity as first_name_identity, place as place_first_name};
 #[cfg(test)]
 pub(crate) use first_name::{PROBES as FIRST_NAME_PROBES, STALL as FIRST_NAME_STALL};
 /// A recorded connection of an entity context row: any but an unconfirmed candidate name match.
@@ -2983,7 +2983,9 @@ mod name_index_tests {
                 store.write(|tx| seed(tx.sql(), 30 * step, 30 * (step + 1))).unwrap();
             }
             if step == 2 {
-                // A new entity type rebuilds the index from scratch.
+                // A new entity type is indexed in a replacement (an index is never advanced under
+                // another typing): it starts empty and is read forward like a first build.
+                index = crate::name_index::NameIndex::default();
                 store
                     .write(|tx| {
                         tx.sql().execute("INSERT INTO memory_types VALUES('vessel','entity',0,'c0')", [])?;

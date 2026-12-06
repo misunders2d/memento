@@ -77,6 +77,12 @@ fn given_name(query: &str) -> Option<Ask> {
         .then(|| Ask { word: word.clone(), explicit })
 }
 
+/// Whether `query` is a narrow identity ask, and if so whether it is explicit (`who is ...`). A
+/// parse of the text alone: callers gate on it before any database or index work.
+pub fn ask_is_explicit(query: &str) -> Option<bool> {
+    given_name(query).map(|ask| ask.explicit)
+}
+
 /// Rowids of one source kind among the proposed rows, as the JSON array the live reads take.
 fn rowids(proposed: &[(crate::name_index::Kind, i64)], kind: crate::name_index::Kind) -> String {
     json!(proposed.iter().filter(|(k, _)| *k == kind).map(|(_, rowid)| *rowid).collect::<Vec<_>>()).to_string()
@@ -188,13 +194,16 @@ pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instan
     Ok(Some(FirstName { row, explicit: ask.explicit }))
 }
 
-/// The full request's placement of the identity row, true when the row is now delivered. It
-/// takes one of the two context slots and sits after the first retained fact, so the lead fact
-/// stays first and nothing at or past `limit` is reached; a bare or topic ask only ever fills a
-/// slot the result left free, while an explicit identity ask may take the place of the last row
-/// as a corroborated partial name does. A row already delivered for this entity (for instance as
-/// a recorded connection of a retained fact) stays as it is.
-pub fn place(output: &mut Vec<Value>, found: FirstName, limit: usize) -> bool {
+/// The full request's placement of the identity row, true when the row is now delivered. `facts`
+/// are the retained, live facts of the result (`records::meaningful`: no raw, reference, media or
+/// historical row, no entity); only they are a lead fact. The row takes one of the two context
+/// slots and sits after the first retained fact and the rows connected to it, so the lead fact
+/// stays first and nothing at or past `limit` is reached; without a retained fact it goes ahead
+/// of whatever else the result holds (raw, media, parked rows) after the leading contexts. A bare
+/// or topic ask only ever fills a slot the result left free, while an explicit identity ask may
+/// take the place of the last row as a corroborated partial name does. A row already delivered for
+/// this entity (for instance as a recorded connection of a retained fact) stays as it is.
+pub fn place(output: &mut Vec<Value>, found: FirstName, limit: usize, facts: &[Value]) -> bool {
     let FirstName { row, explicit } = found;
     if output.iter().any(|r| r["id"] == row["id"] && r["category"] == "entity_context") {
         return true;
@@ -203,14 +212,21 @@ pub fn place(output: &mut Vec<Value>, found: FirstName, limit: usize) -> bool {
     if contexts >= 2.min(limit) || (!explicit && output.len() >= limit) {
         return false;
     }
-    let lead = output.iter().take_while(|r| r["category"] == "entity_context").count();
-    let mut index = output.iter().position(|r| r["category"] != "entity_context").map_or(lead, |fact| fact + 1);
-    // Past the contexts the lead fact itself brought (its recorded connections).
-    if let Some(fact) = output.iter().position(|r| r["category"] != "entity_context") {
-        while index < output.len() && output[index]["basis_memory_id"] == output[fact]["id"] {
-            index += 1;
+    let lead = output
+        .iter()
+        .position(|r| r["category"] != "entity_context" && facts.iter().any(|fact| fact["id"] == r["id"]));
+    let mut index = match lead {
+        // Past the contexts the lead fact itself brought (its recorded connections).
+        Some(fact) => {
+            let mut index = fact + 1;
+            while index < output.len() && output[index]["basis_memory_id"] == output[fact]["id"] {
+                index += 1;
+            }
+            index
         }
-    }
+        None => output.iter().take_while(|r| r["category"] == "entity_context").count(),
+    };
+    index = index.min(output.len());
     if index >= limit {
         return false;
     }
@@ -230,6 +246,14 @@ mod tests {
     fn found(explicit: bool) -> FirstName {
         FirstName { row: row("person", "entity_context"), explicit }
     }
+    // The retained facts among the rows of a test result: every `fact`-category row.
+    fn retained(output: &[Value]) -> Vec<Value> {
+        output.iter().filter(|r| r["category"] == "fact").cloned().collect()
+    }
+    fn placed(output: &mut Vec<Value>, explicit: bool, limit: usize) -> bool {
+        let facts = retained(output);
+        place(output, found(explicit), limit, &facts)
+    }
     fn ids(output: &[Value]) -> Vec<&str> {
         output.iter().filter_map(|r| r["id"].as_str()).collect()
     }
@@ -239,37 +263,64 @@ mod tests {
         // limit 1: the lead fact keeps the only slot for either kind of ask.
         for explicit in [false, true] {
             let mut output = vec![row("fact", "fact")];
-            assert!(!place(&mut output, found(explicit), 1));
+            assert!(!placed(&mut output, explicit, 1));
             assert_eq!(ids(&output), ["fact"]);
         }
         // Nothing retained at limit 1: the person takes the slot.
         let mut output = Vec::new();
-        assert!(place(&mut output, found(false), 1));
+        assert!(placed(&mut output, false, 1));
         assert_eq!(ids(&output), ["person"]);
         // A free slot: after the lead fact, before the rest.
         let mut output = vec![row("fact", "fact"), row("other", "fact")];
-        assert!(place(&mut output, found(false), 3));
+        assert!(placed(&mut output, false, 3));
         assert_eq!(ids(&output), ["fact", "person", "other"]);
         // A full result: a bare ask leaves it alone, an explicit identity ask replaces the last row.
         let mut output = vec![row("fact", "fact"), row("other", "fact")];
-        assert!(!place(&mut output, found(false), 2));
+        assert!(!placed(&mut output, false, 2));
         assert_eq!(ids(&output), ["fact", "other"]);
-        assert!(place(&mut output, found(true), 2));
+        assert!(placed(&mut output, true, 2));
         assert_eq!(ids(&output), ["fact", "person"]);
         // The lead fact's own connection rows stay with it.
         let mut with_basis = row("ctx", "entity_context");
         with_basis["basis_memory_id"] = json!("fact");
         let mut output = vec![row("fact", "fact"), with_basis, row("fact2", "fact")];
-        assert!(place(&mut output, found(false), 4));
+        assert!(placed(&mut output, false, 4));
         assert_eq!(ids(&output), ["fact", "ctx", "person", "fact2"]);
         // The same entity already delivered as a context stays as it is; two contexts are the
         // whole budget.
         let mut output = vec![row("person", "entity_context"), row("fact", "fact")];
-        assert!(place(&mut output, found(true), 6));
+        assert!(placed(&mut output, true, 6));
         assert_eq!(ids(&output), ["person", "fact"]);
         let mut output = vec![row("a", "entity_context"), row("b", "entity_context"), row("fact", "fact")];
-        assert!(!place(&mut output, found(true), 6));
+        assert!(!placed(&mut output, true, 6));
         assert_eq!(ids(&output), ["a", "b", "fact"]);
+    }
+
+    #[test]
+    fn only_a_retained_fact_is_a_lead_fact_and_decoy_rows_never_keep_the_slot() {
+        let decoy = |id: &str, category: &str| row(id, category);
+        // Raw, media and historical rows are not facts: at limit 1 an explicit ask takes the slot.
+        for category in ["raw", "media_reference", "memory"] {
+            let mut output = vec![decoy("decoy", category)];
+            assert!(placed(&mut output, true, 1), "{category}");
+            assert_eq!(ids(&output), ["person"], "{category}");
+            // A bare or topic ask never displaces anything.
+            let mut output = vec![decoy("decoy", category)];
+            assert!(!placed(&mut output, false, 1), "{category}");
+            assert_eq!(ids(&output), ["decoy"], "{category}");
+        }
+        // A decoy ahead of the real lead fact: the person goes after the fact (and its basis row),
+        // never between a decoy and the fact it pushes out of the limit.
+        let mut output = vec![decoy("decoy", "raw"), row("fact", "fact"), decoy("tail", "raw")];
+        assert!(placed(&mut output, true, 3));
+        assert_eq!(ids(&output), ["decoy", "fact", "person"]);
+        let mut output = vec![decoy("decoy", "raw"), row("fact", "fact")];
+        assert!(!placed(&mut output, true, 2));
+        assert_eq!(ids(&output), ["decoy", "fact"]);
+        // No retained fact: the person goes after the leading contexts, ahead of decoys.
+        let mut output = vec![row("ctx", "entity_context"), decoy("decoy", "raw"), decoy("media", "media_reference")];
+        assert!(placed(&mut output, true, 3));
+        assert_eq!(ids(&output), ["ctx", "person", "decoy"]);
     }
 
     #[test]
@@ -300,6 +351,7 @@ mod tests {
             ("What did Arlen say", None),
         ] {
             assert_eq!(given_name(text), expected, "{text:?}");
+            assert_eq!(super::ask_is_explicit(text), expected.map(|ask| ask.explicit), "{text:?}");
         }
     }
 }

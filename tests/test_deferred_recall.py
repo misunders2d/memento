@@ -1029,10 +1029,13 @@ def test_identity_ask_early_row_is_offered_at_handover_labelled_partial_and_not_
 def test_identity_ask_full_result_that_lands_inside_the_wait_is_delivered_instead_of_the_early_row(client, monkeypatch):
     monkeypatch.setattr(bridge, 'RECALL_WAIT', 1.5)
     monkeypatch.setattr(bridge, 'EARLY_MARGIN', .25)
-    client.routes[('Arlen', 'early')] = None, early_reply(ARLEN)
-    client.routes['Arlen'] = None, {'memories': [ARLEN, INVOICE]}
+    # Only an explicit identity ask (`Who is ...`) has an early row: the service never offers one for a
+    # bare word or a topic frame, so no fake early route exists for those.
+    ask = 'Who is Arlen?'
+    client.routes[(ask, 'early')] = None, early_reply(ARLEN)
+    client.routes[ask] = None, {'memories': [ARLEN, INVOICE]}
     started = time.monotonic()
-    offered = bridge.automatic(client.spool, 'identity-full', 'Arlen', harness='pi', turn='t1')
+    offered = bridge.automatic(client.spool, 'identity-full', ask, harness='pi', turn='t1')
     assert time.monotonic() - started < 1.2  # The full result, not the handover time.
     assert offered['shown'] == ['arlen', 'invoice'] and not offered.get('pending')
     assert 'incomplete' not in offered and 'Recall partial' not in offered['context']

@@ -777,7 +777,7 @@ impl Retrieval {
             // an answer that cannot be placed or finished in time, takes the partial route.
             let named = request.automatic
                 && contexts(&emit.output) < 2.min(limit)
-                && Self::first_name(&inputs, &mut emit.output)?;
+                && Self::first_name(&inputs, &emit.facts, &mut emit.output)?;
             if !named {
                 anchors::add_partials(
                     db,
@@ -844,8 +844,15 @@ impl Retrieval {
     /// and the name index alike), restored to the cut's bounds on every path. Reaching that bound
     /// is a decline, never a failure: the result keeps every row it has and the partial route
     /// runs as before. Only an expired cut deadline or a real storage error propagates.
-    fn first_name(inputs: &PassInputs<'_, '_, '_>, output: &mut Vec<Value>) -> Result<bool> {
+    fn first_name(inputs: &PassInputs<'_, '_, '_>, facts: &[Value], output: &mut Vec<Value>) -> Result<bool> {
         let PassInputs { db, request, scope, limit, deadline, .. } = *inputs;
+        // Decided from the text and the result alone, before any database or index work: not a
+        // narrow ask, or a bare or topic ask (which only fills a free slot) that has none.
+        match anchors::first_name_ask(&request.query) {
+            None => return Ok(false),
+            Some(false) if output.len() >= limit => return Ok(false),
+            Some(_) => {}
+        }
         let now = Instant::now();
         let soft = now + (deadline.saturating_duration_since(now) / 2).min(FIRST_NAME_BUDGET);
         db.progress_handler(1000, Some(move || Instant::now() >= soft));
@@ -854,7 +861,7 @@ impl Retrieval {
         memento_core::store::wait_deadline(outer);
         db.progress_handler(1000, Some(move || Instant::now() >= deadline));
         match found {
-            Ok(Some(found)) => Ok(anchors::place_first_name(output, found, limit)),
+            Ok(Some(found)) => Ok(anchors::place_first_name(output, found, limit, facts)),
             Ok(None) => Ok(false),
             Err(error) if soft_bound(&error) && Instant::now() < deadline => Ok(false),
             Err(error) => Err(error),
@@ -2000,11 +2007,11 @@ impl Retrieval {
             // A narrow given-name ask (`Who is Arlen?`) names no whole name; the one current
             // person who goes by that first name answers it, or nobody does.
             // Only an explicit identity ask (`Who is Arlen?`) is offered eagerly: a bare word or
-            // topic frame may be ordinary prose or a common word, so it waits for the full request.
-            if rows.is_empty() && request.limit > 0 {
+            // topic frame may be ordinary prose or a common word, so it waits for the full request
+            // and never reaches the database or the name index here.
+            if rows.is_empty() && request.limit > 0 && anchors::first_name_ask(&request.query) == Some(true) {
                 rows.extend(
                     anchors::first_name_identity(tx.sql(), &request.query, request.scope.as_deref(), names_deadline)?
-                        .filter(|found| found.explicit)
                         .map(|found| found.row),
                 );
             }

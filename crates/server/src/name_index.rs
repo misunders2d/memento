@@ -51,10 +51,19 @@ const BYTES_BUDGET: usize = 256 << 20;
 const TOKEN_ROWS: usize = 256;
 const BUILD_BUDGET_MS: u128 = 3_000;
 
+// Rowid span one bounded read covers. A source's watermark moves to the top of each span read, so
+// an interrupted catch-up never rereads a span it finished, however many of its rows the entity
+// filter dropped (a long filtered-out tail is walked once, not once per interruption).
+const BATCH: i64 = 8192;
+
 #[derive(Default, Debug, PartialEq)]
 pub struct NameIndex {
-    // rowid watermarks per source, then memory_types' max rowid (entity typing).
-    marks: [i64; 4],
+    // rowid watermarks per source.
+    marks: [i64; 3],
+    // The entity typing (`memory_types` max rowid) every indexed row was spelled under; `None`
+    // until the first read. Rows are only ever added under one typing: a cut on another typing
+    // never advances this index (see `Ready::sync`).
+    typing: Option<i64>,
     // First token -> (whole token sequence -> source rows that spell it).
     by_first: HashMap<String, HashMap<Vec<String>, Vec<(Kind, i64)>>>,
     // Collision token (see `collision_tokens`) -> source rows spelling it anywhere in the name,
@@ -64,51 +73,72 @@ pub struct NameIndex {
     building: Option<Instant>,
 }
 impl NameIndex {
-    fn catch_up(&mut self, db: &Connection) -> Result<()> {
+    /// Reads every source forward to this cut, in rowid spans, resuming after the last row
+    /// indexed; true when it got there. `stop` is checked between spans (false: stopped early,
+    /// resumable by any cut of the same typing); the caller's SQL progress handler interrupts a
+    /// span as an error, also resumable. An index spelled under another typing than the cut's is
+    /// never advanced (the caller decides between reading it as is and replacing it).
+    fn catch_up(&mut self, db: &Connection, stop: Option<Instant>) -> Result<bool> {
         let max = |table: &str| -> Result<i64> {
             Ok(db.query_row(&format!("SELECT coalesce(max(rowid),0) FROM {table}"), [], |r| r.get(0))?)
         };
-        let tops = [max(TABLES[0])?, max(TABLES[1])?, max(TABLES[2])?, max("memory_types")?];
-        // A reader on an older cut than the index needs nothing: the index is a superset
-        // and live SQL drops rows that cut cannot see. A newer entity typing rebuilds;
-        // append-only sources otherwise only extend.
-        if tops[3] > self.marks[3] {
-            *self = Self { building: Some(Instant::now()), ..Self::default() };
-            self.marks[3] = tops[3];
-        } else if self.marks == [0; 4] && tops.iter().any(|top| *top > 0) && self.building.is_none() {
-            self.building = Some(Instant::now());
+        let tops = [max(TABLES[0])?, max(TABLES[1])?, max(TABLES[2])?];
+        let typing = max("memory_types")?;
+        match self.typing {
+            None => {
+                self.typing = Some(typing);
+                if typing > 0 || tops.iter().any(|top| *top > 0) {
+                    self.building = Some(Instant::now());
+                }
+            }
+            Some(held) if held == typing => {}
+            Some(_) => return Err(memento_core::Error::Unavailable("Name index typing changed")),
         }
         for (i, (kind, sql)) in SOURCES.iter().enumerate() {
-            if tops[i] <= self.marks[i] {
-                continue;
-            }
-            let mut statement = db.prepare_cached(sql)?;
-            let mut found = statement.query(rusqlite::params![self.marks[i], tops[i]])?;
-            while let Some(row) = found.next()? {
-                let (rowid, text): (i64, String) = (row.get(0)?, row.get(1)?);
-                let mut spelled = collision_tokens(&text);
-                spelled.sort();
-                spelled.dedup();
-                for token in spelled {
-                    self.by_token.entry(token).or_default().push((*kind, rowid));
+            while self.marks[i] < tops[i] {
+                if stop.is_some_and(|stop| Instant::now() >= stop) {
+                    return Ok(false);
                 }
-                let tokens = name_tokens(&text);
-                if let Some(first) = tokens.first().cloned() {
-                    self.by_first
-                        .entry(first)
-                        .or_default()
-                        .entry(tokens)
-                        .or_default()
-                        .push((*kind, rowid));
+                let upper = tops[i].min(self.marks[i].saturating_add(BATCH));
+                let mut statement = db.prepare_cached(sql)?;
+                let mut found = statement.query(rusqlite::params![self.marks[i], upper])?;
+                while let Some(row) = found.next()? {
+                    let (rowid, text): (i64, String) = (row.get(0)?, row.get(1)?);
+                    let mut spelled = collision_tokens(&text);
+                    spelled.sort();
+                    spelled.dedup();
+                    for token in spelled {
+                        self.by_token.entry(token).or_default().push((*kind, rowid));
+                    }
+                    let tokens = name_tokens(&text);
+                    if let Some(first) = tokens.first().cloned() {
+                        self.by_first
+                            .entry(first)
+                            .or_default()
+                            .entry(tokens)
+                            .or_default()
+                            .push((*kind, rowid));
+                    }
+                    self.marks[i] = rowid;
                 }
-                self.marks[i] = rowid;
+                self.marks[i] = upper;
             }
-            self.marks[i] = tops[i];
         }
         if let Some(started) = self.building.take() {
             report(self, started.elapsed().as_millis());
         }
-        Ok(())
+        Ok(true)
+    }
+    /// Whether every row this cut can see is already indexed (and so a read of this index sees
+    /// at least what the cut sees), without reading any source.
+    fn covers(&self, db: &Connection) -> Result<bool> {
+        for (i, table) in TABLES.iter().enumerate() {
+            let top: i64 = db.query_row(&format!("SELECT coalesce(max(rowid),0) FROM {table}"), [], |r| r.get(0))?;
+            if top > self.marks[i] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Source rows whose whole name appears as a contiguous token window anywhere in
     /// `prompt`; no token cap, no ranking before containment.
@@ -203,7 +233,52 @@ pub static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 enum Slot {
     // Registered at service start; the background build owns it until it is ready.
     Building,
-    Ready(NameIndex),
+    Ready(Box<Ready>),
+}
+// A ready database's index and, while a newer entity typing is being indexed, its replacement.
+// Every row of `index` was spelled under one typing and `index` is never wiped or advanced
+// under another; `next` is swapped in only once it has read every row of its cut.
+struct Ready {
+    index: NameIndex,
+    next: Option<NameIndex>,
+}
+impl Ready {
+    /// The index this cut may read, caught up to it; `None` (a decline: the caller reports the
+    /// index as building) when the cut's typing and rows cannot be shown covered in time.
+    /// - same typing: the index advances to the cut (an older cut of that typing reads it as is);
+    /// - older typing than the index (an older snapshot): never advances it, and reads it only
+    ///   when it already holds every row the cut sees;
+    /// - newer typing: a replacement is read forward under the cut, a span at a time until
+    ///   `until`; the served index stays untouched and only a finished replacement is swapped
+    ///   in. A replacement of a still newer typing is left alone by older cuts, and one of an
+    ///   older typing is dropped.
+    fn sync(&mut self, db: &Connection, until: Instant) -> Result<Option<&NameIndex>> {
+        let typing: i64 = db.query_row("SELECT coalesce(max(rowid),0) FROM memory_types", [], |r| r.get(0))?;
+        let held = self.index.typing.unwrap_or(0);
+        if typing == held {
+            self.index.catch_up(db, None)?;
+            return Ok(Some(&self.index));
+        }
+        if typing < held {
+            return Ok(self.index.covers(db)?.then_some(&self.index));
+        }
+        match self.next.as_ref().and_then(|next| next.typing) {
+            Some(building) if building > typing => return Ok(None),
+            Some(building) if building == typing => {}
+            _ => self.next = Some(NameIndex::default()),
+        }
+        let done = match self.next.as_mut() {
+            Some(next) => next.catch_up(db, Some(until))?,
+            None => false,
+        };
+        if !done {
+            return Ok(None);
+        }
+        if let Some(next) = self.next.take() {
+            self.index = next;
+        }
+        Ok(Some(&self.index))
+    }
 }
 static INDEXES: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Default::default);
 fn uuid(db: &Connection) -> Result<String> {
@@ -272,10 +347,12 @@ fn with_ready<T>(
             Err(std::sync::TryLockError::WouldBlock) => return Ok(Err(Lookup::Busy)),
         }
     };
-    let Some(Slot::Ready(index)) = indexes.get_mut(&uuid) else {
+    let Some(Slot::Ready(ready)) = indexes.get_mut(&uuid) else {
         return Ok(Err(Lookup::Building));
     };
-    index.catch_up(db)?;
+    let Some(index) = ready.sync(db, until)? else {
+        return Ok(Err(Lookup::Building));
+    };
     Ok(Ok(read(index)?))
 }
 /// Registers this database's index as building. Called synchronously at service start,
@@ -291,10 +368,10 @@ pub fn register(store: &Store) -> Result<String> {
 // One full build on its own read; on success the slot becomes ready.
 fn build(store: &Store, uuid: &str) -> Result<()> {
     let mut index = NameIndex::default();
-    store.read(|tx| index.catch_up(tx.sql()))?;
+    store.read(|tx| index.catch_up(tx.sql(), None))?;
     let mut indexes = locked()?;
     if matches!(indexes.get(uuid), Some(Slot::Building)) {
-        indexes.insert(uuid.to_owned(), Slot::Ready(index));
+        indexes.insert(uuid.to_owned(), Slot::Ready(Box::new(Ready { index, next: None })));
     }
     Ok(())
 }
@@ -337,12 +414,22 @@ pub fn propose(index: &NameIndex, prompt: &[String]) -> Vec<(Kind, i64)> {
 #[cfg(test)]
 pub fn rebuilt(db: &Connection) -> Result<NameIndex> {
     let mut index = NameIndex::default();
-    index.catch_up(db)?;
+    index.catch_up(db, None)?;
     Ok(index)
 }
 #[cfg(test)]
 pub fn incremental(db: &Connection, index: &mut NameIndex) -> Result<()> {
-    index.catch_up(db)
+    index.catch_up(db, None).map(|_| ())
+}
+/// The typing the served index was spelled under, and a replacement's typing and watermarks.
+#[cfg(test)]
+pub fn state(db: &Connection) -> Result<(Option<i64>, Option<(Option<i64>, [i64; 3])>)> {
+    let uuid = uuid(db)?;
+    let indexes = locked()?;
+    Ok(match indexes.get(&uuid) {
+        Some(Slot::Ready(ready)) => (ready.index.typing, ready.next.as_ref().map(|next| (next.typing, next.marks))),
+        _ => (None, None),
+    })
 }
 #[cfg(test)]
 pub fn normalized(index: &NameIndex) -> Vec<(Vec<String>, Vec<(Kind, i64)>)> {
@@ -389,11 +476,198 @@ mod admission_tests {
         });
         // Uncontended, an expired bound stops token matching as the read deadline.
         let mut index = NameIndex::default();
-        store.read(|tx| index.catch_up(tx.sql())).unwrap();
+        store.read(|tx| index.catch_up(tx.sql(), None)).unwrap();
         let expired = index.lookup(&prompt, Instant::now() - Duration::from_millis(1));
         assert!(
             matches!(expired, Err(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE))),
             "{expired:?}"
         );
+    }
+}
+
+// A newer entity typing is indexed in a replacement; the served index is never wiped, advanced
+// under another typing, or read half-built, whichever snapshot asks and however a read ends.
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+    use rusqlite::params;
+    use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+    use std::time::Duration;
+
+    const PADDING: usize = 20_000;
+    fn node(db: &Connection, id: &str, kind: &str, text: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO node_versions VALUES(?1,1,'c0',?2,?3,'active',NULL,NULL,NULL,0,'[\"personal\"]')",
+            params![id, kind, text],
+        )?;
+        Ok(())
+    }
+    // `with_ready` under an interrupt after `after` progress callbacks (None: no interrupt).
+    fn interrupted(store: &Store, prompt: &[String], after: Option<usize>) -> Result<Lookup> {
+        store.read(|tx| {
+            let db = tx.sql();
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            if let Some(after) = after {
+                db.progress_handler(8, Some(move || calls.fetch_add(1, Ordering::Relaxed) >= after));
+            }
+            let result = lookup(db, prompt, Instant::now() + Duration::from_secs(60));
+            db.progress_handler(0, None::<fn() -> bool>);
+            result
+        })
+    }
+    fn served(store: &Store) -> (Option<i64>, Option<(Option<i64>, [i64; 3])>) {
+        store.read(|tx| state(tx.sql())).unwrap()
+    }
+
+    // Rows of a type that is not an entity yet sit below an older snapshot's rowids. A newer
+    // snapshot (the type is now an entity) starts the replacement and is interrupted part-way;
+    // the older snapshot then reads and catches up, and the newer one finishes. Nothing the
+    // older snapshot does may skip those rows for the new typing, and the half-built replacement
+    // is never served.
+    #[test]
+    fn an_interrupted_typing_rebuild_is_never_served_or_advanced_by_an_older_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                db.execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
+                for i in 0..20 {
+                    node(db, &format!("p{i}"), "person", &format!("Brisk{i} Otter"))?;
+                }
+                node(db, "boat", "vessel", "Saltmarsh Lark")?;
+                for i in 0..PADDING {
+                    node(db, &format!("pad{i}"), "vessel", &format!("Pad{i} Skiff"))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        build_now(&store);
+        let (typing_before, next) = served(&store);
+        assert!(typing_before.is_some() && next.is_none());
+        let prompt = name_tokens("ask about Saltmarsh Lark today");
+        let rows = |found: Lookup| match found {
+            Lookup::Ready(rows) => Some(rows),
+            _ => None,
+        };
+        // The older snapshot: sees the vessel rows, not yet an entity type.
+        let (pinned, caught, released, finished) = (Barrier::new(2), Barrier::new(2), Barrier::new(2), Barrier::new(2));
+        let (during, after) = std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                store
+                    .read(|tx| {
+                        let db = tx.sql();
+                        db.query_row("SELECT count(*) FROM node_versions", [], |r| r.get::<_, i64>(0))?;
+                        pinned.wait();
+                        caught.wait();
+                        let during = lookup(db, &prompt, Instant::now() + Duration::from_secs(60))?;
+                        released.wait();
+                        finished.wait();
+                        let after = lookup(db, &prompt, Instant::now() + Duration::from_secs(60))?;
+                        Ok((during, after))
+                    })
+                    .unwrap()
+            });
+            pinned.wait();
+            store
+                .write(|tx| {
+                    tx.sql().execute("INSERT INTO memory_types VALUES('vessel','entity',0,'c0')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            // The newer snapshot is interrupted part-way through the replacement.
+            let mut after = 8;
+            let partial = loop {
+                let result = interrupted(&store, &prompt, Some(after));
+                let (held, next) = served(&store);
+                assert_eq!(held, typing_before, "the served index was touched");
+                match result {
+                    Err(_) => {
+                        if let Some((Some(typing), marks)) = next {
+                            if marks[0] > 0 {
+                                assert!(typing > typing_before.unwrap());
+                                break marks;
+                            }
+                        }
+                    }
+                    Ok(found) => panic!("rebuild finished before the interrupt ({after}): {found:?}"),
+                }
+                after *= 2;
+                assert!(after < 1 << 24, "the interrupt never landed part-way");
+            };
+            assert!(partial[0] < PADDING as i64, "{partial:?}");
+            // The half-built replacement is declined, never served: a decline, not a hit lacking the
+            // new type's rows.
+            let declined = store.read(|tx| lookup(tx.sql(), &prompt, Instant::now())).unwrap();
+            assert_eq!(declined, Lookup::Building);
+            assert_eq!(served(&store).1.map(|(_, marks)| marks), Some(partial));
+            caught.wait();
+            released.wait();
+            // The older snapshot has read (and caught up) by now; the replacement is exactly as left.
+            let (held, next) = served(&store);
+            assert_eq!((held, next.map(|next| next.1)), (typing_before, Some(partial)));
+            // The newer snapshot finishes the replacement from its watermarks and swaps it in.
+            let finished_rows = rows(interrupted(&store, &prompt, None).unwrap()).expect("the finished replacement is served");
+            let (held, next) = served(&store);
+            assert!(held > typing_before && next.is_none(), "{held:?} {next:?}");
+            finished.wait();
+            let (during, after) = old.join().unwrap();
+            (during, (after, finished_rows))
+        });
+        // The older snapshot read its own typing: no vessel rows; and after the swap it reads the
+        // newer index as it is (it holds every row that snapshot sees).
+        assert_eq!(rows(during).map(|found| found.len()), Some(0));
+        let (after_old, finished_rows) = after;
+        assert_eq!(finished_rows.len(), 1, "{finished_rows:?}");
+        assert_eq!(rows(after_old).as_ref(), Some(&finished_rows));
+        // The finished replacement equals an index built clean at the newer cut.
+        let fresh = store.read(|tx| rebuilt(tx.sql())).unwrap();
+        assert_eq!(propose(&fresh, &prompt), finished_rows);
+    }
+
+    // A source's watermark moves over every rowid span it has read, even one the entity filter
+    // dropped completely: an interrupted catch-up never walks a filtered-out tail twice.
+    #[test]
+    fn a_filtered_out_span_is_passed_once_however_often_the_read_is_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                db.execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Fixture','2026-01-01T00:00:00Z')", [])?;
+                for i in 0..PADDING {
+                    node(db, &format!("pad{i}"), "knowledge", &format!("Ordinary note {i}"))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut index = NameIndex::default();
+        let mut after = 8;
+        let passed = loop {
+            let result = store
+                .read(|tx| {
+                    let db = tx.sql();
+                    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+                    db.progress_handler(8, Some(move || calls.fetch_add(1, Ordering::Relaxed) >= after));
+                    let result = index.catch_up(db, None);
+                    db.progress_handler(0, None::<fn() -> bool>);
+                    Ok(result.is_err())
+                })
+                .unwrap();
+            if result && index.marks[0] >= BATCH {
+                break index.marks[0];
+            }
+            assert!(result, "the read finished without an interrupt after the first span");
+            after *= 2;
+        };
+        assert_eq!(passed % BATCH, 0, "an interrupted span moved the watermark of a source that emitted no row");
+        // Resumed to the end: nothing indexed, every span passed.
+        store.read(|tx| index.catch_up(tx.sql(), None)).unwrap();
+        assert_eq!(index.marks[0], store.read(|tx| Ok(tx.sql().query_row("SELECT max(rowid) FROM node_versions", [], |r| r.get::<_, i64>(0))?)).unwrap());
+        assert!(index.by_first.is_empty() && index.by_token.is_empty());
+        // A stop between spans ends the read without an error; a later read resumes.
+        let mut stopped = NameIndex::default();
+        assert!(!store.read(|tx| stopped.catch_up(tx.sql(), Some(Instant::now()))).unwrap());
+        assert!(store.read(|tx| stopped.catch_up(tx.sql(), None)).unwrap());
     }
 }

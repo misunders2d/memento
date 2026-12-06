@@ -451,16 +451,17 @@ pub fn name_tokens(text: &str) -> Vec<String> {
     }
     result
 }
-/// Name tokens for ambiguity checks, which must not miss a confusable spelling: the text is
-/// composed (NFC, so a decomposed accent stays inside its word), split and lowercased as
-/// [`name_tokens`] does, and every token then loses its combining marks (`Arlén` and `Arle\u{301}n`
-/// both give `arlen`). Never an identity or a stored alias; only collision evidence.
+/// Name tokens for ambiguity checks, which must not miss a confusable spelling. The text is
+/// case-folded ([`casefold`]: `Straße`/`STRASSE`, final `ς`/`σ`), decomposed, and every combining
+/// mark dropped *before* the split: a mark with no precomposed letter (`Ива\u{301}н`) is not a word
+/// character and would otherwise cut its word in two. The result is split and lowercased as
+/// [`name_tokens`] does (`Arlén`, `Arle\u{301}n` and `ARLEN` all give `arlen`). Never an
+/// identity or a stored alias; only collision evidence.
 pub fn collision_tokens(text: &str) -> Vec<String> {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
-    name_tokens(&text.nfc().collect::<String>())
-        .into_iter()
-        .map(|token| token.nfd().filter(|c| !is_combining_mark(*c)).collect())
-        .collect()
+    // Folded twice: a fold can land on a character the table folds again (`ẞ` -> `ß` -> `ss`).
+    let folded = casefold(&casefold(text));
+    name_tokens(&folded.nfd().filter(|c| !is_combining_mark(*c)).collect::<String>())
 }
 /// Exact token-window containment of a whole name; never similarity.
 pub fn name_contained(name: &str, text: &[String]) -> bool {
