@@ -992,3 +992,47 @@ def test_full_request_after_the_early_pass_keeps_its_own_service_deadline(client
     assert 'error' not in late and 'incomplete' not in late, late
     assert late['shown'] == (['invoice'] if early_outcome == 'offer' else ['orla', 'invoice'])
     assert client.calls == ['long paste', 'long paste'] and client.maximum == 1
+
+
+# A narrow given-name ask (`Who is Arlen?`): the service answers its early pass with one labelled
+# first-name row. A fake service stands in for it here (no model, no native harness); the real
+# detached worker, `bridge.automatic` and `bridge.recall_ready` run unchanged.
+ARLEN = {'id': 'arlen', 'version': 1, 'category': 'entity_context', 'match': 'partial_entity_name',
+         'text': 'First-name match "arlen" (not a stored alias or merge): Arlen Hart [person; professional] '
+                 'Connections: works_in Hawthorn Weave [organization; edge z-works].'}
+
+
+def test_identity_ask_early_row_is_offered_at_handover_labelled_partial_and_not_repeated(client, monkeypatch):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .8)
+    monkeypatch.setattr(bridge, 'EARLY_MARGIN', .2)
+    gate = threading.Event()
+    client.gates.append(gate)
+    client.routes[('Who is Arlen?', 'early')] = None, early_reply(ARLEN)
+    client.routes['Who is Arlen?'] = gate, {'memories': [ARLEN, INVOICE]}
+    started = time.monotonic()
+    offered = bridge.automatic(client.spool, 'identity', 'Who is Arlen?', harness='pi', turn='t1')
+    # The complete result was still in flight at the end of the foreground wait: the early row
+    # is handed over once, labelled partial; nothing claims it is complete.
+    assert .55 <= time.monotonic() - started < 1.5
+    assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['arlen']
+    assert 'Recall partial (semantic_pending)' in offered['context']
+    assert 'Arlen Hart [person; professional]' in offered['context'] and 'First-name match' in offered['context']
+    gate.set()
+    client.children[0].wait(timeout=2)
+    late = bridge.recall_ready(client.spool, 'identity', 't1', token=offered['recall_token'], harness='pi')
+    assert late['shown'] == ['invoice'] and 'incomplete' not in late
+    assert '[memory:arlen]' not in late['context']
+    assert client.calls == ['Who is Arlen?', 'Who is Arlen?'] and client.early_calls == ['Who is Arlen?']
+
+
+def test_identity_ask_full_result_that_lands_inside_the_wait_is_delivered_instead_of_the_early_row(client, monkeypatch):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', 1.5)
+    monkeypatch.setattr(bridge, 'EARLY_MARGIN', .25)
+    client.routes[('Arlen', 'early')] = None, early_reply(ARLEN)
+    client.routes['Arlen'] = None, {'memories': [ARLEN, INVOICE]}
+    started = time.monotonic()
+    offered = bridge.automatic(client.spool, 'identity-full', 'Arlen', harness='pi', turn='t1')
+    assert time.monotonic() - started < 1.2  # The full result, not the handover time.
+    assert offered['shown'] == ['arlen', 'invoice'] and not offered.get('pending')
+    assert 'incomplete' not in offered and 'Recall partial' not in offered['context']
+    assert 'early_shown' not in bridge.recall_state(client.spool, 'identity-full')

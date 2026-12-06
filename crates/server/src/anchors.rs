@@ -1,5 +1,6 @@
 //! Literal name context; partial-name relevance never establishes identity.
 mod connections;
+mod first_name;
 use crate::records::{self, merge, one, rows};
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, legacy_only, visible_sql};
 use memento_core::{Error, Result};
@@ -250,6 +251,10 @@ pub fn legacy(
     out.threshold = threshold;
     Ok(out)
 }
+/// The one current person a narrow identity ask (`Who is Arlen?`, bare `Arlen`) names by given
+/// name alone, labelled a first-name match, or `None` whenever anything else could answer to the
+/// word (see `first_name`).
+pub use first_name::{identity as first_name_identity, place as place_first_name};
 /// The provisional offer uses only the current exact-name contexts from the
 /// existing whole-prompt index. The full request still ranks every route.
 pub fn early_context(
@@ -527,6 +532,20 @@ fn visible_node() -> String {
         visible_sql("n.id")
     )
 }
+/// The current, visible, in-scope, unmerged and unforgotten entity rows among the proposed node
+/// version rowids (a JSON array), light columns only.
+fn live_nodes(db: &Connection, rowids: &str, scope: Option<&str>) -> Result<Vec<Value>> {
+    let visible = visible_node();
+    rows(
+        db,
+        &format!(
+            "SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,NULL AS alias,'durable' AS tier,\
+            (SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count \
+            FROM node_versions n WHERE n.rowid IN (SELECT value FROM json_each(?1)) AND {visible} ORDER BY n.id"
+        ),
+        params![rowids, scope],
+    )
+}
 /// Re-reads every proposed row on this cut under the live rules; containment is checked
 /// on the live spelling.
 fn resolve(
@@ -545,12 +564,7 @@ fn resolve(
         )?)
     };
     // One live read per source over every proposed row; containment re-checked on live text.
-    let current_nodes = format!(
-        "SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,NULL AS alias,'durable' AS tier,\
-        (SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count \
-        FROM node_versions n WHERE n.rowid IN (SELECT value FROM json_each(?1)) AND {visible} ORDER BY n.id"
-    );
-    for row in rows(db, &current_nodes, params![ids(Kind::Node)?, scope])? {
+    for row in live_nodes(db, &ids(Kind::Node)?, scope)? {
         let id = row["id"].as_str().unwrap().to_owned();
         if contained(row["text"].as_str().unwrap_or(""), request) {
             found.entry(id).or_insert(row);
@@ -2538,6 +2552,67 @@ mod name_anchor_scale {
                 tokens(&prompt).len(), ids, main
             );
         }
+    }
+    // `Who is Arlen?` on the J2 scale store plus a given name that 150 notes mention: what the
+    // early offer costs next to the partial-name lookup the full request ran for it (its rarity
+    // scan counts the whole eligible population).
+    // cargo test --release -p memento-server --lib -- first_name_identity_scale --ignored --nocapture
+    #[test]
+    #[ignore = "scale measurement; run explicitly in a release build"]
+    fn first_name_identity_scale_latency() {
+        use crate::{RecallRequest, recall_timings::RecallTimings, retrieval::Retrieval};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let (nodes, mentions) = (120_000, 150);
+        build(&store, nodes, 30_000);
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                let mut node = db.prepare("INSERT INTO node_versions VALUES(?1,1,'c0',?2,?3,'active',NULL,NULL,NULL,0,'[\"personal\"]')")?;
+                let mut edge = db.prepare("INSERT INTO edge_versions VALUES(?1,1,'c0',?2,?3,?4,'active')")?;
+                for (id, kind, name) in [("f-arlen", "person", "Arlen Hart"), ("f-org", "organization", "Hawthorn Weave"), ("f-kin", "person", "Mira Hart")] {
+                    node.execute(params![id, kind, name])?;
+                    db.execute("INSERT INTO graph_evidence VALUES(?1,1,'e0',0,1,'q')", [id])?;
+                }
+                edge.execute(params!["f-works", "f-arlen", "works_in", "f-org"])?;
+                edge.execute(params!["f-kin-edge", "f-arlen", "sibling_of", "f-kin"])?;
+                for n in 0..mentions {
+                    let id = format!("f-note-{n:04}");
+                    node.execute(params![id, "knowledge", format!("Arlen test note {n} about the pilot run")])?;
+                    edge.execute(params![format!("f-mention-{n:04}"), id, "mentions", "f-arlen"])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        crate::name_index::build_now(&store);
+        let request = RecallRequest { query: "Who is Arlen?".into(), limit: 6, automatic: true, early: true, ..Default::default() };
+        let (mut early_best, mut rows) = (Duration::MAX, None);
+        for _ in 0..3 {
+            let at = Instant::now();
+            rows = Retrieval::early_names(&store, &request, Instant::now() + Duration::from_secs(3), &RecallTimings::default()).unwrap();
+            early_best = early_best.min(at.elapsed());
+        }
+        let rows = rows.expect("early identity offer");
+        eprintln!("early offer for 'Who is Arlen?' on {nodes} names: {} row(s), best of 3 {early_best:?}, connections {}", rows.len(), rows[0]["connections"].as_array().unwrap().len());
+        let mut vector = [0f32; 768];
+        vector[0] = 1.;
+        // The partial route the full request took (rarity probes; the population count past df 16).
+        let (partial_best, partial) = store
+            .read(|tx| {
+                let db = tx.sql();
+                let mut best = Duration::MAX;
+                let mut kept = 0;
+                for _ in 0..3 {
+                    let mut out = Vec::new();
+                    let at = Instant::now();
+                    add_partials(db, "Who is Arlen?", &vector, None, -1.0, &[], &mut out, 6, None, true)?;
+                    best = best.min(at.elapsed());
+                    kept = out.len();
+                }
+                Ok((best, kept))
+            })
+            .unwrap();
+        eprintln!("partial-name route for the same ask: best of 3 {partial_best:?}, rows kept {partial} (the keyed vector the route needs is not in this fixture, so its cosine and placement steps are not timed)");
     }
     #[test]
     #[ignore = "scale measurement; run explicitly in a release build"]

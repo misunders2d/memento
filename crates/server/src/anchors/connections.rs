@@ -181,7 +181,7 @@ pub(super) fn append(
     Ok(())
 }
 
-fn query_filler(term: &str) -> bool {
+pub(super) fn query_filler(term: &str) -> bool {
     matches!(
         term,
         "a" | "about"

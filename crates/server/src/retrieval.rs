@@ -771,18 +771,30 @@ impl Retrieval {
         timings.absorb_notes(false);
         if period.is_none() {
             let before = emit.output.len();
-            anchors::add_partials(
-                db,
-                &request.query,
-                vector,
-                scope,
-                TEXT_FLOOR,
-                &emit.facts,
-                &mut emit.output,
-                limit,
-                threshold,
-                request.automatic,
-            )?;
+            // A narrow given-name ask the one current person answers needs no partial-name
+            // lookup (its rarity scan counts the whole population): the same row the early
+            // pass offers. Anything else about the word takes the partial route as before.
+            let now = Instant::now();
+            let identity = match request.automatic {
+                true => anchors::first_name_identity(db, &request.query, scope, now + deadline.saturating_duration_since(now) / 2)?,
+                false => None,
+            };
+            if let Some(row) = identity {
+                anchors::place_first_name(&mut emit.output, row, limit);
+            } else {
+                anchors::add_partials(
+                    db,
+                    &request.query,
+                    vector,
+                    scope,
+                    TEXT_FLOOR,
+                    &emit.facts,
+                    &mut emit.output,
+                    limit,
+                    threshold,
+                    request.automatic,
+                )?;
+            }
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
             // Placement writes `output` directly; the emitter's id set follows it (review B F1)
             // so no later stage can deliver a placed partial entity a second time.
@@ -1967,6 +1979,11 @@ impl Retrieval {
                 request.limit,
                 names_deadline,
             )?;
+            // A narrow given-name ask (`Who is Arlen?`) names no whole name; the one current
+            // person who goes by that first name answers it, or nobody does.
+            if rows.is_empty() && request.limit > 0 {
+                rows.extend(anchors::first_name_identity(tx.sql(), &request.query, request.scope.as_deref(), names_deadline)?);
+            }
             // Same parked-candidate policy as the full request's final rows.
             cap_parked(tx.sql(), &mut rows, None, request.limit)?;
             rows.retain(has_recorded_connection);
@@ -2463,6 +2480,7 @@ mod tests {
     include!("replica_tests.rs");
     include!("review_b_tests.rs");
     include!("connected_recall_tests.rs");
+    include!("first_name_recall_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

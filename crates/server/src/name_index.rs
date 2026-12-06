@@ -46,6 +46,8 @@ const TABLES: [&str; 3] = ["node_versions", "alias_fts", "candidates"];
 // Tripwire (J2 reuse decision): past either bound the in-memory cache gives way to a
 // writer-maintained SQLite phrase table.
 const BYTES_BUDGET: usize = 256 << 20;
+// Widest first-token bucket a given-name lookup reads (every version of every name).
+const FIRST_TOKEN_ROWS: usize = 256;
 const BUILD_BUDGET_MS: u128 = 3_000;
 
 #[derive(Default, Debug, PartialEq)]
@@ -136,6 +138,20 @@ impl NameIndex {
         found.sort();
         Ok(found)
     }
+    /// Source rows whose spelling starts with `token`, any length. `None` past
+    /// `FIRST_TOKEN_ROWS` rows: a first token that wide is not one person's given name.
+    fn first_token(&self, token: &str) -> Option<Vec<(Kind, i64)>> {
+        let rows = self
+            .by_first
+            .get(token)
+            .map(|names| names.values().flatten().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (rows.len() <= FIRST_TOKEN_ROWS).then(|| {
+            let mut rows = rows;
+            rows.sort();
+            rows
+        })
+    }
     /// Indexed rows (R) and an estimate of the heap they hold: map entries, token
     /// strings and postings.
     fn size(&self) -> (usize, usize) {
@@ -210,6 +226,28 @@ impl Lookup {
 /// does not find them. The index lock is waited for only until `until`, and the token
 /// match stops there too; catch-up SQL is bounded by the caller's progress handler.
 pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Lookup> {
+    Ok(match with_ready(db, until, |index| index.lookup(prompt, until))? {
+        Ok(found) => Lookup::Ready(found),
+        Err(state) => state,
+    })
+}
+/// The source rows whose spelling starts with `token`, read at the caller's cut under the
+/// same lock, building and busy rules as [`lookup`]. Ready with no rows means no such name,
+/// or a first token too wide to be one (see `FIRST_TOKEN_ROWS`). A proposal only: the caller
+/// re-reads every row live.
+pub fn first_token(db: &Connection, token: &str, until: Instant) -> Result<Lookup> {
+    Ok(match with_ready(db, until, |index| Ok(index.first_token(token).unwrap_or_default()))? {
+        Ok(found) => Lookup::Ready(found),
+        Err(state) => state,
+    })
+}
+// Runs `read` on this database's ready index after catching it up to the caller's cut;
+// `Err(Building | Busy)` when it cannot, never building one itself.
+fn with_ready<T>(
+    db: &Connection,
+    until: Instant,
+    read: impl FnOnce(&NameIndex) -> Result<T>,
+) -> Result<std::result::Result<T, Lookup>> {
     let uuid = uuid(db)?;
     let mut indexes = loop {
         match INDEXES.try_lock() {
@@ -220,15 +258,14 @@ pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Look
             Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(Lookup::Busy),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Err(Lookup::Busy)),
         }
     };
     let Some(Slot::Ready(index)) = indexes.get_mut(&uuid) else {
-        return Ok(Lookup::Building);
+        return Ok(Err(Lookup::Building));
     };
     index.catch_up(db)?;
-    let found = index.lookup(prompt, until)?;
-    Ok(Lookup::Ready(found))
+    Ok(Ok(read(index)?))
 }
 /// Registers this database's index as building. Called synchronously at service start,
 /// before any request is served, so a request never finds an unregistered slot to build.
