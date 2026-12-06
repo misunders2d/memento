@@ -153,43 +153,64 @@ fn resolve_identity(
         .into_iter()
         .filter(|row| spells(row["text"].as_str().unwrap_or("")))
         .collect::<Vec<_>>();
-    let [person] = entities.as_slice() else { return Ok(None) };
-    let id = person["id"].as_str().unwrap_or("");
-    // Reviewed aliases: each resolved to its canonical live identity; the person's own alias
-    // is not a rival and any other identity, however many aliases it has, is.
-    let aliases = rows(
-        db,
-        &format!(
-            "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id AS target,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts.rowid IN (SELECT value FROM json_each(?1)) AND {}",
-            visible_node()
-        ),
-        params![rowids(&proposed, Kind::Alias), scope],
-    )?;
-    let rivals = aliases
-        .iter()
-        .filter(|row| spells(row["alias"].as_str().unwrap_or("")))
-        .filter_map(|row| row["target"].as_str())
-        .filter(|target| *target != id)
-        .collect::<BTreeSet<_>>();
-    if !rivals.is_empty() {
-        return Ok(None);
-    }
-    // Pending or parked entity candidates in this scope: identities not yet decided.
-    let candidates = rows(
-        db,
-        &format!(
-            "SELECT c.text AS text FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2))"
-        ),
-        params![rowids(&proposed, Kind::Candidate), scope],
-    )?;
-    if candidates.iter().any(|row| spells(row["text"].as_str().unwrap_or(""))) {
-        return Ok(None);
+    let head = |row: &Value| tokens(name_head(row["text"].as_str().unwrap_or("")));
+    let starts_with_name = |row: &Value| {
+        row["type"] == "person" && head(row).first() == Some(&ask.word)
+    };
+    let (person, ambiguous) = match entities.as_slice() {
+        [person] => (person, false),
+        _ if early => {
+            // A surname or gloss can make the name ambiguous. Offer the named
+            // person's own evidence only when the first-name pair is bounded.
+            let mut named = entities.iter().filter(|row| starts_with_name(row));
+            let (Some(a), Some(b), None) = (named.next(), named.next(), named.next()) else {
+                return Ok(None);
+            };
+            match (head(a).len() == 1, head(b).len() == 1) {
+                (true, false) => (b, true),
+                (false, true) => (a, true),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    if !ambiguous {
+        // Reviewed aliases: each resolved to its canonical live identity; the person's own alias
+        // is not a rival and any other identity, however many aliases it has, is.
+        let aliases = rows(
+            db,
+            &format!(
+                "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id AS target,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts.rowid IN (SELECT value FROM json_each(?1)) AND {}",
+                visible_node()
+            ),
+            params![rowids(&proposed, Kind::Alias), scope],
+        )?;
+        let rivals = aliases
+            .iter()
+            .filter(|row| spells(row["alias"].as_str().unwrap_or("")))
+            .filter_map(|row| row["target"].as_str())
+            .filter(|target| !entities.iter().any(|row| row["id"].as_str() == Some(*target)))
+            .collect::<BTreeSet<_>>();
+        if !rivals.is_empty() {
+            return Ok(None);
+        }
+        // Pending or parked entity candidates in this scope: identities not yet decided.
+        let candidates = rows(
+            db,
+            &format!(
+                "SELECT c.text AS text FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2))"
+            ),
+            params![rowids(&proposed, Kind::Candidate), scope],
+        )?;
+        if candidates.iter().any(|row| spells(row["text"].as_str().unwrap_or(""))) {
+            return Ok(None);
+        }
     }
     // Explicit questions can use the exact one-word name in the early offer.
     // The full search has its own exact-name ranking and uses this probe for partial names.
-    let head = tokens(name_head(person["text"].as_str().unwrap_or("")));
-    let exact = head.len() == 1;
-    if person["type"] != "person" || (exact && !early) || head.first() != Some(&ask.word) {
+    let name = head(person);
+    let exact = name.len() == 1;
+    if !starts_with_name(person) || (exact && !early) {
         return Ok(None);
     }
     if db.query_row(
@@ -227,7 +248,16 @@ fn resolve_identity(
         return Err(error);
     }
     row["score"] = Value::Null;
-    if !exact {
+    if ambiguous {
+        let Some((id, evidence)) = linked_identity_fact(&row, &name) else { return Ok(None) };
+        row["text"] = json!(format!(
+            "Possible match for \"{}\". Separate stored entries share this name. \
+             [memory:{id}] {evidence} {}",
+            ask.word,
+            row["text"].as_str().unwrap_or("")
+        ));
+        row["match"] = json!("partial_entity_name");
+    } else if !exact {
         row["match"] = json!("partial_entity_name");
         row["text"] = json!(format!(
             "{LABEL} \"{}\" (not a stored alias or merge): {}",
@@ -236,6 +266,38 @@ fn resolve_identity(
         ));
     }
     Ok(Some(FirstName { row, explicit: ask.explicit }))
+}
+
+// A linked fact can distinguish a longer name from a separate one-word entry.
+// Only use a complete first sentence whose subject is the longer name.
+fn linked_identity_fact<'a>(row: &'a Value, name: &[String]) -> Option<(&'a str, &'a str)> {
+    row["connections"].as_array()?.iter().find_map(|connection| {
+        if connection["basis"] != "edge" || connection["direction"] != "in"
+            || connection["type"] != "knowledge"
+        {
+            return None;
+        }
+        let text = connection["text"].as_str()?;
+        let assertion = text
+            .strip_prefix("Source ")
+            .and_then(|rest| rest.split_once(": "))
+            .map_or(text, |(_, body)| body);
+        let end = if let Some((sentence, _)) = assertion.split_once(". ") {
+            sentence.len() + 1
+        } else if assertion.ends_with('.') {
+            assertion.len()
+        } else {
+            return None;
+        };
+        let sentence = &assertion[..end];
+        if sentence.len() > 200
+            || !memento_ann::eligibility::automatic_content(sentence)
+            || !tokens(sentence).starts_with(name)
+        {
+            return None;
+        }
+        Some((connection["id"].as_str()?, sentence))
+    })
 }
 
 /// The full request's placement of the identity row, true when the row is now delivered. `facts`

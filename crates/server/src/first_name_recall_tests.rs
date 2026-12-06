@@ -150,6 +150,40 @@ fn the_early_offer_handles_a_single_word_name_inside_a_longer_prompt() {
 }
 
 #[test]
+fn the_early_offer_cites_a_role_for_one_of_two_separate_name_matches() {
+    let mut a = arlen();
+    let short = a.f.add("Arlen", "person", NAME_DATE, 0.9, 0.9, "professional");
+    a.f.add("Mira Stone — worked with Arlen", "person", NAME_DATE, 0.9, 0.9, "professional");
+    let text = "Arlen Hart's professional contact record lists them as Director of Operations at Hawthorn Weave.";
+    let role = a.f.add(text, "knowledge", NAME_DATE, 0.8, 0.0, "professional");
+    a.f.store.write(|tx| {
+        connected_fixture_edge(tx.sql(), "role-mention", &role, "mentions", &a.person)
+    }).unwrap();
+    let prompt = "Let's test again. Who is Arlen? Don't use explicit recall";
+    let request = early_request(prompt, Some("professional"));
+    let rows = early_rows(&a.f, &request).0.expect("a cited, ambiguous result");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], a.person.as_str());
+    let offer = rows[0]["text"].as_str().unwrap();
+    assert!(offer.starts_with("Possible match"));
+    assert!(offer.contains("Separate stored entries"));
+    assert!(offer.contains(&format!("[memory:{role}] {text}")));
+    assert!(offer.contains("works_in Hawthorn Weave"));
+    assert!(offer.len() < 1000);
+
+    // No role borrowed from the other identity or from a retired link.
+    a.f.store.write(|tx| {
+        tx.sql().execute(
+            "INSERT INTO edge_versions SELECT id,2,commit_id,src,rel,dst,'forgotten'
+             FROM edge_versions WHERE id='role-mention'",
+            [],
+        )?;
+        connected_fixture_edge(tx.sql(), "short-mention", &role, "mentions", &short)
+    }).unwrap();
+    assert!(early_rows(&a.f, &request).0.is_none());
+}
+
+#[test]
 fn only_a_narrow_identity_ask_takes_the_first_name_path() {
     let a = arlen();
     for prompt in [
