@@ -89,19 +89,32 @@ fn early_question(query: &str) -> Option<&str> {
     if ask_is_explicit(query) == Some(true) {
         return Some(query);
     }
-    // Embedded questions must be separate sentences, outside quoted text or code.
-    if query.contains(['"', '`', '“', '”', '«', '»']) {
-        return None;
+    // Only recognize standalone sentences outside quoted text and code.
+    // Quoted text in a separate sentence (such as a sender header) does not
+    // suppress a later, unquoted question.
+    let mut closing = None;
+    let mut question = None;
+    for sentence in query.split_inclusive(['.', '?', '!', '\n']).map(str::trim) {
+        let mut quoted = closing.is_some();
+        for mark in sentence.chars().filter(|mark| matches!(mark, '"' | '`' | '“' | '”' | '«' | '»')) {
+            quoted = true;
+            closing = match closing {
+                Some(end) if end == mark => None,
+                Some(end) => Some(end),
+                None => Some(match mark {
+                    '“' => '”',
+                    '«' => '»',
+                    end => end,
+                }),
+            };
+        }
+        if !quoted && sentence.ends_with('?') && ask_is_explicit(sentence) == Some(true) {
+            if question.replace(sentence).is_some() {
+                return None;
+            }
+        }
     }
-    let mut questions = query
-        .split_inclusive(['.', '?', '!', '\n'])
-        .map(str::trim)
-        .filter(|sentence| sentence.ends_with('?') && ask_is_explicit(sentence) == Some(true));
-    let question = questions.next()?;
-    if questions.next().is_some() {
-        return None;
-    }
-    Some(question)
+    question
 }
 
 /// Rowids of one source kind among the proposed rows, as the JSON array the live reads take.
@@ -252,9 +265,8 @@ fn resolve_identity(
         let Some((id, evidence)) = linked_identity_fact(&row, &name) else { return Ok(None) };
         row["text"] = json!(format!(
             "Possible match for \"{}\". Separate stored entries share this name. \
-             [memory:{id}] {evidence} {}",
-            ask.word,
-            row["text"].as_str().unwrap_or("")
+             [memory:{id}] {evidence}",
+            ask.word
         ));
         row["match"] = json!("partial_entity_name");
     } else if !exact {

@@ -160,16 +160,23 @@ fn the_early_offer_cites_a_role_for_one_of_two_separate_name_matches() {
         connected_fixture_edge(tx.sql(), "role-mention", &role, "mentions", &a.person)
     }).unwrap();
     let prompt = "Let's test again. Who is Arlen? Don't use explicit recall";
-    let request = early_request(prompt, Some("professional"));
-    let rows = early_rows(&a.f, &request).0.expect("a cited, ambiguous result");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["id"], a.person.as_str());
-    let offer = rows[0]["text"].as_str().unwrap();
-    assert!(offer.starts_with("Possible match"));
-    assert!(offer.contains("Separate stored entries"));
-    assert!(offer.contains(&format!("[memory:{role}] {text}")));
-    assert!(offer.contains("works_in Hawthorn Weave"));
-    assert!(offer.len() < 1000);
+    let delegated = format!(
+        "[T3 Code: the agent in T3 thread \"fixture\" sent this message, not the user.]\n\n{prompt}"
+    );
+    for query in [prompt, &delegated] {
+        let request = early_request(query, Some("professional"));
+        let rows = early_rows(&a.f, &request).0.expect("a cited, ambiguous result");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], a.person.as_str());
+        let offer = rows[0]["text"].as_str().unwrap();
+        assert!(offer.starts_with("Possible match"));
+        assert!(offer.contains("Separate stored entries"));
+        assert!(offer.contains(&format!("[memory:{role}] {text}")));
+        assert!(rows[0]["connections"].as_array().unwrap().iter().any(|c| {
+            c["relation"] == "works_in" && c["text"] == "Hawthorn Weave"
+        }));
+        assert!(offer.len() < 300);
+    }
 
     // No role borrowed from the other identity or from a retired link.
     a.f.store.write(|tx| {
@@ -180,6 +187,7 @@ fn the_early_offer_cites_a_role_for_one_of_two_separate_name_matches() {
         )?;
         connected_fixture_edge(tx.sql(), "short-mention", &role, "mentions", &short)
     }).unwrap();
+    let request = early_request(prompt, Some("professional"));
     assert!(early_rows(&a.f, &request).0.is_none());
 }
 
