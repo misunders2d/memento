@@ -156,9 +156,15 @@ fn the_early_offer_cites_a_role_for_one_of_two_separate_name_matches() {
     a.f.add("Mira Stone — worked with Arlen", "person", NAME_DATE, 0.9, 0.9, "professional");
     let text = "Arlen Hart's professional contact record lists them as Director of Operations at Hawthorn Weave.";
     let role = a.f.add(text, "knowledge", NAME_DATE, 0.8, 0.0, "professional");
+    let tool = a.f.add("T3 Code", "tool", NAME_DATE, 0.8, 0.0, "professional");
     a.f.store.write(|tx| {
-        connected_fixture_edge(tx.sql(), "role-mention", &role, "mentions", &a.person)
+        connected_fixture_edge(tx.sql(), "role-mention", &role, "mentions", &a.person)?;
+        connected_fixture_edge(tx.sql(), "t3-connection", &tool, "related_to", &a.org)
     }).unwrap();
+    let header_match = early_rows(
+        &a.f, &early_request("What is T3 Code?", Some("professional")),
+    ).0.unwrap();
+    assert_eq!(header_match[0]["id"], tool.as_str());
     let prompt = "Let's test again. Who is Arlen? Don't use explicit recall";
     let delegated = format!(
         "[T3 Code: the agent in T3 thread \"fixture\" sent this message, not the user.]\n\n{prompt}"

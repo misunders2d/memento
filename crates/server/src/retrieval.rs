@@ -1996,10 +1996,21 @@ impl Retrieval {
         }
         let at = Instant::now();
         let names_deadline = early_deadline.min(at + EARLY_NAMES_DEADLINE);
+        // T3 adds sender attribution to agent-authored prompts. Leave it in the
+        // captured prompt and full search, but it cannot name an early match.
+        let raw = request.query.as_str();
+        let query = raw
+            .split_once("\n\n")
+            .filter(|(header, _)| {
+                !header.contains('\n')
+                    && header.starts_with("[T3 Code: the agent in T3 thread ")
+                    && header.ends_with(" sent this message, not the user.]")
+            })
+            .map_or(raw, |(_, body)| body);
         let read = store.read_until(names_deadline, |tx| {
             let mut rows = anchors::early_context(
                 tx.sql(),
-                &request.query,
+                query,
                 request.scope.as_deref(),
                 request.limit,
                 names_deadline,
@@ -2009,7 +2020,7 @@ impl Retrieval {
             // original text and the same full-result priority.
             if rows.is_empty() && request.limit > 0 {
                 rows.extend(anchors::early_identity(
-                    tx.sql(), &request.query, request.scope.as_deref(), names_deadline,
+                    tx.sql(), query, request.scope.as_deref(), names_deadline,
                 )?);
             }
             // Same parked-candidate policy as the full request's final rows.
