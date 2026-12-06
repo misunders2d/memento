@@ -83,6 +83,27 @@ pub fn ask_is_explicit(query: &str) -> Option<bool> {
     given_name(query).map(|ask| ask.explicit)
 }
 
+/// Pick one short identity question for the provisional offer. The full search still
+/// receives the original prompt, including any other requests in it.
+fn early_question(query: &str) -> Option<&str> {
+    if ask_is_explicit(query) == Some(true) {
+        return Some(query);
+    }
+    // Embedded questions must be separate sentences, outside quoted text or code.
+    if query.contains(['"', '`', '“', '”', '«', '»']) {
+        return None;
+    }
+    let mut questions = query
+        .split_inclusive(['.', '?', '!', '\n'])
+        .map(str::trim)
+        .filter(|sentence| sentence.ends_with('?') && ask_is_explicit(sentence) == Some(true));
+    let question = questions.next()?;
+    if questions.next().is_some() {
+        return None;
+    }
+    Some(question)
+}
+
 /// Rowids of one source kind among the proposed rows, as the JSON array the live reads take.
 fn rowids(proposed: &[(crate::name_index::Kind, i64)], kind: crate::name_index::Kind) -> String {
     json!(proposed.iter().filter(|(k, _)| *k == kind).map(|(_, rowid)| *rowid).collect::<Vec<_>>()).to_string()
@@ -91,6 +112,26 @@ fn rowids(proposed: &[(crate::name_index::Kind, i64)], kind: crate::name_index::
 /// The single current person whose given name is the whole ask, as the row the exact-name
 /// route would render for them (labelled a first-name match), or `None`.
 pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instant) -> Result<Option<FirstName>> {
+    resolve_identity(db, query, scope, until, false)
+}
+
+pub fn early_identity(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    until: Instant,
+) -> Result<Option<Value>> {
+    let Some(question) = early_question(query) else { return Ok(None) };
+    Ok(resolve_identity(db, question, scope, until, true)?.map(|found| found.row))
+}
+
+fn resolve_identity(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    until: Instant,
+    early: bool,
+) -> Result<Option<FirstName>> {
     use crate::name_index::Kind;
     let Some(ask) = given_name(query) else { return Ok(None) };
     #[cfg(test)]
@@ -144,10 +185,11 @@ pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instan
     if candidates.iter().any(|row| spells(row["text"].as_str().unwrap_or(""))) {
         return Ok(None);
     }
-    // Who the one bearer is: a person of two or more name words, starting with the word, of a
-    // type that is not sensitive.
+    // Explicit questions can use the exact one-word name in the early offer.
+    // The full search has its own exact-name ranking and uses this probe for partial names.
     let head = tokens(name_head(person["text"].as_str().unwrap_or("")));
-    if person["type"] != "person" || head.len() < 2 || head.first() != Some(&ask.word) {
+    let exact = head.len() == 1;
+    if person["type"] != "person" || (exact && !early) || head.first() != Some(&ask.word) {
         return Ok(None);
     }
     if db.query_row(
@@ -184,13 +226,15 @@ pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instan
     if let Some(error) = expired() {
         return Err(error);
     }
-    row["match"] = json!("partial_entity_name");
     row["score"] = Value::Null;
-    row["text"] = json!(format!(
-        "{LABEL} \"{}\" (not a stored alias or merge): {}",
-        ask.word,
-        row["text"].as_str().unwrap_or("")
-    ));
+    if !exact {
+        row["match"] = json!("partial_entity_name");
+        row["text"] = json!(format!(
+            "{LABEL} \"{}\" (not a stored alias or merge): {}",
+            ask.word,
+            row["text"].as_str().unwrap_or("")
+        ));
+    }
     Ok(Some(FirstName { row, explicit: ask.explicit }))
 }
 

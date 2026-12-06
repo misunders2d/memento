@@ -254,7 +254,10 @@ pub fn legacy(
 /// The one current person a narrow identity ask (`Who is Arlen?`, bare `Arlen`) names by given
 /// name alone, labelled a first-name match, or `None` whenever anything else could answer to the
 /// word (see `first_name`).
-pub use first_name::{ask_is_explicit as first_name_ask, identity as first_name_identity, place as place_first_name};
+pub use first_name::{
+    ask_is_explicit as first_name_ask, early_identity,
+    identity as first_name_identity, place as place_first_name,
+};
 #[cfg(test)]
 pub(crate) use first_name::{PROBES as FIRST_NAME_PROBES, STALL as FIRST_NAME_STALL};
 /// A recorded connection of an entity context row: any but an unconfirmed candidate name match.

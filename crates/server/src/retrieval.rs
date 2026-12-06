@@ -2004,16 +2004,13 @@ impl Retrieval {
                 request.limit,
                 names_deadline,
             )?;
-            // A narrow given-name ask (`Who is Arlen?`) names no whole name; the one current
-            // person who goes by that first name answers it, or nobody does.
-            // Only an explicit identity ask (`Who is Arlen?`) is offered eagerly: a bare word or
-            // topic frame may be ordinary prose or a common word, so it waits for the full request
-            // and never reaches the database or the name index here.
-            if rows.is_empty() && request.limit > 0 && anchors::first_name_ask(&request.query) == Some(true) {
-                rows.extend(
-                    anchors::first_name_identity(tx.sql(), &request.query, request.scope.as_deref(), names_deadline)?
-                        .map(|found| found.row),
-                );
+            // One explicit identity question may be part of a longer prompt. Use only
+            // that sentence for the provisional name match; the full search keeps its
+            // original text and the same full-result priority.
+            if rows.is_empty() && request.limit > 0 {
+                rows.extend(anchors::early_identity(
+                    tx.sql(), &request.query, request.scope.as_deref(), names_deadline,
+                )?);
             }
             // Same parked-candidate policy as the full request's final rows.
             cap_parked(tx.sql(), &mut rows, None, request.limit)?;

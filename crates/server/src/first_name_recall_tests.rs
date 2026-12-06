@@ -21,8 +21,12 @@ fn arlen() -> Arlen {
 // `note_cosine`: how close the prior-test notes are to the (synthetic) query vector; below the
 // recall floor they are not retrieved, so only the name routes can offer the person.
 fn arlen_notes(note_cosine: f32) -> Arlen {
+    arlen_named("Arlen Hart", note_cosine)
+}
+
+fn arlen_named(name: &str, note_cosine: f32) -> Arlen {
     let mut f = Fixture::new();
-    let person = f.add("Arlen Hart", "person", NAME_DATE, 0.5, 0.99, "professional");
+    let person = f.add(name, "person", NAME_DATE, 0.5, 0.99, "professional");
     let org = f.add("Hawthorn Weave", "organization", NAME_DATE, 0.2, 0.7, "professional");
     let sibling = f.add("Mira Hart", "person", NAME_DATE, 0.2, 0.7, "professional");
     let former = f.add("Former Acme", "organization", NAME_DATE, 1., 0.7, "professional");
@@ -118,6 +122,31 @@ fn a_first_name_identity_ask_gets_the_canonical_person_and_current_relationships
             .unwrap_or_else(|| panic!("the full request drops the identity {scope:?}: {full:?}"));
         assert_eq!((&same["text"], &same["connections"]), (&early[0]["text"], &early[0]["connections"]));
     }
+}
+
+#[test]
+fn the_early_offer_handles_a_single_word_name_inside_a_longer_prompt() {
+    let mut a = arlen_named("Arlen", 0.0);
+    let prompt = "Let's test again. Who is Arlen? Don't use explicit recall";
+    for request in ["Who is Arlen?", prompt] {
+        let (early, timings) = early_rows(&a.f, &early_request(request, Some("professional")));
+        let rows = early.expect("the explicit identity question should get an early offer");
+        assert_eq!(rows[0]["id"], a.person.as_str());
+        assert_eq!(rows[0]["match"], "entity_name");
+        assert!(linked_ids(&rows[0]).contains(&a.org.as_str()));
+        assert_eq!(timings.status(), "semantic_pending");
+    }
+    for request in [
+        "Arlen",
+        "Tell me about Arlen",
+        "Who is Arlen and what did he decide?",
+        "Who is Arlen? Who is Mira?",
+        "I pasted \"Who is Arlen?\" as an example.",
+    ] {
+        assert!(early_rows(&a.f, &early_request(request, Some("professional"))).0.is_none(), "{request}");
+    }
+    a.f.add("Arlen Labs", "organization", NAME_DATE, 0.5, 0.9, "professional");
+    assert!(early_rows(&a.f, &early_request(prompt, Some("professional"))).0.is_none());
 }
 
 #[test]
