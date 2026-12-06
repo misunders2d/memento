@@ -345,6 +345,85 @@ def test_failed_recall_does_not_consume_or_replay_update_notice(tmp_path, monkey
     spool.close()
 
 
+@pytest.mark.parametrize('learn_from', ['capture', 'recall_error', 'rollback'])
+def test_capture_or_recall_error_header_can_nudge_once_without_new_requests(tmp_path, monkeypatch, learn_from):
+    installed, offered = 'a' * 64, 'b' * 64
+    monkeypatch.setattr(bridge, 'CLIENT_REVISION', installed)
+    # Run the real worker inline so its completed 503 is deterministic at the hook boundary.
+    monkeypatch.setattr(bridge, 'kick_recall', lambda spool, conversation, owner:
+                        bridge.recall_worker(spool.config_path, spool.config, conversation, owner))
+    capture_revision = offered
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            calls.append(self.path)
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(201)
+            self.send_header('X-Memento-Client-Revision', capture_revision)
+            self.end_headers()
+            self.wfile.write(b'{"id":"synthetic"}')
+
+        def do_GET(self):
+            calls.append(self.path.split('?')[0])
+            self.send_response(503)
+            if learn_from == 'recall_error':
+                self.send_header('X-Memento-Client-Revision', offered)
+            self.end_headers()
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+        thread.start()
+        spool = spool_at(tmp_path, url=f'http://127.0.0.1:{server.server_port}')
+        try:
+            if learn_from != 'recall_error':
+                spool.queue('/episodes', {'event_id': 'capture'})
+                spool.commit()
+                assert bridge.upload(spool.config_path, spool.config)['pending'] == 0
+            if learn_from == 'rollback':
+                capture_revision = installed
+                spool.queue('/episodes', {'event_id': 'after-rollback'})
+                spool.commit()
+                assert bridge.upload(spool.config_path, spool.config)['pending'] == 0
+            first = bridge.automatic(spool, 'session', 'first prompt', notice_in_context=True)
+            assert first['error'] == 'recall_unavailable' and not first['context']
+            if learn_from == 'rollback':
+                assert 'update_notice' not in first
+            else:
+                assert 'memento agent update claude --config' in first['update_notice']
+            second = bridge.automatic(spool, 'other session', 'second prompt', notice_in_context=True)
+            assert 'update_notice' not in second
+            count = {'capture': 1, 'recall_error': 0, 'rollback': 2}[learn_from]
+            assert calls == ['/episodes'] * count + ['/recall'] * 4
+        finally:
+            spool.close()
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def test_pending_client_notice_defers_when_spool_writer_is_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, 'CLIENT_REVISION', 'a' * 64)
+    spool = spool_at(tmp_path)
+    writer = sqlite3.connect(spool.path)
+    try:
+        bridge.observe_client_revision(spool, 'b' * 64)
+        spool.commit()
+        writer.execute('BEGIN IMMEDIATE')
+        started = time.monotonic()
+        assert bridge.client_update_notice(spool, None) == ''
+        assert time.monotonic() - started < 1
+        assert not spool.db.in_transaction
+        assert spool.db.execute('PRAGMA busy_timeout').fetchone()[0] == 3000
+        writer.rollback()
+        assert 'memento agent update claude' in bridge.client_update_notice(spool, None)
+    finally:
+        writer.close()
+        spool.close()
+
+
 def test_client_notice_claim_is_atomic_across_native_sessions(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     spool = spool_at(tmp_path)

@@ -29,7 +29,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -573,7 +573,16 @@ async fn admission(State(state): State<AppState>, request: Request, next: Next) 
     if untrusted {
         return deny(StatusCode::FORBIDDEN);
     }
-    next.run(request).await
+    let recall = request.method() == Method::GET && request.uri().path() == "/recall";
+    let capture = request.method() == Method::POST && request.uri().path() == "/episodes";
+    let mut response = next.run(request).await;
+    if recall || (capture && response.status().is_success()) {
+        response.headers_mut().insert(
+            "x-memento-client-revision",
+            state.assets.revision_header.clone(),
+        );
+    }
+    response
 }
 pub fn router(state: AppState) -> Router {
     Router::new()

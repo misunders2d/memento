@@ -66,6 +66,46 @@ fn capture(text: &str) -> Value {
     })
 }
 #[tokio::test]
+async fn revision_header_covers_capture_and_unavailable_recall() {
+    let (_dir, state) = fixture();
+    let app = router(state.clone());
+    for (method, path, body, status, has_revision) in [
+        (
+            "POST",
+            "/episodes",
+            Body::from(capture("Synthetic capture.").to_string()),
+            StatusCode::CREATED,
+            true,
+        ),
+        (
+            "GET",
+            "/recall?q=synthetic&automatic=true",
+            Body::empty(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+        ),
+        ("GET", "/health", Body::empty(), StatusCode::OK, false),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-memento-client-revision")
+                .map(|value| value.to_str().unwrap()),
+            has_revision.then_some(state.assets.revision.as_str()),
+        );
+    }
+}
+
+#[tokio::test]
 async fn open_directional_predicates_work_over_http_mcp_and_advertised_schemas() {
     let (_dir, state) = fixture();
     let (_, episode) = request(

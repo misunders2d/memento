@@ -58,6 +58,7 @@ CITATION = re.compile(r'\[memory:([^\]\s]+)\]')
 CLIENT_REVISION = None
 # Reserved internal row in the existing cache, never a native conversation.
 _UPDATE_NOTICE_KEY = '\x00memento:client_revision'
+_CLIENT_REVISION_HEADER = 'X-Memento-Client-Revision'
 
 
 def encode(value):
@@ -110,7 +111,7 @@ def _http_exception():
     return HTTPException
 
 
-def http(config, endpoint, body=None, timeout=1, *, content_type=None):
+def http(config, endpoint, body=None, timeout=1, *, content_type=None, on_revision=None):
     import urllib.request
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -126,6 +127,8 @@ def http(config, endpoint, body=None, timeout=1, *, content_type=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         raw = response.read(4 * MAX_BODY + 1)
+        if on_revision is not None:
+            on_revision(response.headers.get(_CLIENT_REVISION_HEADER))
     if len(raw) > 4 * MAX_BODY:
         raise BridgeResponseError(oversized=True)
     try:
@@ -712,6 +715,7 @@ def upload(config_path, config, *, background=False, paths=()):
             stopped = False
             failed_blobs = set()
             failure = None
+            check_revision = valid_client_revision(CLIENT_REVISION)
             if not background:
                 # An explicit upload retries terminally refused rows once (e.g. after a
                 # service update); a repeated refusal parks them again without blocking.
@@ -741,8 +745,10 @@ def upload(config_path, config, *, background=False, paths=()):
                             # Reserve time for text queued during a failed blob
                             # transfer instead of consuming the whole hook budget.
                             timeout = min(timeout, remaining / 2 if content_type else remaining)
+                        revisions = [] if check_revision and endpoint == '/episodes' else None
                         http(config, endpoint, raw if content_type else json.loads(raw), timeout=timeout,
-                             **({'content_type': content_type} if content_type else {}))
+                             **({'content_type': content_type} if content_type else {}),
+                             **({'on_revision': revisions.append} if revisions is not None else {}))
                     except urllib.error.HTTPError as exc:
                         failure = {**upload_error(exc), 'outbox_id': identifier}
                         if exc.code == 409:
@@ -775,6 +781,9 @@ def upload(config_path, config, *, background=False, paths=()):
                             continue
                         stopped = True
                         break
+                    if revisions and valid_client_revision(revisions[0]):
+                        observe_client_revision(spool, revisions[0])
+                        check_revision = False
                     spool.db.execute('DELETE FROM outbox WHERE id=?', (identifier,))
                     spool.commit()
                 if stopped:
@@ -874,10 +883,33 @@ def flush_conversation(spool, harness, conversation, quotes=None):
                 'unmatched_quotes': missing}
 
 
+def valid_client_revision(revision):
+    return isinstance(revision, str) and re.fullmatch(r'[0-9a-f]{64}', revision) is not None
+
+
+def observe_client_revision(spool, revision):
+    if not valid_client_revision(CLIENT_REVISION) or not valid_client_revision(revision):
+        return
+    # The reserved row holds the last notice in query and the last actionable
+    # observation in context. A matching reply clears a mismatch after rollback.
+    if revision == CLIENT_REVISION:
+        spool.db.execute("UPDATE recall_cache SET context='' WHERE conversation=? AND context<>''",
+                         (_UPDATE_NOTICE_KEY,))
+    else:
+        spool.db.execute("""INSERT INTO recall_cache(conversation,query,context,shown,updated)
+            VALUES(?,'',?,'[]',?) ON CONFLICT(conversation) DO UPDATE SET context=excluded.context
+            WHERE recall_cache.context<>excluded.context""", (_UPDATE_NOTICE_KEY, revision, time.time()))
+
+
 def client_update_notice(spool, revision, *, budget=CONTEXT_BYTES):
-    if (not isinstance(CLIENT_REVISION, str) or not re.fullmatch(r'[0-9a-f]{64}', CLIENT_REVISION)
-            or not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision)
-            or revision == CLIENT_REVISION):
+    if not valid_client_revision(CLIENT_REVISION):
+        return ''
+    pending = revision is None
+    if pending:
+        row = spool.db.execute('SELECT context FROM recall_cache WHERE conversation=? AND context<>query',
+                               (_UPDATE_NOTICE_KEY,)).fetchone()
+        revision = row[0] if row else None
+    if not valid_client_revision(revision) or revision == CLIENT_REVISION:
         return ''
     harness = spool.config.get('preset') or spool.config.get('agent')
     if harness not in ('pi', 'omp', 'claude', 'codex', 'agy'):
@@ -887,12 +919,45 @@ def client_update_notice(spool, revision, *, budget=CONTEXT_BYTES):
               '; retain any custom --native-config-dir. No update or session restart was performed; reload after updating.')
     if len(notice.encode('utf-8')) > budget:
         return ''
-    # Claim atomically across native sessions/processes; retain only the last
-    # offered revision, with no registry, schema change or notification history.
-    claimed = spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated) VALUES(?,?,'','[]',?)
-        ON CONFLICT(conversation) DO UPDATE SET query=excluded.query,updated=excluded.updated
-        WHERE recall_cache.query<>excluded.query''', (_UPDATE_NOTICE_KEY, revision, time.time())).rowcount
+    # A pending nudge must never extend a foreground recall while an uploader
+    # holds the spool writer. Existing offer transactions already own it.
+    lock_timeout = None
+    if pending and not spool.db.in_transaction:
+        lock_timeout = spool.db.execute('PRAGMA busy_timeout').fetchone()[0]
+        spool.db.execute('PRAGMA busy_timeout=50')
+    try:
+        if pending:
+            claimed = spool.db.execute('''UPDATE recall_cache SET query=context,updated=?
+                WHERE conversation=? AND context=? AND context<>query''',
+                (time.time(), _UPDATE_NOTICE_KEY, revision)).rowcount
+        else:
+            claimed = spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated) VALUES(?,?,'','[]',?)
+                ON CONFLICT(conversation) DO UPDATE SET query=excluded.query,updated=excluded.updated
+                WHERE recall_cache.query<>excluded.query''', (_UPDATE_NOTICE_KEY, revision, time.time())).rowcount
+    except sqlite3.OperationalError as error:
+        code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+        if lock_timeout is None or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        spool.db.rollback()
+        return ''
+    finally:
+        if lock_timeout is not None:
+            spool.db.execute(f'PRAGMA busy_timeout={lock_timeout}')
     return notice if claimed else ''
+
+
+def attach_pending_client_notice(spool, result, budget, notice_in_context):
+    if result.get('update_notice'):
+        return result
+    context = result.get('context')
+    if notice_in_context and context:
+        budget -= len((context + '\n').encode('utf-8'))
+    notice = client_update_notice(spool, None, budget=budget if notice_in_context else CONTEXT_BYTES)
+    return {**result, 'update_notice': notice} if notice else result
+
+
+def error_client_revision(error):
+    return error.headers.get(_CLIENT_REVISION_HEADER) if error.headers is not None else None
 
 
 def recall_fetch(config, request, timeout, *, early=False):
@@ -1080,10 +1145,14 @@ def passive(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, notic
                                 (conversation, time.time() - 300)).fetchone()
     try:
         result = recall_fetch(spool.config, dict(query=query, previous=previous[0] if previous else ''), RECALL_WAIT)
-        return recall_offer(spool, conversation, query, result, budget=budget,
-                            notice_in_context=notice_in_context, harness=harness)
-    except (OSError, ValueError, TypeError, _http_exception()):
-        return {**recall_cached(spool, conversation, query, budget, outage=True), 'error': 'recall_unavailable'}
+    except (OSError, ValueError, TypeError, _http_exception()) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            observe_client_revision(spool, error_client_revision(error))
+        result = {**recall_cached(spool, conversation, query, budget, outage=True), 'error': 'recall_unavailable'}
+        return attach_pending_client_notice(spool, result, budget, notice_in_context)
+    observe_client_revision(spool, result.get('revision'))
+    return recall_offer(spool, conversation, query, result, budget=budget,
+                        notice_in_context=notice_in_context, harness=harness)
 
 
 def recall_state(spool, conversation):
@@ -1145,7 +1214,7 @@ def recall_worker(config_path, config, conversation, owner):
             state['active_slot'] = slot
             save_recall_state(spool, conversation, state)
             spool.commit()
-            result = None
+            result, failed_revision = None, None
             if slot == 'human':
                 # Names-first early pass of the same demand, bounded by the service's own
                 # three-second deadline. A prompt that fits the bounded query comes back
@@ -1158,6 +1227,7 @@ def recall_worker(config_path, config, conversation, owner):
                 try:
                     early = recall_fetch(config, request, max(.01, deadline - time.time()), early=True)
                 except urllib.error.HTTPError as error:
+                    failed_revision = error_client_revision(error)
                     if error.code != 503:
                         result = {'error': 'recall_unavailable'}
                 except (OSError, ValueError, TypeError, _http_exception()):
@@ -1172,6 +1242,8 @@ def recall_worker(config_path, config, conversation, owner):
                     if state['latest']['token'] != request['token']:
                         spool.commit()
                         continue  # A newer demand replaced this one; only the latest survives.
+                    observe_client_revision(spool, early.get('revision') if early is not None else failed_revision)
+                    failed_revision = None
                     if early is not None:
                         state['early'] = dict(early, query=request['query'], token=request['token'],
                                               fetched=time.time())
@@ -1186,7 +1258,9 @@ def recall_worker(config_path, config, conversation, owner):
             try:
                 if result is None:
                     result = recall_fetch(config, request, max(.01, deadline - time.time()))
-            except (OSError, ValueError, TypeError, _http_exception()):
+            except (OSError, ValueError, TypeError, _http_exception()) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    failed_revision = error_client_revision(error)
                 result = {'error': 'recall_unavailable'}
             spool.db.execute('BEGIN IMMEDIATE')
             state = recall_state(spool, conversation)
@@ -1195,6 +1269,8 @@ def recall_worker(config_path, config, conversation, owner):
             if slot == 'human' and state['latest']['token'] != request['token']:
                 spool.commit()
                 continue  # Only the latest demand survives; this is not a retry.
+            if slot == 'human':
+                observe_client_revision(spool, result.get('revision') or failed_revision)
             ready = dict(result, query=request['query'], token=request['token'], fetched=time.time())
             if slot == 'human':
                 state['ready'] = ready
@@ -1242,6 +1318,9 @@ def automatic(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, not
                     seen.setdefault(identifier, None)
                 save_recall_state(spool, conversation, state)
             spool.commit()
+        if ((result.get('pending') or result.get('error')) and conversation != 'unknown'
+                and query and not query.lstrip().startswith('[HERDR AGENT MESSAGE]')):
+            result = attach_pending_client_notice(spool, result, remaining, notice_in_context)
         remaining = max(0, remaining - len('\n'.join(part for part in
             (result.get('update_notice'), result.get('context')) if part).encode('utf-8')))
         state = recall_state(spool, conversation)

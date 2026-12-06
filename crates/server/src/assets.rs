@@ -1,4 +1,5 @@
 //! Wire-identical portable clients, revision stamping and static UI bytes.
+use axum::http::HeaderValue;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use memento_core::{Result, raw};
 use serde_json::{Value, json};
@@ -12,6 +13,7 @@ const OMP: &[u8] = include_bytes!("../../../src/memento/native_omp.ts");
 const SHARED: &[u8] = include_bytes!("../../../src/memento/native_shared.ts");
 pub struct ClientAssets {
     pub revision: String,
+    pub revision_header: HeaderValue,
     pub bridge: Vec<u8>,
     pub release: Value,
 }
@@ -61,8 +63,10 @@ impl ClientAssets {
             .collect::<BTreeMap<_, _>>();
         let release =
             json!({"format":1,"revision":revision,"files":records,"processing_files":processing});
+        let revision_header = HeaderValue::from_str(&revision).expect("hex client revision");
         Ok(Self {
             revision,
+            revision_header,
             bridge,
             release,
         })
