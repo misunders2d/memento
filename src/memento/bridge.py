@@ -2122,20 +2122,34 @@ def install(config_path, native_config_dir=None):
         events.append('Interrupt')
     for event in events:
         groups = hooks.setdefault(event, [])
+        definition = {'type': 'command', 'command': command,
+                      'timeout': 15 if event == 'PreToolUse' else 3 if harness == 'codex' and event in ('Interrupt', 'SessionEnd') else 5}
+        if harness == 'codex' and event in ('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse'):
+            definition['additionalContextLimit'] = 1500
+        if harness == 'codex':
+            # Codex keys trust by group and handler position.
+            definitions = {command: definition}
+            if event == 'UserPromptSubmit':
+                definitions[late_command] = {'type': 'command', 'command': late_command, 'async': True,
+                    'timeout': RECALL_LIFETIME + 1, 'additionalContextLimit': CONTEXT_BYTES}
+            installed = set()
+            for group in groups:
+                if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
+                    continue
+                for index, item in enumerate(group['hooks']):
+                    name = item.get('command') if isinstance(item, dict) else None
+                    if isinstance(name, str) and name in definitions:
+                        group['hooks'][index] = definitions[name]
+                        installed.add(name)
+            groups.extend({'hooks': [handler]} for name, handler in definitions.items() if name not in installed)
+            continue
         # Only replace this exact installation's own command, never another hook.
         for group in groups:
             if isinstance(group, dict) and isinstance(group.get('hooks'), list):
                 group['hooks'] = [item for item in group['hooks'] if not (isinstance(item, dict)
                     and item.get('command') in (command, late_command))]
         groups[:] = [group for group in groups if not (isinstance(group, dict) and group.get('hooks') == [])]
-        definition = {'type': 'command', 'command': command,
-                      'timeout': 15 if event == 'PreToolUse' else 3 if harness == 'codex' and event in ('Interrupt', 'SessionEnd') else 5}
-        if harness == 'codex' and event in ('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse'):
-            definition['additionalContextLimit'] = 1500
         groups.append({'hooks': [definition]})
-        if harness == 'codex' and event == 'UserPromptSubmit':
-            groups.append({'hooks': [{'type': 'command', 'command': late_command, 'async': True,
-                'timeout': RECALL_LIFETIME + 1, 'additionalContextLimit': CONTEXT_BYTES}]})
     private_write(settings_path, encode(settings))
     files.append(str(settings_path))
     url = config['url'].rstrip('/') + '/mcp/'

@@ -185,21 +185,26 @@ def test_native_installer_preserves_hooks_mcp_and_codex_trust(tmp_path):
     assert hooks['unrelated'] == 4
     assert hooks['hooks']['Stop'][0]['hooks'][0]['command'] == 'existing-hook'
     assert original in (root / 'config.toml').read_text()
+    # Adding a separate policy hook after Memento must not invalidate any of their trust keys.
+    prompt = hooks['hooks']['UserPromptSubmit']
+    prompt.append({'hooks': [{'type': 'command', 'command': 'existing-prompt-policy'}]})
+    (root / 'hooks.json').write_bytes(bridge.encode(hooks))
+    installed_config = (root / 'config.toml').read_bytes()
     bridge.install(config_path, root)
     assert json.loads(config_path.read_bytes())['client_uid'] == client_uid
     parsed = tomllib.loads((root / 'config.toml').read_text())
     assert parsed['mcp_servers']['other']['url'] == 'http://other/mcp'
     assert parsed['hook_trust']['never_touch'] == 'value'
+    assert (root / 'config.toml').read_bytes() == installed_config
     again = json.loads((root / 'hooks.json').read_bytes())
     assert len(again['hooks']['Stop']) == 2
     assert (root / 'hooks.json').stat().st_mode & 0o777 == 0o600
     assert hooks['hooks']['SessionStart'][-1]['hooks'][0]['additionalContextLimit'] == 1500
     assert 'additionalContextLimit' not in hooks['hooks']['PreCompact'][-1]['hooks'][0]
     assert hooks['hooks']['SessionEnd'][-1]['hooks'][0]['timeout'] == 3
-    prompt = hooks['hooks']['UserPromptSubmit']
-    assert prompt[-2]['hooks'][0] == {'type': 'command', 'command': prompt[-1]['hooks'][0]['command'].removesuffix(' --late-recall'),
+    assert prompt[0]['hooks'][0] == {'type': 'command', 'command': prompt[1]['hooks'][0]['command'].removesuffix(' --late-recall'),
                                      'timeout': 5, 'additionalContextLimit': 1500}
-    assert prompt[-1]['hooks'][0] == {'type': 'command', 'command': prompt[-2]['hooks'][0]['command'] + ' --late-recall',
+    assert prompt[1]['hooks'][0] == {'type': 'command', 'command': prompt[0]['hooks'][0]['command'] + ' --late-recall',
         'async': True, 'timeout': 16, 'additionalContextLimit': 1500}
     assert again == hooks
 
