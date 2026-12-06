@@ -52,7 +52,7 @@ pub(super) fn legacy_main(
         .enumerate()
         .take(budget * 2 + usize::from(defer_parked))
     {
-        if let Some(anchor) = render(db, &item, scope, &spelled, false)? {
+        if let Some(anchor) = render(db, &item, scope, &spelled, false, None)? {
             // J11 (the one named exception to main's selection): a held parked anchor is set
             // aside before slots are allocated, so it takes neither a slot nor the archive-
             // admission count from a current offer.

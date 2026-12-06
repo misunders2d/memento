@@ -904,7 +904,7 @@ impl Retrieval {
             return Ok(());
         }
         let delivered = emit.output.iter().map(|r| key(r).to_owned()).collect::<HashSet<_>>();
-        let (names, lookup) = anchors::fill(db, &request.query, scope, Some(found), &delivered, free, soft)?;
+        let (names, lookup) = anchors::fill(db, &request.query, scope, Some(found), &delivered, free, soft, request.automatic)?;
         if let Some(coverage) = lookup.coverage() {
             timings.name_coverage(coverage);
         }
@@ -1455,7 +1455,7 @@ impl Retrieval {
                 let mut rendered = base.clone();
                 rendered.as_object_mut().unwrap().remove("name");
                 let at = Instant::now();
-                let anchor = anchors::from_connection(db, &rendered, scope);
+                let anchor = anchors::from_connection(db, &rendered, scope, request.automatic.then_some(request.query.as_str()));
                 crate::recall_timings::note(Stage::ConnectionRender, at);
                 if let Some(mut anchor) = anchor? {
                     anchor["match"] = json!("recorded_connection");
@@ -2462,6 +2462,7 @@ mod tests {
     include!("j1_deadline_tests.rs");
     include!("replica_tests.rs");
     include!("review_b_tests.rs");
+    include!("connected_recall_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

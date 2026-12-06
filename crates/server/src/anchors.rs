@@ -1,4 +1,5 @@
 //! Literal name context; partial-name relevance never establishes identity.
+mod connections;
 use crate::records::{self, merge, one, rows};
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, legacy_only, visible_sql};
 use memento_core::{Error, Result};
@@ -221,7 +222,7 @@ pub fn legacy(
         .take(budget * 2 + usize::from(defer_parked))
     {
         let at = Instant::now();
-        let rendered = render(db, &item, scope, &spelled, false);
+        let rendered = render(db, &item, scope, &spelled, false, defer_parked.then_some(&request));
         note(Stage::NamesRender, at);
         if let Some(anchor) = rendered? {
             // J11 (the one named exception to main's selection): a held parked anchor is set
@@ -258,7 +259,7 @@ pub fn early_context(
     limit: usize,
     until: Instant,
 ) -> Result<Vec<Value>> {
-    let (rows, _) = fill_in(db, query, scope, None, &HashSet::new(), limit.min(2), until, true)?;
+    let (rows, _) = fill_in(db, query, scope, None, &HashSet::new(), limit.min(2), until, true, true)?;
     Ok(rows)
 }
 /// Name offers for the additive phase (J2): exact names the whole prompt contains that main's
@@ -274,8 +275,9 @@ pub fn fill(
     skip: &HashSet<String>,
     want: usize,
     until: std::time::Instant,
+    automatic: bool,
 ) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
-    fill_in(db, query, scope, legacy_found, skip, want, until, false)
+    fill_in(db, query, scope, legacy_found, skip, want, until, false, automatic)
 }
 /// [`fill`]; with `window_first` (the early offer, which has no main selection to defer to)
 /// names that main's own window would search (one token among the first 64 distinct request
@@ -291,6 +293,7 @@ fn fill_in(
     want: usize,
     until: std::time::Instant,
     window_first: bool,
+    automatic: bool,
 ) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
     let request = tokens(query);
     let lookup = crate::name_index::lookup(db, &request, until)?;
@@ -334,7 +337,7 @@ fn fill_in(
         if std::time::Instant::now() >= until {
             return Err(Error::Unavailable(memento_core::store::READ_DEADLINE));
         }
-        if let Some(anchor) = render(db, &item, scope, &spelled, light)? {
+        if let Some(anchor) = render(db, &item, scope, &spelled, light, automatic.then_some(&request))? {
             if anchor["historical"] != true {
                 out.push(anchor);
             }
@@ -385,6 +388,7 @@ fn render(
     scope: Option<&str>,
     spelled: &BTreeMap<(String, String), Vec<String>>,
     light: bool,
+    query: Option<&[String]>,
 ) -> Result<Option<Value>> {
     let same = &spelled[&(
         item["type"].as_str().unwrap().into(),
@@ -392,9 +396,9 @@ fn render(
     )];
     let mut anchor = if item["tier"] == "durable" {
         if light {
-            durable(db, &summary(db, item)?, scope)?
+            durable(db, &summary(db, item)?, scope, query)?
         } else {
-            durable(db, item, scope)?
+            durable(db, item, scope, query)?
         }
     } else {
         pending(db, item, scope)?
@@ -617,7 +621,12 @@ fn summary(db: &Connection, item: &Value) -> Result<Value> {
     one(db, &sql, params![item["id"].as_str(), item["version"].as_i64(), item["alias"].as_str()])?
         .ok_or(Error::Unavailable("Entity name row is unavailable"))
 }
-fn durable(db: &Connection, item: &Value, scope: Option<&str>) -> Result<Option<Value>> {
+fn durable(
+    db: &Connection,
+    item: &Value,
+    scope: Option<&str>,
+    query: Option<&[String]>,
+) -> Result<Option<Value>> {
     let id = item["id"].as_str().unwrap();
     let version = item["version"].as_i64().unwrap();
     if legacy_only(db, id, version)? {
@@ -630,15 +639,18 @@ fn durable(db: &Connection, item: &Value, scope: Option<&str>) -> Result<Option<
     records::scope(&mut record)?;
     merge(&mut record, json!({"tier":"durable","confirmed":true}));
     merge(&mut record, records::details(db, id, version)?);
-    // Up to two behavioral lessons claim connection slots ahead of the arbitrary
-    // eight-edge related() window; related() itself is unchanged for other callers.
+    // Up to two grounded behavioral lessons retain their reserved slots.
     let mut picked = lessons(db, id, scope)?;
-    for row in records::related(db, id, 1, scope)? {
-        if picked.len() == 5 {
-            break;
-        }
-        if !picked.iter().any(|lesson| lesson["id"] == row["id"]) {
-            picked.push(row);
+    if let Some(query) = query {
+        connections::append(db, item, scope, query, &mut picked)?;
+    } else {
+        for row in records::related(db, id, 1, scope)? {
+            if picked.len() == 5 {
+                break;
+            }
+            if !picked.iter().any(|lesson| lesson["id"] == row["id"]) {
+                picked.push(row);
+            }
         }
     }
     let connections = picked
@@ -903,8 +915,10 @@ pub fn from_connection(
     db: &Connection,
     item: &Value,
     scope: Option<&str>,
+    query: Option<&str>,
 ) -> Result<Option<Value>> {
-    durable(db, item, scope)
+    let query = query.map(tokens);
+    durable(db, item, scope, query.as_deref())
 }
 
 /// Read-only discovery name head. Gloss text is neither a name token nor an alias.
@@ -1171,7 +1185,8 @@ pub fn add_partials(
     }
     let candidates = partials(db, query, vector, scope, floor, threshold, automatic)?;
     let placing = Instant::now();
-    let placed = place(db, scope, facts, output, limit, budget, candidates);
+    let query = automatic.then(|| tokens(query));
+    let placed = place(db, scope, facts, output, limit, budget, candidates, query.as_deref());
     note(Stage::PartialPlace, placing);
     placed
 }
@@ -1184,6 +1199,7 @@ fn place(
     limit: usize,
     budget: usize,
     candidates: Vec<Partial>,
+    query: Option<&[String]>,
 ) -> Result<()> {
     let contexts = |rows: &[Value]| {
         rows.iter()
@@ -1274,7 +1290,7 @@ fn place(
             continue;
         }
         let rendered = if candidate.item["tier"] == "durable" {
-            durable(db, &candidate.item, scope)?
+            durable(db, &candidate.item, scope, query)?
         } else {
             pending(db, &candidate.item, scope)?
         };
@@ -1430,7 +1446,7 @@ mod exact_name_equivalence_tests {
             if out.len() >= 2 {
                 break;
             }
-            if let Some(anchor) = render(db, &item, None, &spelled, true)? {
+            if let Some(anchor) = render(db, &item, None, &spelled, true, None)? {
                 out.push(anchor);
             }
         }
@@ -1549,7 +1565,7 @@ mod exact_name_equivalence_tests {
                 identity(item["text"].as_str().unwrap()),
             )];
             let mut anchor = if item["tier"] == "durable" {
-                durable(db, &item, scope)?
+                durable(db, &item, scope, None)?
             } else {
                 pending(db, &item, scope)?
             };
@@ -2437,7 +2453,7 @@ mod name_anchor_scale {
                     let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
                     let free = 2usize.saturating_sub(out.len());
                     let until = Instant::now() + Duration::from_secs(5);
-                    out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until)?.0);
+                    out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until, true)?.0);
                     Ok(out)
                 })
                 .unwrap();
@@ -2512,7 +2528,7 @@ mod name_anchor_scale {
                 let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
                 let free = 2usize.saturating_sub(out.len());
                 let until = Instant::now() + Duration::from_secs(5);
-                out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until)?.0);
+                out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until, true)?.0);
                 Ok(out)
             };
             let (main_t, main) = store.read(|tx| Ok(best(tx.sql(), &|| full(tx.sql())))).unwrap();
