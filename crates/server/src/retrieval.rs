@@ -773,15 +773,12 @@ impl Retrieval {
             let before = emit.output.len();
             // A narrow given-name ask the one current person answers needs no partial-name
             // lookup (its rarity scan counts the whole population): the same row the early
-            // pass offers. Anything else about the word takes the partial route as before.
-            let now = Instant::now();
-            let identity = match request.automatic {
-                true => anchors::first_name_identity(db, &request.query, scope, now + deadline.saturating_duration_since(now) / 2)?,
-                false => None,
-            };
-            if let Some(row) = identity {
-                anchors::place_first_name(&mut emit.output, row, limit);
-            } else {
+            // pass offers, found under its own short bound. Anything else about the word, or
+            // an answer that cannot be placed or finished in time, takes the partial route.
+            let named = request.automatic
+                && contexts(&emit.output) < 2.min(limit)
+                && Self::first_name(&inputs, &mut emit.output)?;
+            if !named {
                 anchors::add_partials(
                     db,
                     &request.query,
@@ -841,6 +838,27 @@ impl Retrieval {
             Self::explain_positional(&mut output, archive);
         }
         Ok((output, need_archive && !archive))
+    }
+    /// The first-name identity row for a narrow given-name ask, placed into the result; true
+    /// when it is now delivered. The probe runs under its own short soft bound (SQL, lock waits
+    /// and the name index alike), restored to the cut's bounds on every path. Reaching that bound
+    /// is a decline, never a failure: the result keeps every row it has and the partial route
+    /// runs as before. Only an expired cut deadline or a real storage error propagates.
+    fn first_name(inputs: &PassInputs<'_, '_, '_>, output: &mut Vec<Value>) -> Result<bool> {
+        let PassInputs { db, request, scope, limit, deadline, .. } = *inputs;
+        let now = Instant::now();
+        let soft = now + (deadline.saturating_duration_since(now) / 2).min(FIRST_NAME_BUDGET);
+        db.progress_handler(1000, Some(move || Instant::now() >= soft));
+        let outer = memento_core::store::wait_deadline(Some(soft));
+        let found = anchors::first_name_identity(db, &request.query, scope, soft);
+        memento_core::store::wait_deadline(outer);
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        match found {
+            Ok(Some(found)) => Ok(anchors::place_first_name(output, found, limit)),
+            Ok(None) => Ok(false),
+            Err(error) if soft_bound(&error) && Instant::now() < deadline => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     /// Additive phase (recheck-B #1/#2): after the legacy offer is final, new discoveries
     /// only fill what it left — result slots still empty and the shared two-context budget,
@@ -1981,8 +1999,14 @@ impl Retrieval {
             )?;
             // A narrow given-name ask (`Who is Arlen?`) names no whole name; the one current
             // person who goes by that first name answers it, or nobody does.
+            // Only an explicit identity ask (`Who is Arlen?`) is offered eagerly: a bare word or
+            // topic frame may be ordinary prose or a common word, so it waits for the full request.
             if rows.is_empty() && request.limit > 0 {
-                rows.extend(anchors::first_name_identity(tx.sql(), &request.query, request.scope.as_deref(), names_deadline)?);
+                rows.extend(
+                    anchors::first_name_identity(tx.sql(), &request.query, request.scope.as_deref(), names_deadline)?
+                        .filter(|found| found.explicit)
+                        .map(|found| found.row),
+                );
             }
             // Same parked-candidate policy as the full request's final rows.
             cap_parked(tx.sql(), &mut rows, None, request.limit)?;
@@ -2088,9 +2112,7 @@ fn current_offer(db: &rusqlite::Connection, output: &[Value]) -> Result<bool> {
     Ok(false)
 }
 fn has_recorded_connection(row: &Value) -> bool {
-    row["connections"].as_array().is_some_and(|connections| {
-        connections.iter().any(|connection| connection["basis"] != "candidate_entity_match")
-    })
+    anchors::has_recorded_connection(row)
 }
 
 // Emission state shared by the legacy rows and, after them, the additive rows: the same
@@ -2184,6 +2206,21 @@ const AUTO_QUERY_TOKENS: usize = 96;
 const EARLY_DEADLINE: Duration = Duration::from_secs(3);
 /// Exact names have their own small budget so a miss leaves time for ranking.
 const EARLY_NAMES_DEADLINE: Duration = Duration::from_millis(750);
+/// The most time the full request gives the first-name probe, and half of what is left of its
+/// deadline if that is less.
+const FIRST_NAME_BUDGET: Duration = Duration::from_millis(200);
+/// A bounded phase ran into its own limit: the read-deadline mapping, an interrupt of its SQL
+/// by the phase's progress handler, or a lock still held when its wait ended.
+fn soft_bound(error: &Error) -> bool {
+    match error {
+        Error::Unavailable(message) => *message == memento_core::store::READ_DEADLINE,
+        Error::Storage(error) => matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted | rusqlite::ErrorCode::DatabaseBusy)
+        ),
+        _ => false,
+    }
+}
 /// J1: the most recent context tokens a follow-up keeps as its antecedent.
 const ANTECEDENT_TOKENS: usize = 16;
 /// J1 adaptive: request time an automatic full-text encode must leave for the bounded

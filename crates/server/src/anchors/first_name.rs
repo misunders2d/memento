@@ -1,70 +1,147 @@
 //! Narrow given-name identity ask (`Who is Arlen?`, bare `Arlen`): one canonical person with
-//! their current recorded connections, from the name index's first-token bucket and the live
-//! rules the exact-name rows use, without the partial lookup's rarity scan.
+//! their current recorded connections, from the name index and the live rules the exact-name
+//! rows use, without the partial lookup's rarity scan.
 //!
 //! A first-name match is only a name match: never a stored alias, never a merge, and never
-//! confident while anything else could answer to the name. The offer stays one row or none;
-//! on none the ordinary routes run unchanged.
+//! offered while anything else could answer to the name. It is one row or none; on none the
+//! ordinary routes run unchanged. Three requirements make it a hit, early and full alike:
+//! - complete collision evidence: every indexed spelling of the word anywhere in any entity
+//!   name, reviewed alias or pending entity candidate (the name index's collision tokens, which
+//!   fold case, accents and decomposed forms), resolved live, names this one person and nobody
+//!   else; a posting list too wide to read, or an index not ready, is not evidence and declines;
+//! - a useful recorded connection on the rendered row (the same rule the early pass applies);
+//! - for a bare word or topic frame (`tell me about`), a word that is not common in the store's
+//!   ordinary facts: at most `RARE` raw full-text postings, read under the caller's bound.
 use super::connections::query_filler;
-use super::{ACTIVE_CANDIDATE, durable, live_nodes, name_head, quoted, summary, tokens, visible_node};
+use super::{
+    ACTIVE_CANDIDATE, durable, drop_parked_connections, has_recorded_connection, live_nodes, name_head, quoted, summary,
+    tokens, visible_node,
+};
 use crate::records::rows;
 use memento_core::{Error, Result};
+use memento_domain::unicode::collision_tokens;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
-/// How many entity, alias or candidate rows carrying the token one probe reads. A probe that
-/// fills it cannot show the name is unshared, so it ends the offer.
-const PROBE: usize = 65;
+/// Raw full-text postings of the word a bare or topic ask tolerates before it counts as a
+/// common word (the partial route's own floor). Every version of every record counts, so it
+/// only ever declines more.
+const RARE: i64 = 16;
+// Test seams, per thread (recall runs on its caller's thread): probes that reached the
+// lookup, and a stall that makes the probe overrun its own bound.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static STALL: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
 /// The prefix every first-name row text starts with.
 pub const LABEL: &str = "First-name match";
 
+/// The one word of a narrow identity ask and how explicit the ask is.
+#[derive(Debug, PartialEq)]
+pub struct Ask {
+    pub word: String,
+    /// `who is` / `who was` / `who's` (and the typo `why is`): a question about a person. A bare
+    /// word or a topic frame can as well be ordinary prose or a common word.
+    pub explicit: bool,
+}
+/// The one current person a narrow ask names, and whether the ask was explicit.
+pub struct FirstName {
+    pub row: Value,
+    pub explicit: bool,
+}
+
 /// The only word of a narrow identity ask: the bare word, or the word after `who is` / `who
-/// was` / `who's` / `tell me about` / `what do you know about` / `do you know`. English frames
-/// only; any other sentence names nobody here.
-fn given_name(query: &str) -> Option<String> {
+/// was` / `who's` / `why is` (a who typo with no predicate) / `tell me about` / `what do you
+/// know about` / `do you know`. English frames only; any other sentence names nobody here.
+fn given_name(query: &str) -> Option<Ask> {
     let words = tokens(query);
-    let frames: [&[&str]; 7] = [
-        &[],
-        &["who", "is"],
-        &["who", "was"],
-        &["who", "s"],
-        &["tell", "me", "about"],
-        &["what", "do", "you", "know", "about"],
-        &["do", "you", "know"],
+    let frames: [(&[&str], bool); 8] = [
+        (&[], false),
+        (&["who", "is"], true),
+        (&["who", "was"], true),
+        (&["who", "s"], true),
+        (&["why", "is"], true),
+        (&["tell", "me", "about"], false),
+        (&["what", "do", "you", "know", "about"], false),
+        (&["do", "you", "know"], false),
     ];
-    let word = frames.iter().find_map(|frame| {
+    let (word, explicit) = frames.iter().find_map(|(frame, explicit)| {
         let rest = words.get(frame.len()..)?;
-        (words.iter().zip(frame.iter()).all(|(word, part)| word == part) && rest.len() == 1).then(|| &rest[0])
+        (words.iter().zip(frame.iter()).all(|(word, part)| word == part) && rest.len() == 1)
+            .then(|| (&rest[0], *explicit))
     })?;
-    (word.chars().count() >= 2 && !word.chars().all(|c| c.is_ascii_digit()) && !query_filler(word)).then(|| word.clone())
+    (word.chars().count() >= 2 && !word.chars().all(|c| c.is_ascii_digit()) && !query_filler(word))
+        .then(|| Ask { word: word.clone(), explicit })
+}
+
+/// Rowids of one source kind among the proposed rows, as the JSON array the live reads take.
+fn rowids(proposed: &[(crate::name_index::Kind, i64)], kind: crate::name_index::Kind) -> String {
+    json!(proposed.iter().filter(|(k, _)| *k == kind).map(|(_, rowid)| *rowid).collect::<Vec<_>>()).to_string()
 }
 
 /// The single current person whose given name is the whole ask, as the row the exact-name
 /// route would render for them (labelled a first-name match), or `None`.
-pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instant) -> Result<Option<Value>> {
-    let Some(word) = given_name(query) else { return Ok(None) };
+pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instant) -> Result<Option<FirstName>> {
+    use crate::name_index::Kind;
+    let Some(ask) = given_name(query) else { return Ok(None) };
+    #[cfg(test)]
+    {
+        PROBES.with(|probes| probes.set(probes.get() + 1));
+        std::thread::sleep(STALL.with(std::cell::Cell::get));
+    }
     let expired = || (Instant::now() >= until).then_some(Error::Unavailable(memento_core::store::READ_DEADLINE));
-    // Proposals; a name index that is not ready, or no name starting with the word, ends it.
-    let crate::name_index::Lookup::Ready(proposed) = crate::name_index::first_token(db, &word, until)? else {
-        return Ok(None);
-    };
-    let versions = proposed
-        .iter()
-        .filter(|(kind, _)| *kind == crate::name_index::Kind::Node)
-        .map(|(_, rowid)| *rowid)
-        .collect::<Vec<_>>();
-    if versions.is_empty() {
+    // The same tokenizer the index spelled every name with.
+    let keys = collision_tokens(&ask.word);
+    let [key] = keys.as_slice() else { return Ok(None) };
+    let Some(proposed) = crate::name_index::token_rows(db, key, until)? else { return Ok(None) };
+    if proposed.is_empty() {
         return Ok(None);
     }
-    // Live, in this scope: whoever still starts with the word. Exactly one, a person of two or
-    // more name words, of a type that is not sensitive.
-    let bearers = live_nodes(db, &serde_json::to_string(&versions)?, scope)?
+    let spells = |text: &str| collision_tokens(text).contains(key);
+    // Entities: every current visible one that spells the word, in any position, gloss included.
+    let entities = live_nodes(db, &rowids(&proposed, Kind::Node), scope)?
         .into_iter()
-        .filter(|row| tokens(name_head(row["text"].as_str().unwrap_or(""))).first() == Some(&word))
+        .filter(|row| spells(row["text"].as_str().unwrap_or("")))
         .collect::<Vec<_>>();
-    let [person] = bearers.as_slice() else { return Ok(None) };
-    if person["type"] != "person" || tokens(name_head(person["text"].as_str().unwrap_or(""))).len() < 2 {
+    let [person] = entities.as_slice() else { return Ok(None) };
+    let id = person["id"].as_str().unwrap_or("");
+    // Reviewed aliases: each resolved to its canonical live identity; the person's own alias
+    // is not a rival and any other identity, however many aliases it has, is.
+    let aliases = rows(
+        db,
+        &format!(
+            "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id AS target,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts.rowid IN (SELECT value FROM json_each(?1)) AND {}",
+            visible_node()
+        ),
+        params![rowids(&proposed, Kind::Alias), scope],
+    )?;
+    let rivals = aliases
+        .iter()
+        .filter(|row| spells(row["alias"].as_str().unwrap_or("")))
+        .filter_map(|row| row["target"].as_str())
+        .filter(|target| *target != id)
+        .collect::<BTreeSet<_>>();
+    if !rivals.is_empty() {
+        return Ok(None);
+    }
+    // Pending or parked entity candidates in this scope: identities not yet decided.
+    let candidates = rows(
+        db,
+        &format!(
+            "SELECT c.text AS text FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2))"
+        ),
+        params![rowids(&proposed, Kind::Candidate), scope],
+    )?;
+    if candidates.iter().any(|row| spells(row["text"].as_str().unwrap_or(""))) {
+        return Ok(None);
+    }
+    // Who the one bearer is: a person of two or more name words, starting with the word, of a
+    // type that is not sensitive.
+    let head = tokens(name_head(person["text"].as_str().unwrap_or("")));
+    if person["type"] != "person" || head.len() < 2 || head.first() != Some(&ask.word) {
         return Ok(None);
     }
     if db.query_row(
@@ -77,104 +154,152 @@ pub fn identity(db: &Connection, query: &str, scope: Option<&str>, until: Instan
     if let Some(error) = expired() {
         return Err(error);
     }
-    // Nothing else answers to the word, in any position of any visible name: no other entity
-    // (namesake, other type, surname), no reviewed alias, no pending or parked candidate. A
-    // probe that fills its read cannot prove it, so it declines too.
-    let id = person["id"].as_str().unwrap_or("");
-    let matched = quoted(&word);
-    let shared = |texts: Vec<Value>, key: &str| {
-        texts.len() >= PROBE
-            || texts.iter().any(|row| tokens(name_head(row[key].as_str().unwrap_or(""))).contains(&word))
+    // A bare word or topic frame may be a common word of ordinary facts, which no entity name
+    // shows. A capped full-text read of the word alone (no join, no filter): stops at the cap,
+    // and an interrupt at the caller's bound ends the offer.
+    if !ask.explicit
+        && db.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM node_fts WHERE node_fts MATCH ?1 LIMIT ?2)",
+            params![quoted(&ask.word), RARE + 1],
+            |r| r.get::<_, i64>(0),
+        )? > RARE
+    {
+        return Ok(None);
+    }
+    // The exact-name renderer, with the query-aware connection selector the full request uses;
+    // a useful recorded connection is part of being a hit, as on the early pass.
+    let Some(mut row) = durable(db, &summary(db, person)?, scope, Some(&tokens(query)))? else {
+        return Ok(None);
     };
-    let entities = rows(
-        db,
-        &format!(
-            "SELECT substr(n.text,1,240) AS text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {} AND n.id<>?3 LIMIT {PROBE}",
-            visible_node()
-        ),
-        params![matched, scope, id],
-    )?;
-    if shared(entities, "text") {
-        return Ok(None);
-    }
-    let aliases = rows(
-        db,
-        &format!(
-            "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {} LIMIT {PROBE}",
-            visible_node()
-        ),
-        params![matched, scope],
-    )?;
-    if shared(aliases, "alias") {
-        return Ok(None);
-    }
-    let candidates = rows(
-        db,
-        &format!(
-            "SELECT c.text AS text FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) LIMIT {PROBE}"
-        ),
-        params![matched, scope],
-    )?;
-    if shared(candidates, "text") {
+    drop_parked_connections(db, &mut row)?;
+    if row["historical"] == true || !has_recorded_connection(&row) {
         return Ok(None);
     }
     if let Some(error) = expired() {
         return Err(error);
     }
-    // The exact-name renderer, with the query-aware connection selector the full request uses.
-    let Some(mut row) = durable(db, &summary(db, person)?, scope, Some(&tokens(query)))? else {
-        return Ok(None);
-    };
     row["match"] = json!("partial_entity_name");
     row["score"] = Value::Null;
     row["text"] = json!(format!(
-        "{LABEL} \"{word}\" (not a stored alias or merge): {}",
+        "{LABEL} \"{}\" (not a stored alias or merge): {}",
+        ask.word,
         row["text"].as_str().unwrap_or("")
     ));
-    Ok(Some(row))
+    Ok(Some(FirstName { row, explicit: ask.explicit }))
 }
 
-/// The full request's placement of the identity row: after the exact-name contexts already
-/// leading the result, inside the two-context budget and the limit. A row already delivered
-/// for this entity (for instance as a recorded connection of a retained fact) stays as it is.
-pub fn place(output: &mut Vec<Value>, row: Value, limit: usize) {
+/// The full request's placement of the identity row, true when the row is now delivered. It
+/// takes one of the two context slots and sits after the first retained fact, so the lead fact
+/// stays first and nothing at or past `limit` is reached; a bare or topic ask only ever fills a
+/// slot the result left free, while an explicit identity ask may take the place of the last row
+/// as a corroborated partial name does. A row already delivered for this entity (for instance as
+/// a recorded connection of a retained fact) stays as it is.
+pub fn place(output: &mut Vec<Value>, found: FirstName, limit: usize) -> bool {
+    let FirstName { row, explicit } = found;
+    if output.iter().any(|r| r["id"] == row["id"] && r["category"] == "entity_context") {
+        return true;
+    }
     let contexts = output.iter().filter(|r| r["category"] == "entity_context").count();
-    if contexts >= 2 || output.iter().any(|r| r["id"] == row["id"] && r["category"] == "entity_context") {
-        return;
+    if contexts >= 2.min(limit) || (!explicit && output.len() >= limit) {
+        return false;
     }
     let lead = output.iter().take_while(|r| r["category"] == "entity_context").count();
-    output.insert(lead, row);
+    let mut index = output.iter().position(|r| r["category"] != "entity_context").map_or(lead, |fact| fact + 1);
+    // Past the contexts the lead fact itself brought (its recorded connections).
+    if let Some(fact) = output.iter().position(|r| r["category"] != "entity_context") {
+        while index < output.len() && output[index]["basis_memory_id"] == output[fact]["id"] {
+            index += 1;
+        }
+    }
+    if index >= limit {
+        return false;
+    }
+    output.insert(index, row);
     output.truncate(limit);
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::given_name;
+    use super::{Ask, FirstName, given_name, place};
+    use serde_json::{Value, json};
+
+    fn row(id: &str, category: &str) -> Value {
+        json!({"id": id, "category": category})
+    }
+    fn found(explicit: bool) -> FirstName {
+        FirstName { row: row("person", "entity_context"), explicit }
+    }
+    fn ids(output: &[Value]) -> Vec<&str> {
+        output.iter().filter_map(|r| r["id"].as_str()).collect()
+    }
 
     #[test]
-    fn only_a_bare_word_or_a_who_is_frame_is_an_identity_ask() {
-        for (ask, word) in [
-            ("Arlen", Some("arlen")),
-            ("  arlen?! ", Some("arlen")),
-            ("Who is Arlen?", Some("arlen")),
-            ("who was Arlen", Some("arlen")),
-            ("Who's Arlen?", Some("arlen")),
-            ("Tell me about Arlen.", Some("arlen")),
-            ("What do you know about Arlen?", Some("arlen")),
-            ("Do you know Arlen", Some("arlen")),
+    fn placement_never_pushes_out_the_lead_fact_and_a_bare_ask_only_fills_a_free_slot() {
+        // limit 1: the lead fact keeps the only slot for either kind of ask.
+        for explicit in [false, true] {
+            let mut output = vec![row("fact", "fact")];
+            assert!(!place(&mut output, found(explicit), 1));
+            assert_eq!(ids(&output), ["fact"]);
+        }
+        // Nothing retained at limit 1: the person takes the slot.
+        let mut output = Vec::new();
+        assert!(place(&mut output, found(false), 1));
+        assert_eq!(ids(&output), ["person"]);
+        // A free slot: after the lead fact, before the rest.
+        let mut output = vec![row("fact", "fact"), row("other", "fact")];
+        assert!(place(&mut output, found(false), 3));
+        assert_eq!(ids(&output), ["fact", "person", "other"]);
+        // A full result: a bare ask leaves it alone, an explicit identity ask replaces the last row.
+        let mut output = vec![row("fact", "fact"), row("other", "fact")];
+        assert!(!place(&mut output, found(false), 2));
+        assert_eq!(ids(&output), ["fact", "other"]);
+        assert!(place(&mut output, found(true), 2));
+        assert_eq!(ids(&output), ["fact", "person"]);
+        // The lead fact's own connection rows stay with it.
+        let mut with_basis = row("ctx", "entity_context");
+        with_basis["basis_memory_id"] = json!("fact");
+        let mut output = vec![row("fact", "fact"), with_basis, row("fact2", "fact")];
+        assert!(place(&mut output, found(false), 4));
+        assert_eq!(ids(&output), ["fact", "ctx", "person", "fact2"]);
+        // The same entity already delivered as a context stays as it is; two contexts are the
+        // whole budget.
+        let mut output = vec![row("person", "entity_context"), row("fact", "fact")];
+        assert!(place(&mut output, found(true), 6));
+        assert_eq!(ids(&output), ["person", "fact"]);
+        let mut output = vec![row("a", "entity_context"), row("b", "entity_context"), row("fact", "fact")];
+        assert!(!place(&mut output, found(true), 6));
+        assert_eq!(ids(&output), ["a", "b", "fact"]);
+    }
+
+    #[test]
+    fn only_a_bare_word_or_a_narrow_identity_frame_is_an_identity_ask() {
+        let ask = |word: &str, explicit| Some(Ask { word: word.into(), explicit });
+        for (text, expected) in [
+            ("Arlen", ask("arlen", false)),
+            ("  arlen?! ", ask("arlen", false)),
+            ("Who is Arlen?", ask("arlen", true)),
+            ("who was Arlen", ask("arlen", true)),
+            ("Who's Arlen?", ask("arlen", true)),
+            ("Why is Arlen?", ask("arlen", true)),
+            ("Tell me about Arlen.", ask("arlen", false)),
+            ("What do you know about Arlen?", ask("arlen", false)),
+            ("Do you know Arlen", ask("arlen", false)),
             ("What do you know about Arlen and Mira", None),
+            ("Why is Arlen late", None),
             ("Who is Arlen Hart?", None),
             ("Who is Arlen's manager", None),
             ("Arlen's", None),
             ("Arlen asked", None),
             ("who is", None),
+            ("why is", None),
             ("who", None),
             ("A", None),
             ("42", None),
             ("", None),
             ("What did Arlen say", None),
         ] {
-            assert_eq!(given_name(ask).as_deref(), word, "{ask:?}");
+            assert_eq!(given_name(text), expected, "{text:?}");
         }
     }
 }

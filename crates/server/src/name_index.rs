@@ -10,7 +10,7 @@
 //! Each completed build logs its size and time (`name_index_build`): the tripwire for
 //! moving to a writer-maintained SQLite phrase table.
 use memento_core::{Result, Store};
-use memento_domain::unicode::name_tokens;
+use memento_domain::unicode::{collision_tokens, name_tokens};
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
@@ -46,8 +46,9 @@ const TABLES: [&str; 3] = ["node_versions", "alias_fts", "candidates"];
 // Tripwire (J2 reuse decision): past either bound the in-memory cache gives way to a
 // writer-maintained SQLite phrase table.
 const BYTES_BUDGET: usize = 256 << 20;
-// Widest first-token bucket a given-name lookup reads (every version of every name).
-const FIRST_TOKEN_ROWS: usize = 256;
+// Widest posting list a collision check reads (every version of every name or alias spelling
+// one token). A wider one is not evidence either way: the caller declines.
+const TOKEN_ROWS: usize = 256;
 const BUILD_BUDGET_MS: u128 = 3_000;
 
 #[derive(Default, Debug, PartialEq)]
@@ -56,6 +57,9 @@ pub struct NameIndex {
     marks: [i64; 4],
     // First token -> (whole token sequence -> source rows that spell it).
     by_first: HashMap<String, HashMap<Vec<String>, Vec<(Kind, i64)>>>,
+    // Collision token (see `collision_tokens`) -> source rows spelling it anywhere in the name,
+    // gloss included. Collision evidence only; no lookup of a name reads it.
+    by_token: HashMap<String, Vec<(Kind, i64)>>,
     // Set while a build from scratch is incomplete; cleared and logged when it completes.
     building: Option<Instant>,
 }
@@ -82,6 +86,12 @@ impl NameIndex {
             let mut found = statement.query(rusqlite::params![self.marks[i], tops[i]])?;
             while let Some(row) = found.next()? {
                 let (rowid, text): (i64, String) = (row.get(0)?, row.get(1)?);
+                let mut spelled = collision_tokens(&text);
+                spelled.sort();
+                spelled.dedup();
+                for token in spelled {
+                    self.by_token.entry(token).or_default().push((*kind, rowid));
+                }
                 let tokens = name_tokens(&text);
                 if let Some(first) = tokens.first().cloned() {
                     self.by_first
@@ -138,16 +148,16 @@ impl NameIndex {
         found.sort();
         Ok(found)
     }
-    /// Source rows whose spelling starts with `token`, any length. `None` past
-    /// `FIRST_TOKEN_ROWS` rows: a first token that wide is not one person's given name.
-    fn first_token(&self, token: &str) -> Option<Vec<(Kind, i64)>> {
-        let rows = self
-            .by_first
+    /// Source rows spelling `token` anywhere (collision tokens), at most `TOKEN_ROWS` of them;
+    /// `None` when there are more. The copy stops one past the cap, so a wide posting list never
+    /// costs more than the cap while the index lock is held.
+    fn token_rows(&self, token: &str) -> Option<Vec<(Kind, i64)>> {
+        let mut rows = self
+            .by_token
             .get(token)
-            .map(|names| names.values().flatten().copied().collect::<Vec<_>>())
+            .map(|postings| postings.iter().copied().take(TOKEN_ROWS + 1).collect::<Vec<_>>())
             .unwrap_or_default();
-        (rows.len() <= FIRST_TOKEN_ROWS).then(|| {
-            let mut rows = rows;
+        (rows.len() <= TOKEN_ROWS).then(|| {
             rows.sort();
             rows
         })
@@ -162,6 +172,9 @@ impl NameIndex {
                 rows += postings.len();
                 bytes += 80 + name.iter().map(|t| 24 + t.len()).sum::<usize>() + 16 * postings.capacity();
             }
+        }
+        for (token, postings) in &self.by_token {
+            bytes += 64 + token.len() + 16 * postings.capacity();
         }
         (rows, bytes)
     }
@@ -231,15 +244,13 @@ pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Look
         Err(state) => state,
     })
 }
-/// The source rows whose spelling starts with `token`, read at the caller's cut under the
-/// same lock, building and busy rules as [`lookup`]. Ready with no rows means no such name,
-/// or a first token too wide to be one (see `FIRST_TOKEN_ROWS`). A proposal only: the caller
-/// re-reads every row live.
-pub fn first_token(db: &Connection, token: &str, until: Instant) -> Result<Lookup> {
-    Ok(match with_ready(db, until, |index| Ok(index.first_token(token).unwrap_or_default()))? {
-        Ok(found) => Lookup::Ready(found),
-        Err(state) => state,
-    })
+/// The source rows spelling the collision `token` anywhere in their name (see
+/// `memento_domain::unicode::collision_tokens`), read at the caller's cut under the same lock,
+/// building and busy rules as [`lookup`]. `None` when that cannot be shown complete: index not
+/// ready, lock busy until `until`, or more than `TOKEN_ROWS` postings. A proposal only: the
+/// caller re-reads every row live.
+pub fn token_rows(db: &Connection, token: &str, until: Instant) -> Result<Option<Vec<(Kind, i64)>>> {
+    Ok(with_ready(db, until, |index| Ok(index.token_rows(token)))?.ok().flatten())
 }
 // Runs `read` on this database's ready index after catching it up to the caller's cut;
 // `Err(Building | Busy)` when it cannot, never building one itself.

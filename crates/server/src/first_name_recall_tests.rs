@@ -69,13 +69,14 @@ fn identity_rows(rows: &[Value]) -> Vec<&Value> {
 #[test]
 fn a_first_name_identity_ask_gets_the_canonical_person_and_current_relationships() {
     let a = arlen();
+    // Explicit identity asks: the word is one of 25 carriers in ordinary notes here, which a bare
+    // or topic ask would not tolerate (see `a_bare_or_topic_ask_needs_a_word_few_records_carry`).
     for (prompt, scope) in [
         ("Who is Arlen?", Some("professional")),
         ("Who is Arlen?", None),
-        ("Arlen", None),
-        ("arlen", Some("professional")),
+        ("Why is Arlen?", None),
+        ("who was arlen", Some("professional")),
         ("who's Arlen", None),
-        ("Tell me about Arlen.", Some("professional")),
     ] {
         let (early, timings) = early_rows(&a.f, &early_request(prompt, scope));
         let early = early.unwrap_or_else(|| panic!("no early identity offer for {prompt:?} {scope:?}"));
@@ -148,7 +149,7 @@ fn only_a_narrow_identity_ask_takes_the_first_name_path() {
 
 #[test]
 fn a_real_namesake_or_pending_record_is_never_a_confident_first_name_match() {
-    let setups: [(&str, fn(&mut Arlen)); 7] = [
+    let setups: [(&str, fn(&mut Arlen)); 14] = [
         ("second person", |a| {
             a.f.add("Arlen Stone", "person", NAME_DATE, 0.5, 0.9, "professional");
         }),
@@ -161,15 +162,49 @@ fn a_real_namesake_or_pending_record_is_never_a_confident_first_name_match() {
         ("surname position", |a| {
             a.f.add("Mira Arlen", "person", NAME_DATE, 0.5, 0.9, "professional");
         }),
+        // Punctuation and gloss are part of a rival's spelling: none of these starts with the word
+        // as a name head would read it.
+        ("surname first with a comma", |a| {
+            a.f.add("Stone, Arlen", "person", NAME_DATE, 0.5, 0.9, "professional");
+        }),
+        ("parenthesised given name", |a| {
+            a.f.add("Alexander (Arlen) Stone", "person", NAME_DATE, 0.5, 0.9, "professional");
+        }),
+        ("word only in the gloss", |a| {
+            a.f.add("Hawthorn Annex \u{2014} Arlen's old office", "place", NAME_DATE, 0.5, 0.9, "professional");
+        }),
+        ("accented spelling", |a| {
+            a.f.add("Arl\u{e9}n Voss", "person", NAME_DATE, 0.5, 0.9, "professional");
+        }),
+        ("decomposed accent", |a| {
+            a.f.add("Arle\u{301}n Voss", "person", NAME_DATE, 0.5, 0.9, "professional");
+        }),
+        ("capitalised other spelling", |a| {
+            a.f.add("ARLEN-Quinn", "person", NAME_DATE, 0.5, 0.9, "professional");
+        }),
         ("exact one-word entity", |a| {
             a.f.add("Arlen", "person", NAME_DATE, 0.5, 0.9, "professional");
         }),
-        ("reviewed alias", |a| {
+        ("reviewed alias of another identity", |a| {
             a.f.store
                 .write(|tx| {
                     let db = tx.sql();
                     db.execute("INSERT INTO entity_merges SELECT 'reviewed-source',id,commit_id FROM node_versions WHERE id=?1 AND version=1", [&a.sibling])?;
                     db.execute("INSERT INTO alias_fts VALUES('reviewed-source','Arlen')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+        }),
+        // Several aliases of one other identity, spelled in other ways, still name a rival.
+        ("several aliases of another identity", |a| {
+            a.f.store
+                .write(|tx| {
+                    let db = tx.sql();
+                    for (n, spelling) in ["Al \"Arlen\" Hart", "stone, arlen", "ARLEN"].iter().enumerate() {
+                        let source = format!("reviewed-{n}");
+                        db.execute("INSERT INTO entity_merges SELECT ?1,id,commit_id FROM node_versions WHERE id=?2 AND version=1", params![source, a.org])?;
+                        db.execute("INSERT INTO alias_fts VALUES(?1,?2)", params![source, spelling])?;
+                    }
                     Ok(())
                 })
                 .unwrap();
@@ -307,7 +342,238 @@ fn the_identity_ask_over_http_skips_the_rarity_scan_early_and_full() {
     let row = full["memories"].as_array().unwrap().iter().find(|r| r["id"] == a.person.as_str()).expect("identity in the full result");
     assert_eq!((&row["text"], &row["connections"]), (&early["memories"][0]["text"], &early["memories"][0]["connections"]));
     assert_eq!((us(&full["timings"], "partial_population"), us(&full["timings"], "partial_df")), (0, 0), "{}", full["timings"]);
+    // The typo frame takes the same route end to end.
+    let why = runtime.block_on(call(&state, "GET", &ask("Why is Arlen?", true), None));
+    assert_eq!((&why["recall_stage"], &why["memories"][0]["id"]), (&json!("early"), &json!(a.person)), "{why}");
+    let why = runtime.block_on(call(&state, "GET", &ask("Why is Arlen?", false), None));
+    assert!(why["memories"].as_array().unwrap().iter().any(|r| r["id"] == a.person.as_str()), "{why}");
+    assert_eq!((us(&why["timings"], "partial_population"), us(&why["timings"], "partial_df")), (0, 0), "{}", why["timings"]);
     // A non-identity prompt about the same person keeps the rarity probe.
     let other = runtime.block_on(call(&state, "GET", &ask("Arlen asked about the lab", false), None));
     assert!(us(&other["timings"], "partial_df") > 0, "{}", other["timings"]);
+}
+
+// A person with one recorded connection, `extra` ordinary notes carrying the first name and no
+// other trace of it: the store a bare or topic ask is judged on.
+fn rory(extra: usize) -> (Fixture, String) {
+    let mut f = Fixture::new();
+    let person = f.add("Rory Pike", "person", NAME_DATE, 0.5, 0.99, "professional");
+    let org = f.add("Cobalt Quay", "organization", NAME_DATE, 0.2, 0.7, "professional");
+    for n in 0..extra {
+        f.add(&format!("Rory mentioned the harbor survey {n}"), "knowledge", NAME_DATE, 0.5, 0.0, "professional");
+    }
+    f.store.write(|tx| connected_fixture_edge(tx.sql(), "z-works", &person, "works_in", &org)).unwrap();
+    crate::name_index::build_now(&f.store);
+    (f, person)
+}
+
+#[test]
+fn a_bare_or_topic_ask_needs_a_word_few_records_carry() {
+    let bare = ["Rory", "rory?", "Tell me about Rory.", "What do you know about Rory?", "Do you know Rory"];
+    let (f, person) = rory(3);
+    // A bare word or topic frame is never offered eagerly on the early pass (it may be prose or a
+    // common word: `Tell me about Ruby`, `Bill`); the full request offers the one rare-word person.
+    for prompt in bare {
+        assert!(early_rows(&f, &early_request(prompt, Some("professional"))).0.is_none(), "{prompt}");
+        let full = f.recall(prompt, 6, true, Some("professional"));
+        let row = identity_rows(&full);
+        assert!(row.len() == 1 && row[0]["id"] == person.as_str(), "{prompt}: {full:?}");
+    }
+    for prompt in ["Who is Rory?", "Why is Rory?"] {
+        let early = early_rows(&f, &early_request(prompt, Some("professional"))).0.unwrap_or_else(|| panic!("{prompt}"));
+        assert_eq!((early.len(), early[0]["id"].as_str()), (1, Some(person.as_str())), "{prompt}");
+        assert!(early[0]["text"].as_str().unwrap().starts_with(LABEL), "{prompt}");
+        let full = f.recall(prompt, 6, true, Some("professional"));
+        assert!(full.iter().any(|r| r["id"] == person.as_str() && r["category"] == "entity_context"), "{prompt}: {full:?}");
+    }
+    // The word is now a common one in ordinary records: a bare or topic ask (`Tell me about
+    // Ruby`, `Bill`) takes the ordinary routes, while an explicit identity ask still names the one
+    // person.
+    let (f, person) = rory(20);
+    for prompt in bare {
+        assert!(early_rows(&f, &early_request(prompt, Some("professional"))).0.is_none(), "{prompt}");
+        assert!(identity_rows(&f.recall(prompt, 6, true, Some("professional"))).is_empty(), "{prompt}");
+    }
+    // 17 postings is the first count over the floor of 16 (3 and 6 notes above are under it).
+    for prompt in ["Who is Rory?", "Why is Rory?"] {
+        let early = early_rows(&f, &early_request(prompt, Some("professional"))).0.unwrap_or_else(|| panic!("{prompt}"));
+        assert_eq!(early[0]["id"], person.as_str(), "{prompt}");
+    }
+}
+
+#[test]
+fn a_connectionless_person_is_no_hit_early_or_full_and_never_takes_a_fact_s_slot() {
+    let mut f = Fixture::new();
+    let person = f.add("Sam Quill", "person", NAME_DATE, 0.5, 0.99, "professional");
+    let fact = f.add("Sam asked about the workshop schedule", "knowledge", NAME_DATE, 0.9, 0.9, "professional");
+    crate::name_index::build_now(&f.store);
+    for prompt in ["Who is Sam?", "Why is Sam?"] {
+        assert!(early_rows(&f, &early_request(prompt, Some("professional"))).0.is_none(), "{prompt}");
+        for limit in [1, 6] {
+            let full = f.recall(prompt, limit, true, Some("professional"));
+            // The partial route may still describe the person (unlabelled, "No recorded
+            // connections"); the first-name row never does.
+            assert!(identity_rows(&full).is_empty(), "{prompt} {limit}: {full:?}");
+            assert_eq!(full.first().map(|r| &r["id"]), Some(&json!(fact)), "{prompt} {limit}: {full:?}");
+        }
+    }
+    // A recorded connection makes it a hit; at limit 1 the lead fact still keeps its slot.
+    let sibling = f.add("Mira Quill", "person", NAME_DATE, 0.2, 0.7, "professional");
+    f.store.write(|tx| connected_fixture_edge(tx.sql(), "z-sibling", &person, "sibling_of", &sibling)).unwrap();
+    crate::name_index::build_now(&f.store);
+    let early = early_rows(&f, &early_request("Who is Sam?", Some("professional"))).0.unwrap();
+    assert_eq!(early[0]["id"], person.as_str());
+    let one = f.recall("Who is Sam?", 1, true, Some("professional"));
+    assert_eq!((one.len(), one[0]["id"].as_str()), (1, Some(fact.as_str())), "{one:?}");
+    let two = f.recall("Who is Sam?", 2, true, Some("professional"));
+    assert_eq!((two[0]["id"].as_str(), identity_rows(&two).len()), (Some(fact.as_str()), 1), "{two:?}");
+}
+
+#[test]
+fn the_persons_own_alias_is_no_rival_and_collisions_fold_case_script_and_composition() {
+    // Own alias: a reviewed alias that resolves to this very person leaves the ask unambiguous.
+    let a = arlen_notes(0.0);
+    a.f.store
+        .write(|tx| {
+            let db = tx.sql();
+            db.execute("INSERT INTO entity_merges SELECT 'own-source',id,commit_id FROM node_versions WHERE id=?1 AND version=1", [&a.person])?;
+            db.execute("INSERT INTO alias_fts VALUES('own-source','Arlen')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    crate::name_index::build_now(&a.f.store);
+    let early = early_rows(&a.f, &early_request("Who is Arlen?", Some("professional"))).0.expect("own alias is no rival");
+    assert_eq!(early[0]["id"], a.person.as_str());
+    // The Georgian cases SQLite's unicode61 tokenizer misses: `ანა` matches `ანა ბერი` there but
+    // neither `მირა ᲐᲜᲐ` nor `ᲐᲜᲐ მირა`, which the name reducer lowercases to the same token.
+    let georgian = |rival: Option<&str>| {
+        let mut f = Fixture::new();
+        let person = f.add("ანა ბერი", "person", NAME_DATE, 0.5, 0.99, "professional");
+        let org = f.add("Cobalt Quay", "organization", NAME_DATE, 0.2, 0.7, "professional");
+        f.store.write(|tx| connected_fixture_edge(tx.sql(), "z-works", &person, "works_in", &org)).unwrap();
+        if let Some(rival) = rival {
+            f.add(rival, "person", NAME_DATE, 0.5, 0.9, "professional");
+        }
+        crate::name_index::build_now(&f.store);
+        let early = early_rows(&f, &early_request("Who is ანა?", Some("professional"))).0;
+        let full = f.recall("Who is ანა?", 6, true, Some("professional"));
+        (early.is_some(), !identity_rows(&full).is_empty())
+    };
+    assert_eq!(georgian(None), (true, true));
+    for rival in ["მირა ᲐᲜᲐ", "ᲐᲜᲐ მირა", "ანა ნოდია"] {
+        assert_eq!(georgian(Some(rival)), (false, false), "{rival}");
+    }
+    // NFC and decomposed spellings of one accented name collide with each other and with the
+    // plain letter.
+    let accented = |rival: Option<&str>| {
+        let mut f = Fixture::new();
+        let person = f.add("\u{c9}la Voss", "person", NAME_DATE, 0.5, 0.99, "professional");
+        let org = f.add("Cobalt Quay", "organization", NAME_DATE, 0.2, 0.7, "professional");
+        f.store.write(|tx| connected_fixture_edge(tx.sql(), "z-works", &person, "works_in", &org)).unwrap();
+        if let Some(rival) = rival {
+            f.add(rival, "person", NAME_DATE, 0.5, 0.9, "professional");
+        }
+        crate::name_index::build_now(&f.store);
+        early_rows(&f, &early_request("Who is \u{c9}la?", Some("professional"))).0.is_some()
+    };
+    assert!(accented(None));
+    for rival in ["E\u{301}la Quinn", "Ela Hart", "Mira \u{c9}LA", "Mira E\u{301}la"] {
+        assert!(!accented(Some(rival)), "{rival:?}");
+    }
+}
+
+#[test]
+fn a_posting_list_too_wide_to_read_is_no_evidence() {
+    let mut f = Fixture::new();
+    for n in 0..300 {
+        f.add(&format!("Zed Person{n}"), "person", NAME_DATE, 0.5, 0.9, "professional");
+    }
+    f.add("Other Name", "person", NAME_DATE, 0.5, 0.9, "professional");
+    crate::name_index::build_now(&f.store);
+    let far = Instant::now() + std::time::Duration::from_secs(30);
+    let rows = |token: &str| f.store.read(|tx| crate::name_index::token_rows(tx.sql(), token, far)).unwrap();
+    assert_eq!(rows("zed"), None);
+    assert_eq!(rows("other").map(|found| found.len()), Some(1));
+    assert_eq!(rows("absent"), Some(Vec::new()));
+    assert!(early_rows(&f, &early_request("Who is Zed?", Some("professional"))).0.is_none());
+    assert!(identity_rows(&f.recall("Who is Zed?", 6, true, Some("professional"))).is_empty());
+}
+
+#[test]
+fn the_full_probe_stops_at_its_own_bound_and_keeps_every_other_row() {
+    use crate::anchors::{FIRST_NAME_PROBES as PROBES, FIRST_NAME_STALL as STALL};
+    let probes = || PROBES.with(|probes| probes.replace(0));
+    // Notes the ranking does not retrieve: the identity row is the only thing the ask answers with.
+    let a = arlen_notes(0.0);
+    probes();
+    let normal = a.f.recall("Who is Arlen?", 6, true, None);
+    assert_eq!((probes(), identity_rows(&normal).len()), (1, 1), "{normal:?}");
+    // The probe overruns its 200 ms bound: the request still succeeds on the partial route, the
+    // rows the ranking path found stay, and the identity row is simply not offered.
+    STALL.with(|stall| stall.set(std::time::Duration::from_millis(450)));
+    let started = Instant::now();
+    let stalled = a.f.recall("Who is Arlen?", 6, true, None);
+    STALL.with(|stall| stall.set(std::time::Duration::ZERO));
+    assert_eq!(probes(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(identity_rows(&stalled).is_empty(), "{stalled:?}");
+    assert!(stalled.iter().all(|row| normal.iter().any(|n| n["id"] == row["id"])), "{stalled:?}");
+    // Notes the ranking retrieves: nothing it found is dropped by the fallback.
+    let a = arlen();
+    let normal = a.f.recall("Who is Arlen?", 6, true, None);
+    STALL.with(|stall| stall.set(std::time::Duration::from_millis(450)));
+    let stalled = a.f.recall("Who is Arlen?", 6, true, None);
+    STALL.with(|stall| stall.set(std::time::Duration::ZERO));
+    let kept = |rows: &[Value]| rows.iter().filter(|r| r["category"] != "entity_context").map(|r| r["id"].clone()).collect::<Vec<_>>();
+    assert!(!kept(&normal).is_empty() && kept(&stalled) == kept(&normal), "{stalled:?} vs {normal:?}");
+    // No room, no probe: a result that cannot take a context never reads the name index.
+    probes();
+    assert!(a.f.recall("Who is Arlen?", 0, true, None).is_empty());
+    assert_eq!(probes(), 0);
+    assert!(early_rows(&a.f, &RecallRequest { limit: 0, ..early_request("Who is Arlen?", None) }).0.is_none());
+    assert_eq!(probes(), 0);
+}
+
+// 16,000 ordinary records carry the word and none is an entity: the probe never reads them (the
+// parent's full-text probe over entity-typed hits spent ~592k VM steps on this shape for no
+// eligible hit). A step budget, not a clock: every ask kind stays under it, and the words that
+// ordinary records do carry are declined by the capped posting read, not by a scan.
+#[test]
+fn the_probe_does_not_scale_with_ordinary_records_that_carry_the_word() {
+    let (f, person) = rory(0);
+    f.store
+        .write(|tx| {
+            let db = tx.sql();
+            let mut insert = db.prepare(
+                "INSERT INTO node_versions SELECT ?1,1,commit_id,'knowledge',?2,'active',NULL,NULL,NULL,0,'[\"professional\"]' FROM node_versions WHERE id=?3 AND version=1",
+            )?;
+            for n in 0..16_000 {
+                insert.execute(params![format!("bulk-{n:05}"), format!("Rory mentioned harbor survey number {n}"), person])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // The index catches up with the 16,000 new rows once, on its first read (as it does for any
+    // lookup); the probe itself is what the step budget measures.
+    f.store.read(|tx| crate::anchors::first_name_identity(tx.sql(), "Who is Rory?", None, Instant::now() + std::time::Duration::from_secs(30))).unwrap();
+    let steps = |prompt: &str| {
+        f.store
+            .read(|tx| {
+                let db = tx.sql();
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let counted = calls.clone();
+                db.progress_handler(1000, Some(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }));
+                let found = crate::anchors::first_name_identity(db, prompt, Some("professional"), Instant::now() + std::time::Duration::from_secs(30));
+                db.progress_handler(0, None::<fn() -> bool>);
+                Ok((found?.is_some(), calls.load(std::sync::atomic::Ordering::Relaxed) * 1000))
+            })
+            .unwrap()
+    };
+    let (hit, explicit) = steps("Who is Rory?");
+    assert!(hit && explicit < 60_000, "explicit ask: hit {hit}, {explicit} VM steps");
+    let (hit, bare) = steps("Rory");
+    assert!(!hit && bare < 60_000, "bare ask on a common word: hit {hit}, {bare} VM steps");
 }

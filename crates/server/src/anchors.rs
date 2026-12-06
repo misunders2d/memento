@@ -255,6 +255,14 @@ pub fn legacy(
 /// name alone, labelled a first-name match, or `None` whenever anything else could answer to the
 /// word (see `first_name`).
 pub use first_name::{identity as first_name_identity, place as place_first_name};
+#[cfg(test)]
+pub(crate) use first_name::{PROBES as FIRST_NAME_PROBES, STALL as FIRST_NAME_STALL};
+/// A recorded connection of an entity context row: any but an unconfirmed candidate name match.
+pub fn has_recorded_connection(row: &Value) -> bool {
+    row["connections"].as_array().is_some_and(|connections| {
+        connections.iter().any(|connection| connection["basis"] != "candidate_entity_match")
+    })
+}
 /// The provisional offer uses only the current exact-name contexts from the
 /// existing whole-prompt index. The full request still ranks every route.
 pub fn early_context(

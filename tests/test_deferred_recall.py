@@ -1002,15 +1002,16 @@ ARLEN = {'id': 'arlen', 'version': 1, 'category': 'entity_context', 'match': 'pa
                  'Connections: works_in Hawthorn Weave [organization; edge z-works].'}
 
 
-def test_identity_ask_early_row_is_offered_at_handover_labelled_partial_and_not_repeated(client, monkeypatch):
+@pytest.mark.parametrize('ask', ['Who is Arlen?', 'Why is Arlen?'])
+def test_identity_ask_early_row_is_offered_at_handover_labelled_partial_and_not_repeated(client, monkeypatch, ask):
     monkeypatch.setattr(bridge, 'RECALL_WAIT', .8)
     monkeypatch.setattr(bridge, 'EARLY_MARGIN', .2)
     gate = threading.Event()
     client.gates.append(gate)
-    client.routes[('Who is Arlen?', 'early')] = None, early_reply(ARLEN)
-    client.routes['Who is Arlen?'] = gate, {'memories': [ARLEN, INVOICE]}
+    client.routes[(ask, 'early')] = None, early_reply(ARLEN)
+    client.routes[ask] = gate, {'memories': [ARLEN, INVOICE]}
     started = time.monotonic()
-    offered = bridge.automatic(client.spool, 'identity', 'Who is Arlen?', harness='pi', turn='t1')
+    offered = bridge.automatic(client.spool, 'identity', ask, harness='pi', turn='t1')
     # The complete result was still in flight at the end of the foreground wait: the early row
     # is handed over once, labelled partial; nothing claims it is complete.
     assert .55 <= time.monotonic() - started < 1.5
@@ -1022,7 +1023,7 @@ def test_identity_ask_early_row_is_offered_at_handover_labelled_partial_and_not_
     late = bridge.recall_ready(client.spool, 'identity', 't1', token=offered['recall_token'], harness='pi')
     assert late['shown'] == ['invoice'] and 'incomplete' not in late
     assert '[memory:arlen]' not in late['context']
-    assert client.calls == ['Who is Arlen?', 'Who is Arlen?'] and client.early_calls == ['Who is Arlen?']
+    assert client.calls == [ask, ask] and client.early_calls == [ask]
 
 
 def test_identity_ask_full_result_that_lands_inside_the_wait_is_delivered_instead_of_the_early_row(client, monkeypatch):
