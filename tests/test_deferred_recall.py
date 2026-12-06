@@ -894,6 +894,33 @@ def test_full_result_ready_with_the_early_offer_is_delivered_instead_of_it(clien
     assert 'early_shown' not in bridge.recall_state(client.spool, 's')
 
 
+@pytest.mark.parametrize('harness,oversized', [('pi', True), ('claude', False), ('agy', False),
+                                               ('codex', False)])
+def test_full_result_keeps_its_foreground_window_when_early_cannot_help(
+        client, monkeypatch, harness, oversized):
+    item = dict(EARLY_ITEM, text='x' * 1000) if oversized else EARLY_ITEM
+    seed_early(client.spool, 's', 'long paste', [item])
+    invoice = dict(EARLY_ITEM, id='invoice', prefix='[memory:invoice] [fact] ', text=INVOICE['text'])
+    original_sleep = time.sleep
+
+    def finish_full(seconds):
+        state = bridge.recall_state(client.spool, 's')
+        assert 'early_shown' not in state
+        if 'ready' not in state:
+            client.spool.db.execute('BEGIN IMMEDIATE')
+            state['ready'] = dict(items=[invoice], query='long paste', token='seed-token',
+                                  fetched=time.time())
+            bridge.save_recall_state(client.spool, 's', state)
+            client.spool.commit()
+        original_sleep(seconds)
+
+    monkeypatch.setattr(bridge.time, 'sleep', finish_full)
+    offered = bridge.automatic(client.spool, 's', 'long paste', budget=500, harness=harness, turn='t1')
+    assert offered['shown'] == ['invoice'] and 'incomplete' not in offered
+    assert not offered.get('pending')
+    assert 'early_shown' not in bridge.recall_state(client.spool, 's')
+
+
 @pytest.mark.parametrize('case', ['empty', 'other_demand'])
 def test_early_pass_without_items_or_for_another_demand_is_not_handed_over(client, monkeypatch, case):
     monkeypatch.setattr(bridge, 'RECALL_WAIT', .4)

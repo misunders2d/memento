@@ -1969,6 +1969,7 @@ impl Retrieval {
             )?;
             // Same parked-candidate policy as the full request's final rows.
             cap_parked(tx.sql(), &mut rows, None, request.limit)?;
+            rows.retain(has_recorded_connection);
             Ok(rows)
         });
         timings.lap(Stage::NameAnchors, at);
@@ -2062,15 +2063,19 @@ fn current_offer(db: &rusqlite::Connection, output: &[Value]) -> Result<bool> {
         if row["historical"] != true
             && (records::meaningful(db, row)?
                 || row["tier"] == "raw"
-                || row["connections"].as_array().is_some_and(|c| {
-                    c.iter().any(|c| c["basis"] != "candidate_entity_match")
-                }))
+                || has_recorded_connection(row))
         {
             return Ok(true);
         }
     }
     Ok(false)
 }
+fn has_recorded_connection(row: &Value) -> bool {
+    row["connections"].as_array().is_some_and(|connections| {
+        connections.iter().any(|connection| connection["basis"] != "candidate_entity_match")
+    })
+}
+
 // Emission state shared by the legacy rows and, after them, the additive rows: the same
 // slot, two-context, category and duplicate-folding budgets.
 struct Emitter {
@@ -3977,7 +3982,9 @@ mod tests {
     fn early_names_keep_scope_forget_and_request_shape_fences() {
         let mut f = Fixture::new();
         let lena = f.add("Lena Marsh", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
-        f.add("Server", "concept", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        let server = f.add("Server", "concept", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        f.add("Unconnected Name", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        f.connect(&lena, &server);
         crate::name_index::build_now(&f.store);
         let prompt = "Ask Lena Marsh about the server";
         assert!(early_rows(&f, &early_request(prompt, Some("personal"))).0.is_some());
@@ -3986,6 +3993,8 @@ mod tests {
         // A one-word non-person name may be a common word in prose: left to the full request.
         let (rows, _) = early_rows(&f, &early_request("the server is down", Some("personal")));
         assert!(rows.is_none());
+        // A bare name offers no connected evidence and leaves the foreground wait intact.
+        assert!(early_rows(&f, &early_request("Ask Unconnected Name", Some("personal"))).0.is_none());
         // Not an automatic early request, or a period/raw-history filter: no early offer.
         let mut explicit = early_request(prompt, Some("personal"));
         explicit.automatic = false;

@@ -321,17 +321,16 @@ fn fill_in(
         .filter(|(id, _)| !skip.contains(id))
         .map(|(_, item)| item)
         .collect::<Vec<_>>();
-    let window = if window_first {
+    ordered.sort_by(|a, b| anchor_order(&a.0, &b.0));
+    if window_first {
         let mut seen = HashSet::new();
-        request.iter().filter(|t| seen.insert(*t)).take(64).cloned().collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
-    let outside = |row: &Value| {
-        let spelling = row["alias"].as_str().or_else(|| row["text"].as_str()).unwrap_or("");
-        !tokens(spelling).iter().any(|t| window.contains(t))
-    };
-    ordered.sort_by(|a, b| outside(&a.0).cmp(&outside(&b.0)).then_with(|| anchor_order(&a.0, &b.0)));
+        let window = request.iter().filter(|t| seen.insert(*t)).take(64).cloned().collect::<HashSet<_>>();
+        let outside = |row: &Value| {
+            let spelling = row["alias"].as_str().or_else(|| row["text"].as_str()).unwrap_or("");
+            !tokens(spelling).iter().any(|t| window.contains(t))
+        };
+        ordered.sort_by_cached_key(|(row, _)| outside(row));
+    }
     let mut out = Vec::new();
     for (item, light) in ordered {
         if out.len() >= want {

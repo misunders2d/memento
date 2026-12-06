@@ -46,6 +46,8 @@ STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
+# Leave the old full-result window for clients without a reliable same-turn claim.
+EARLY_MARGIN = .25
 # The service answers an automatic request within its own 15 s deadline counted from
 # that request's start; a full request that follows an early pass gets the worker
 # lifetime renewed to cover it, plus this much for the reply to arrive.
@@ -1333,17 +1335,17 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
                 **({'warning': True} if warning else {})}
     # This is a bounded local completion wait, not another HTTP request or an
     # idle poller. Detached work survives hook/process-group cancellation.
+    handover = until - EARLY_MARGIN
+    early_fits = True
     while time.monotonic() < until:
         state = recall_state(spool, conversation)
         if state.get('turn') != turn or state.get('latest', {}).get('token') != demand['token']:
             break
         early = state.get('early')
-        if not state.get('ready') and early and early['token'] == demand['token'] and early['items']:
-            # The early pass is back and the full result of this demand is not: hand over the
-            # early connected offer now, labelled partial, instead of holding it for the end
-            # of the wait. The full result follows through the late window and adds only rows
-            # this offer did not show (`after_early`); a result already ready is delivered
-            # instead of the early offer.
+        if (early_fits and not state.get('ready') and early and early['token'] == demand['token']
+                and early['items'] and (harness in ('pi', 'omp') or time.monotonic() >= handover)):
+            # Pi/OMP can claim the rest before the next model request in this turn. Other
+            # clients leave the existing foreground window for a complete result.
             spool.db.execute('BEGIN IMMEDIATE')
             state = recall_state(spool, conversation)
             early = state.get('early')
@@ -1352,6 +1354,12 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
                 state.pop('early')
                 save_recall_state(spool, conversation, state)
                 offered = recall_offer(spool, conversation, query, early, **options)
+                if not offered['shown']:
+                    # No usable context fits. Keep waiting for the full result and leave its
+                    # cache, update notice and exposures untouched by this attempted offer.
+                    spool.db.rollback()
+                    early_fits = False
+                    continue
                 state = recall_state(spool, conversation)
                 state['early_shown'] = {'token': early['token'], 'items': [
                     [item['id'], item.get('identity_version')] for item in early['items']
