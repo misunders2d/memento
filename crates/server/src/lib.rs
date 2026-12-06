@@ -139,10 +139,12 @@ pub struct RecallRequest {
     pub automatic: bool,
     #[serde(default)]
     pub context: String,
-    /// Automatic only: the names-first early pass. A prompt longer than the bounded
-    /// automatic query is searched with that bounded query (names and keywords still read
-    /// the whole prompt) under the three-second wait, labelled `semantic_pending`; the
-    /// client's own later request runs the semantic route on the full prompt.
+    /// Automatic only: the names-first early pass. When the whole-prompt name index finds
+    /// current exact-name context it is returned at once (before any embedding); otherwise
+    /// a prompt longer than the bounded automatic query is searched with that bounded query
+    /// (names and keywords still read the whole prompt) under the three-second wait. Both
+    /// are labelled `semantic_pending`; the client's own later request runs the semantic
+    /// route on the full prompt.
     #[serde(default)]
     pub early: bool,
     /// HTTP-only per-row diagnostics for returned rows; never changes selection or order.

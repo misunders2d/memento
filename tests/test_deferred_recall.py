@@ -803,15 +803,16 @@ def early_reply(*rows):
             'recall_stage': 'early'}
 
 
-def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_only_new_rows_late(client, monkeypatch):
-    monkeypatch.setattr(bridge, 'RECALL_WAIT', 1.5)  # Room for a loaded worker start.
+def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_only_new_rows_late(client):
     gate = threading.Event()
     client.gates.append(gate)
     client.routes[('long paste', 'early')] = None, early_reply(ORLA)
     client.routes['long paste'] = gate, {'memories': [ORLA, INVOICE]}
     started = time.monotonic()
     offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
-    assert time.monotonic() - started < 1.5  # Handed over before the wait ends.
+    # Handed over as soon as the early pass returned, not held for the end of the 3 s wait
+    # (the previous hand-over came at 2.75 s; this bound leaves room for a loaded worker start).
+    assert time.monotonic() - started < 2.2
     assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
     assert 'Recall partial (semantic_pending)' in offered['context'] and '[memory:orla]' in offered['context']
     assert 'part of memory search failed' not in offered['context']
@@ -827,19 +828,89 @@ def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_
     assert client.maximum == 1
 
 
-def test_full_result_inside_the_wait_replaces_the_early_offer_and_a_fitting_prompt_sends_one_request(client):
-    client.routes[('long paste', 'early')] = None, early_reply(ORLA)
-    client.routes['long paste'] = None, {'memories': [ORLA, INVOICE]}
-    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi')
-    assert offered['shown'] == ['orla', 'invoice'] and 'incomplete' not in offered and not offered.get('pending')
-    assert 'Recall partial' not in offered['context']
-    client.children[0].wait(timeout=2)
-    # A prompt that fits the bounded query: the early-flagged request is answered as final.
+def test_a_fitting_prompt_answered_as_final_sends_one_request(client):
+    # A prompt that fits the bounded query: the early-flagged request is answered as final
+    # (no `recall_stage`), so it is the complete result and no second request follows.
     client.routes['short'] = None, {'memories': [INVOICE]}
     offered = bridge.automatic(client.spool, 's2', 'short', harness='pi')
     assert offered['shown'] == ['invoice'] and not offered.get('pending')
+    assert 'Recall partial' not in offered['context'] and 'incomplete' not in offered
     client.children[-1].wait(timeout=2)
-    assert client.calls == ['long paste', 'long paste', 'short'] and client.early_calls == ['long paste']
+    assert client.calls == ['short'] and client.early_calls == []
+
+
+def seed_early(spool, conversation, query, items, *, token='seed-token'):
+    """A demand whose early pass already returned and whose full request is still running."""
+    state = dict(owner='seed-owner', deadline=time.time() + 30, active_slot='human',
+                 latest=dict(query=query, previous='', token=token),
+                 early=dict(items=items, incomplete='semantic_pending', early=True, query=query,
+                            token=token, fetched=time.time()))
+    spool.db.execute('BEGIN IMMEDIATE')
+    bridge.save_recall_state(spool, conversation, state)
+    spool.commit()
+
+
+EARLY_ITEM = dict(id='orla', prefix='[memory:orla] [fact] ', suggestion=False, media=False,
+                  text=ORLA['text'], rationale='', identity_version=1, version=None)
+
+
+def test_available_early_offer_is_delivered_at_once_not_at_the_end_of_the_wait(client):
+    # The full request has not returned and nothing else is ready: the validated early offer
+    # is handed over on the first look, labelled partial, with the demand's token for the
+    # late follow-up. No new HTTP request (no owner is started for a demand already running).
+    seed_early(client.spool, 's', 'long paste', [EARLY_ITEM])
+    started = time.monotonic()
+    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
+    assert time.monotonic() - started < .5
+    assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
+    assert 'Recall partial (semantic_pending): early context only.' in offered['context']
+    assert '[memory:orla]' in offered['context'] and offered['recall_token'] == 'seed-token'
+    state = bridge.recall_state(client.spool, 's')
+    assert 'early' not in state and state['early_shown'] == {'token': 'seed-token', 'items': [['orla', 1]]}
+    assert client.calls == []
+    # Delivered once: a later full result of that demand adds only rows the offer did not show.
+    ready = dict(items=[EARLY_ITEM, dict(EARLY_ITEM, id='invoice', prefix='[memory:invoice] [fact] ',
+                                         text=INVOICE['text'])], query='long paste', token='seed-token',
+                 fetched=time.time())
+    assert [item['id'] for item in bridge.after_early(state, ready)['items']] == ['invoice']
+
+
+def test_full_result_ready_with_the_early_offer_is_delivered_instead_of_it(client, monkeypatch):
+    # The full result of the same demand is ready when the wait looks: it supersedes the early
+    # offer (complete, not partial, nothing pending).
+    seed_early(client.spool, 's', 'long paste', [EARLY_ITEM])
+    invoice = dict(EARLY_ITEM, id='invoice', prefix='[memory:invoice] [fact] ', text=INVOICE['text'])
+    real, injected = bridge.save_recall_state, []
+    def saving(spool, conversation, state):
+        if not injected and state.get('latest', {}).get('token') == 'seed-token':
+            injected.append(1)  # The first save of this call: the worker's result lands now.
+            state = dict(state, ready=dict(items=[EARLY_ITEM, invoice], query='long paste',
+                                           token='seed-token', fetched=time.time()))
+        return real(spool, conversation, state)
+    monkeypatch.setattr(bridge, 'save_recall_state', saving)
+    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
+    assert offered['shown'] == ['orla', 'invoice'] and not offered.get('pending') and 'incomplete' not in offered
+    assert 'Recall partial' not in offered['context']
+    assert 'early_shown' not in bridge.recall_state(client.spool, 's')
+
+
+@pytest.mark.parametrize('case', ['empty', 'other_demand'])
+def test_early_pass_without_items_or_for_another_demand_is_not_handed_over(client, monkeypatch, case):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .4)
+    seed_early(client.spool, 's', 'long paste', [] if case == 'empty' else [EARLY_ITEM],
+               token='seed-token')
+    if case == 'other_demand':
+        # An early result that belongs to a replaced demand never reaches the current one.
+        client.spool.db.execute('BEGIN IMMEDIATE')
+        state = bridge.recall_state(client.spool, 's')
+        state['early']['token'] = 'older-demand'
+        bridge.save_recall_state(client.spool, 's', state)
+        client.spool.commit()
+    started = time.monotonic()
+    offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
+    assert time.monotonic() - started >= .35  # Waited out the wait: nothing to hand over.
+    assert offered['pending'] and not offered['context'] and 'incomplete' not in offered
+    assert 'early_shown' not in bridge.recall_state(client.spool, 's')
 
 
 def test_empty_early_pass_is_not_an_offer_and_a_failed_full_request_is_never_complete(client, monkeypatch):

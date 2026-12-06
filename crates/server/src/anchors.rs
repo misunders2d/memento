@@ -249,6 +249,18 @@ pub fn legacy(
     out.threshold = threshold;
     Ok(out)
 }
+/// The provisional offer uses only the current exact-name contexts from the
+/// existing whole-prompt index. The full request still ranks every route.
+pub fn early_context(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    limit: usize,
+    until: Instant,
+) -> Result<Vec<Value>> {
+    let (rows, _) = fill_in(db, query, scope, None, &HashSet::new(), limit.min(2), until, true)?;
+    Ok(rows)
+}
 /// Name offers for the additive phase (J2): exact names the whole prompt contains that main's
 /// selection did not deliver (found only past its token/bm25 window, or left over its
 /// budget), in main's anchor order and rendering, at most `want`. Parked entries are never
@@ -258,22 +270,50 @@ pub fn fill(
     db: &Connection,
     query: &str,
     scope: Option<&str>,
-    legacy_found: &BTreeMap<String, Value>,
+    legacy_found: Option<&BTreeMap<String, Value>>,
     skip: &HashSet<String>,
     want: usize,
     until: std::time::Instant,
+) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
+    fill_in(db, query, scope, legacy_found, skip, want, until, false)
+}
+/// [`fill`]; with `window_first` (the early offer, which has no main selection to defer to)
+/// names that main's own window would search (one token among the first 64 distinct request
+/// tokens) come before names only the whole prompt reaches, each group in main's anchor
+/// order: the order main's selection followed by its additive names would give.
+#[allow(clippy::too_many_arguments)]
+fn fill_in(
+    db: &Connection,
+    query: &str,
+    scope: Option<&str>,
+    legacy_found: Option<&BTreeMap<String, Value>>,
+    skip: &HashSet<String>,
+    want: usize,
+    until: std::time::Instant,
+    window_first: bool,
 ) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
     let request = tokens(query);
     let lookup = crate::name_index::lookup(db, &request, until)?;
     let mut found = BTreeMap::<String, (Value, bool)>::new();
     if let crate::name_index::Lookup::Ready(proposed) = &lookup {
         for (id, row) in resolve(db, &request, scope, proposed)? {
-            found.insert(id, (row, true));
+            // Before full ranking, keep specific names. One-word aliases and
+            // non-person names may be common words in prose or pasted logs.
+            let alias = row["alias"].as_str();
+            let spelling = alias.or_else(|| row["text"].as_str()).unwrap_or("");
+            if legacy_found.is_some()
+                || (row["type"] == "person" && alias.is_none())
+                || tokens(spelling).len() > 1
+            {
+                found.insert(id, (row, true));
+            }
         }
     }
     // Main's own rows keep their spelling and alias label.
-    for (id, row) in legacy_found {
-        found.insert(id.clone(), (row.clone(), false));
+    if let Some(legacy_found) = legacy_found {
+        for (id, row) in legacy_found {
+            found.insert(id.clone(), (row.clone(), false));
+        }
     }
     let spelled = spellings(found.values().map(|(row, _)| row));
     let mut ordered = found
@@ -281,7 +321,17 @@ pub fn fill(
         .filter(|(id, _)| !skip.contains(id))
         .map(|(_, item)| item)
         .collect::<Vec<_>>();
-    ordered.sort_by(|a, b| anchor_order(&a.0, &b.0));
+    let window = if window_first {
+        let mut seen = HashSet::new();
+        request.iter().filter(|t| seen.insert(*t)).take(64).cloned().collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    let outside = |row: &Value| {
+        let spelling = row["alias"].as_str().or_else(|| row["text"].as_str()).unwrap_or("");
+        !tokens(spelling).iter().any(|t| window.contains(t))
+    };
+    ordered.sort_by(|a, b| outside(&a.0).cmp(&outside(&b.0)).then_with(|| anchor_order(&a.0, &b.0)));
     let mut out = Vec::new();
     for (item, light) in ordered {
         if out.len() >= want {
@@ -2355,6 +2405,129 @@ mod name_anchor_scale {
                 Ok(())
             })
             .unwrap();
+    }
+    // The early offer never shows a name the full request would not put first: names main's
+    // own window searches come before names only the whole prompt reaches, so well-evidenced
+    // generic phrases in a pasted tail cannot displace the asked-about names.
+    #[test]
+    fn early_context_is_what_main_plus_additive_names_would_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        build(&store, 300, 50);
+        crate::name_index::build_now(&store);
+        let prose = (0..80).map(|i| format!("plain{i:02}x")).collect::<Vec<_>>().join(" ");
+        let tail = "error handling cargo test health check unit test pull request rate limit";
+        let ids = |rows: &[Value]| {
+            let mut ids = rows.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        for (case, prompt, same) in [
+            ("names_in_window_phrases_in_tail", format!("Lee Varga sees this on Orbit Kestrel. {prose}\n{tail}"), true),
+            ("names_only_at_end", format!("{prose}\nThen ask Lee Varga about Orbit Kestrel."), true),
+            // Measured boundary: main also offers the one-word common names ("test",
+            // "request") that the early offer leaves to the full request, so the two sets can
+            // differ when a prompt names well-evidenced generic entities; the early rows are
+            // then only ever whole multi-word or person names.
+            ("generic_phrases_in_window", format!("Check {tail} first. {prose}\nThen ask Lee Varga."), false),
+        ] {
+            let deadline = Instant::now() + Duration::from_millis(750);
+            let early = store.read_until(deadline, |tx| early_context(tx.sql(), &prompt, None, 6, deadline)).unwrap();
+            // The full request's own name rows: main's automatic selection, then the additive
+            // whole-prompt names into the contexts it left (the retrieval order).
+            let main = store
+                .read(|tx| {
+                    let db = tx.sql();
+                    let legacy = legacy(db, &prompt, 6, None, true)?;
+                    let mut out = legacy.anchors.clone();
+                    let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+                    let free = 2usize.saturating_sub(out.len());
+                    let until = Instant::now() + Duration::from_secs(5);
+                    out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until)?.0);
+                    Ok(out)
+                })
+                .unwrap();
+            assert!(!early.is_empty(), "{case}");
+            if same {
+                assert_eq!(ids(&early), ids(&main), "{case}");
+            } else {
+                // w060..w067 are the multi-word phrase entities; the common one-word names are w000..w059.
+                assert!(early.iter().all(|r| {
+                    let id = r["id"].as_str().unwrap();
+                    id == "i-lee" || id.strip_prefix('w').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 60)
+                }), "{case}: {early:?}");
+            }
+        }
+    }
+    #[test]
+    fn early_context_uses_specific_live_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        build(&store, 300, 50);
+        crate::name_index::build_now(&store);
+        let prompt = "Lee Varga sees a build error in the server log.";
+        let read = |scope| {
+            let deadline = Instant::now() + Duration::from_millis(750);
+            store.read_until(deadline, |tx| early_context(tx.sql(), prompt, scope, 2, deadline))
+        };
+        let rows = read(Some("personal")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "i-lee");
+        assert!(read(Some("professional")).unwrap().is_empty());
+        store
+            .write(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO forgotten_targets VALUES('i-lee','c0','node')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(read(Some("personal")).unwrap().is_empty());
+    }
+
+    // Names-first early offer on the J2 scale fixture: what it returns and what it costs next
+    // to main's own name selection (the full request's first name stage), same store.
+    // cargo test --release -p memento-server --lib -- early_names_scale --ignored --nocapture
+    #[test]
+    #[ignore = "scale measurement; run explicitly in a release build"]
+    fn early_names_scale_latency() {
+        use crate::{RecallRequest, recall_timings::RecallTimings, retrieval::Retrieval};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        build(&store, 120_000, 30_000);
+        let at = Instant::now();
+        crate::name_index::build_now(&store);
+        eprintln!("name index built in {:?}", at.elapsed());
+        for (case, prompt, intended) in prompts() {
+            let request = RecallRequest { query: prompt.clone(), limit: 6, automatic: true, early: true, ..Default::default() };
+            let mut best_early = Duration::MAX;
+            let mut rows = None;
+            for _ in 0..3 {
+                let timings = RecallTimings::default();
+                let at = Instant::now();
+                rows = Retrieval::early_names(&store, &request, Instant::now() + Duration::from_secs(3), &timings).unwrap();
+                best_early = best_early.min(at.elapsed());
+            }
+            let ids = rows.as_ref().map(|r| r.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>());
+            // The full request's own name rows: main's automatic selection, then the additive
+            // whole-prompt names into the contexts it left.
+            let full = |db: &Connection| -> Result<Vec<Value>> {
+                let legacy = legacy(db, &prompt, 6, None, true)?;
+                let mut out = legacy.anchors.clone();
+                let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+                let free = 2usize.saturating_sub(out.len());
+                let until = Instant::now() + Duration::from_secs(5);
+                out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until)?.0);
+                Ok(out)
+            };
+            let (main_t, main) = store.read(|tx| Ok(best(tx.sql(), &|| full(tx.sql())))).unwrap();
+            let main = main.map(|r| r.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>());
+            eprintln!(
+                "{case}: tokens={} early offer {:?} in {best_early:?} (intended {intended:?}) | full request name rows (automatic selection + additive) {:?} in {main_t:?}",
+                tokens(&prompt).len(), ids, main
+            );
+        }
     }
     #[test]
     #[ignore = "scale measurement; run explicitly in a release build"]

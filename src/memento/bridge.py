@@ -46,10 +46,6 @@ STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
-# Names-first early pass: its labelled-partial offer is handed over this long before the
-# wait ends, so it reaches the agent inside the wait; a full result ready before then is
-# delivered instead.
-EARLY_MARGIN = .25
 # The service answers an automatic request within its own 15 s deadline counted from
 # that request's start; a full request that follows an early pass gets the worker
 # lifetime renewed to cover it, plus this much for the reply to arrive.
@@ -997,10 +993,8 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
                      (' [excerpt]' if excerpt != query else '') + '. Check applicability to the current request.')
     partial = result.get('incomplete')
     if partial == 'semantic_pending':
-        # The early pass: names and keywords over the whole prompt plus a semantic search
-        # of the bounded (shortened) query; the full-prompt request of this demand follows.
-        lines.append('Recall partial (semantic_pending): names, keywords and a shortened-query search '
-                     'only; the full-prompt search may add context later.')
+        lines.append('Recall partial (semantic_pending): early context only. '
+                     'The full search may add context later.')
     elif partial:
         # Never presented as complete recall, even with no item that fits. A notice that
         # does not fit the budget delivers no context at all (items without it would read
@@ -1339,16 +1333,17 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
                 **({'warning': True} if warning else {})}
     # This is a bounded local completion wait, not another HTTP request or an
     # idle poller. Detached work survives hook/process-group cancellation.
-    handover = until - EARLY_MARGIN
     while time.monotonic() < until:
         state = recall_state(spool, conversation)
         if state.get('turn') != turn or state.get('latest', {}).get('token') != demand['token']:
             break
         early = state.get('early')
-        if (not state.get('ready') and early and early['token'] == demand['token'] and early['items']
-                and time.monotonic() >= handover):
-            # The full result missed the wait: hand over the early connected offer, labelled
-            # partial. The full result of the same demand follows through the late window.
+        if not state.get('ready') and early and early['token'] == demand['token'] and early['items']:
+            # The early pass is back and the full result of this demand is not: hand over the
+            # early connected offer now, labelled partial, instead of holding it for the end
+            # of the wait. The full result follows through the late window and adds only rows
+            # this offer did not show (`after_early`); a result already ready is delivered
+            # instead of the early offer.
             spool.db.execute('BEGIN IMMEDIATE')
             state = recall_state(spool, conversation)
             early = state.get('early')

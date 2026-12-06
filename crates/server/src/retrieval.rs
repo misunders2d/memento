@@ -904,7 +904,7 @@ impl Retrieval {
             return Ok(());
         }
         let delivered = emit.output.iter().map(|r| key(r).to_owned()).collect::<HashSet<_>>();
-        let (names, lookup) = anchors::fill(db, &request.query, scope, found, &delivered, free, soft)?;
+        let (names, lookup) = anchors::fill(db, &request.query, scope, Some(found), &delivered, free, soft)?;
         if let Some(coverage) = lookup.coverage() {
             timings.name_coverage(coverage);
         }
@@ -1935,6 +1935,57 @@ impl Retrieval {
         Ok(result)
     }
 }
+impl Retrieval {
+    /// Names-first early pass: the exact-name contexts the whole-prompt name index finds
+    /// on a fresh read, returned before any embedding or broad SQL. `None` (the early pass
+    /// then runs as before) when the request is not an automatic early request, a period
+    /// or raw-history filter applies, the index is not ready, nothing is named, or the
+    /// read missed its own 750 ms budget. Rows come from the same live visibility, scope,
+    /// forgetting, merge and parked-candidate rules as the full request's name rows; the
+    /// response is labelled `semantic_pending` (never complete) and the client's full
+    /// request of the same demand follows.
+    pub(crate) fn early_names(
+        store: &Store,
+        request: &RecallRequest,
+        early_deadline: Instant,
+        timings: &RecallTimings,
+    ) -> Result<Option<Vec<Value>>> {
+        if !(request.automatic && request.early)
+            || request.since.is_some()
+            || request.source.is_some()
+            || Period::of(request)?.is_some()
+        {
+            return Ok(None);
+        }
+        let at = Instant::now();
+        let names_deadline = early_deadline.min(at + EARLY_NAMES_DEADLINE);
+        let read = store.read_until(names_deadline, |tx| {
+            let mut rows = anchors::early_context(
+                tx.sql(),
+                &request.query,
+                request.scope.as_deref(),
+                request.limit,
+                names_deadline,
+            )?;
+            // Same parked-candidate policy as the full request's final rows.
+            cap_parked(tx.sql(), &mut rows, None, request.limit)?;
+            Ok(rows)
+        });
+        timings.lap(Stage::NameAnchors, at);
+        match read {
+            Ok(mut rows) if !rows.is_empty() && Instant::now() < names_deadline => {
+                timings.early();
+                timings.pass("hot");
+                timings.count(Count::Named, rows.len());
+                if request.explain {
+                    Self::explain_positional(&mut rows, false);
+                }
+                Ok(Some(rows))
+            }
+            _ => Ok(None),
+        }
+    }
+}
 impl Recall for Retrieval {
     fn recall(&self, request: &RecallRequest, deadline: Instant) -> Result<Vec<Value>> {
         self.recall_timed(request, deadline, &RecallTimings::default())
@@ -1948,6 +1999,10 @@ impl Recall for Retrieval {
         let at = Instant::now();
         // The early pass is useful only inside the client's three-second wait.
         let early_deadline = deadline.min(at + EARLY_DEADLINE);
+        if let Some(rows) = Self::early_names(&self.store, request, early_deadline, timings)? {
+            return Ok(rows);
+        }
+        let at = Instant::now();
         let encoded = self.encode(request, deadline, early_deadline, timings);
         timings.lap(Stage::Embedding, at);
         let (vector, query) = encoded?;
@@ -2105,6 +2160,8 @@ fn follows_up(query: &str, context: &str) -> bool {
 const AUTO_QUERY_TOKENS: usize = 96;
 /// Deadline of a names-first early pass that encoded the bounded query.
 const EARLY_DEADLINE: Duration = Duration::from_secs(3);
+/// Exact names have their own small budget so a miss leaves time for ranking.
+const EARLY_NAMES_DEADLINE: Duration = Duration::from_millis(750);
 /// J1: the most recent context tokens a follow-up keeps as its antecedent.
 const ANTECEDENT_TOKENS: usize = 16;
 /// J1 adaptive: request time an automatic full-text encode must leave for the bounded
@@ -3869,6 +3926,103 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 0);
+    }
+    // Names-first early offer: what it returns is the full request's own name row, under the
+    // same live fences, and it stays silent where the full request must decide.
+    fn early_request(prompt: &str, scope: Option<&str>) -> RecallRequest {
+        RecallRequest {
+            query: prompt.into(),
+            limit: 6,
+            automatic: true,
+            early: true,
+            scope: scope.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+    fn early_rows(f: &Fixture, request: &RecallRequest) -> (Option<Vec<Value>>, RecallTimings) {
+        let timings = RecallTimings::default();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let rows = Retrieval::early_names(&f.store, request, deadline, &timings).unwrap();
+        (rows, timings)
+    }
+    #[test]
+    fn early_names_offer_the_full_requests_connected_name_row_labelled_partial() {
+        let mut f = Fixture::new();
+        let lena = f.add("Lena Marsh", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        let lab = f.add("Quartz Lab", "project", "2020-01-01T00:00:00Z", 0.5, 0.8, "personal");
+        f.connect(&lena, &lab);
+        f.add("Quartz calibration runs weekly in the lab", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        crate::name_index::build_now(&f.store);
+        let prompt = "Please ask Lena Marsh what changed";
+        let (rows, timings) = early_rows(&f, &early_request(prompt, Some("personal")));
+        let rows = rows.expect("a named prompt gets an early offer");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0]["id"].as_str(), rows[0]["category"].as_str()), (Some(lena.as_str()), Some("entity_context")));
+        // Connected context, not a bare name.
+        assert!(rows[0]["connections"].as_array().is_some_and(|c| !c.is_empty()), "{:?}", rows[0]);
+        // Labelled partial, never complete; the full request of this demand still runs.
+        assert!(timings.is_early());
+        assert_eq!((timings.status(), timings.incomplete_class()), ("semantic_pending", Some("pending")));
+        // The same row (identical text and connections) is what the full request delivers.
+        let full = f.recall(prompt, 6, true, Some("personal"));
+        let same = full.iter().find(|r| r["id"] == rows[0]["id"] && r["category"] == "entity_context").unwrap();
+        assert_eq!((&same["text"], &same["connections"]), (&rows[0]["text"], &rows[0]["connections"]));
+        // A paraphrase that names nobody has no early offer: the early pass runs as before.
+        let (none, timings) = early_rows(&f, &early_request("who looks after the weekly calibration", Some("personal")));
+        assert!(none.is_none() && !timings.is_early());
+        // Only whole spellings: a partial token does not name the entity.
+        assert!(early_rows(&f, &early_request("Lena asked about the lab", Some("personal"))).0.is_none());
+    }
+    #[test]
+    fn early_names_keep_scope_forget_and_request_shape_fences() {
+        let mut f = Fixture::new();
+        let lena = f.add("Lena Marsh", "person", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        f.add("Server", "concept", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+        crate::name_index::build_now(&f.store);
+        let prompt = "Ask Lena Marsh about the server";
+        assert!(early_rows(&f, &early_request(prompt, Some("personal"))).0.is_some());
+        // Another scope never sees the personal entity.
+        assert!(early_rows(&f, &early_request(prompt, Some("professional"))).0.is_none());
+        // A one-word non-person name may be a common word in prose: left to the full request.
+        let (rows, _) = early_rows(&f, &early_request("the server is down", Some("personal")));
+        assert!(rows.is_none());
+        // Not an automatic early request, or a period/raw-history filter: no early offer.
+        let mut explicit = early_request(prompt, Some("personal"));
+        explicit.automatic = false;
+        assert!(early_rows(&f, &explicit).0.is_none());
+        let mut late = early_request(prompt, Some("personal"));
+        late.early = false;
+        assert!(early_rows(&f, &late).0.is_none());
+        for filter in [|r: &mut RecallRequest| r.memory_since = Some("2020-01-01T00:00:00Z".into()),
+                       |r: &mut RecallRequest| r.since = Some("2020-01-01T00:00:00Z".into()),
+                       |r: &mut RecallRequest| r.source = Some("synthetic".into())] {
+            let mut request = early_request(prompt, Some("personal"));
+            filter(&mut request);
+            assert!(early_rows(&f, &request).0.is_none(), "{request:?}");
+        }
+        // A forget committed after the name index was built is honoured on the live read.
+        f.store
+            .write(|tx| {
+                tx.sql().execute("INSERT INTO forgotten_targets SELECT ?1,commit_id,'node' FROM node_versions WHERE id=?1", [&lena])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(early_rows(&f, &early_request(prompt, Some("personal"))).0.is_none());
+    }
+    #[test]
+    fn early_names_label_same_spelled_entries_without_merging_them() {
+        let mut f = Fixture::new();
+        let one = f.add("Mark Petrov", "person", "2020-01-01T00:00:00Z", 0.5, 0.82, "personal");
+        let two = f.add("Mark Petrov", "person", "2020-01-01T00:00:00Z", 0.5, 0.81, "personal");
+        crate::name_index::build_now(&f.store);
+        let (rows, _) = early_rows(&f, &early_request("What did Mark Petrov send?", Some("personal")));
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), 2);
+        for id in [&one, &two] {
+            let row = rows.iter().find(|r| r["id"] == *id).unwrap();
+            assert_eq!(row["same_name_count"], 2);
+            assert!(row["text"].as_str().unwrap().contains("not merged"));
+        }
     }
     #[test]
     fn t3_partial_same_spelling_reports_ambiguity_without_merging() {
