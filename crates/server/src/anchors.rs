@@ -142,11 +142,99 @@ pub struct Legacy {
 ///   name's exact priority at any population.
 /// The population threshold is the partial lookup's, on the same snapshot and scope.
 /// Unrelated growth only raises it, so it can only return a name to main's order.
+#[derive(Default)]
+struct NamePopulation {
+    threshold: Option<i64>,
+    at_least: i64,
+    max_threshold: Option<i64>,
+}
+
+impl NamePopulation {
+    // Beyond the fixed floor, rarity is exactly active >= 100 * df.
+    // Reuse a witnessed population bound on the same read snapshot.
+    fn is_rare(
+        &mut self,
+        db: &Connection,
+        active: &str,
+        scope: Option<&str>,
+        df: impl Fn(i64) -> Result<i64>,
+        stage: Option<Stage>,
+    ) -> Result<bool> {
+        const FLOOR: i64 = 16;
+        if df(FLOOR + 1)? <= FLOOR {
+            return Ok(true);
+        }
+        if let Some(threshold) = self.threshold {
+            return Ok(threshold > FLOOR && df(threshold + 1)? <= threshold);
+        }
+        let max_threshold = if let Some(upper) = self.max_threshold {
+            upper
+        } else {
+            let versions: i64 =
+                db.query_row("SELECT count(*) FROM node_versions", [], |r| r.get(0))?;
+            let upper = FLOOR.max(versions / 100);
+            self.max_threshold = Some(upper);
+            upper
+        };
+        let frequency = df(max_threshold + 1)?;
+        if frequency > max_threshold {
+            return Ok(false);
+        }
+        let needed = frequency * 100;
+        if needed <= self.at_least {
+            return Ok(true);
+        }
+        let at = Instant::now();
+        let eligible: rusqlite::Result<i64> = db.query_row(
+            &format!("SELECT count(*) FROM (SELECT 1 FROM node_versions n WHERE {active} LIMIT ?3)"),
+            params![Option::<i64>::None, scope, needed],
+            |r| r.get(0),
+        );
+        if let Some(stage) = stage {
+            note(stage, at);
+        }
+        let eligible = eligible?;
+        if eligible == needed {
+            self.at_least = needed;
+            Ok(true)
+        } else {
+            self.threshold = Some(FLOOR.max(eligible / 100));
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn name_rarity_keeps_the_exact_scoped_boundary_without_counting_every_match() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE node_versions (scope TEXT);
+         WITH RECURSIVE fixtures(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixtures WHERE n < 4000)
+         INSERT INTO node_versions SELECT CASE WHEN n <= 2000 THEN 'owner' ELSE 'other' END FROM fixtures;",
+    )
+    .unwrap();
+    let mut population = NamePopulation::default();
+    let mut rare = |frequency: i64| {
+        population
+            .is_rare(&db, "n.scope=?2", Some("owner"), |limit| Ok(frequency.min(limit)), None)
+            .unwrap()
+    };
+    assert!(rare(16));
+    assert!(!rare(41));
+    assert!(rare(20));
+    assert!(rare(19));
+    assert!(!rare(21));
+    assert!(rare(20));
+    assert_eq!(population.at_least, 2000);
+    assert_eq!(population.threshold, Some(20));
+}
+
 fn common_name(
     db: &Connection,
     item: &Value,
     scope: Option<&str>,
-    threshold: &mut Option<i64>,
+    population: &mut NamePopulation,
     aliases: Option<&Vec<String>>,
 ) -> Result<bool> {
     if item["type"] == "person" {
@@ -157,7 +245,6 @@ fn common_name(
     if aliases.is_some_and(|spellings| spellings.iter().any(|alias| tokens(alias) != name)) {
         return Ok(false);
     }
-    const FLOOR: i64 = 16;
     let active = format!(
         "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
@@ -185,15 +272,7 @@ fn common_name(
         }
         Ok(count)
     };
-    if df(FLOOR + 1)? <= FLOOR {
-        return Ok(false);
-    }
-    if threshold.is_none() {
-        let count = db.query_row(&format!("SELECT count(*) FROM node_versions n WHERE {active}"), params![Option::<i64>::None, scope], |r| r.get::<_, i64>(0))?;
-        *threshold = Some(FLOOR.max(count / 100));
-    }
-    let threshold = threshold.unwrap();
-    Ok(threshold <= FLOOR || df(threshold + 1)? > threshold)
+    Ok(!population.is_rare(db, &active, scope, df, None)?)
 }
 pub fn legacy(
     db: &Connection,
@@ -216,7 +295,7 @@ pub fn legacy(
     let mut ordered = found.into_values().collect::<Vec<_>>();
     ordered.sort_by(anchor_order);
     let mut counted = 0;
-    let mut threshold = None;
+    let mut population = NamePopulation::default();
     for (i, item) in ordered
         .into_iter()
         .enumerate()
@@ -237,7 +316,7 @@ pub fn legacy(
             if i < budget * 2 && out.gate < budget {
                 out.gate += 1;
             }
-            if defer_parked && !partial_view && common_name(db, &item, scope, &mut threshold, aliases.get(item["id"].as_str().unwrap_or("")))? {
+            if defer_parked && !partial_view && common_name(db, &item, scope, &mut population, aliases.get(item["id"].as_str().unwrap_or("")))? {
                 out.common.push(anchor);
                 continue;
             }
@@ -248,7 +327,7 @@ pub fn legacy(
             break;
         }
     }
-    out.threshold = threshold;
+    out.threshold = population.threshold;
     Ok(out)
 }
 /// The one current person a narrow identity ask (`Who is Arlen?`, bare `Arlen`) names by given
@@ -1065,12 +1144,7 @@ fn partials(
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    // A token is rare when at most `threshold` = max(16, active/100) eligible nodes carry it.
-    // Lazy (debate 2 item 2): a df probe capped at 17 settles every token with df <= 16 (rare
-    // at any population); only a token past it needs the population count, read at most once
-    // on this cut, and then the probe capped at threshold + 1 as before.
-    // `seed`: the same snapshot's threshold when the common-word check already counted it.
-    let mut threshold: Option<i64> = seed;
+    let mut population = NamePopulation { threshold: seed, ..NamePopulation::default() };
     let df = |token: &str, cap: i64| -> Result<i64> {
         let at = Instant::now();
         let df = db.query_row(
@@ -1103,23 +1177,9 @@ fn partials(
         let mut rare = Vec::new();
         for token in &overlap {
             if !rarity.contains_key(token) {
-                const FLOOR: i64 = 16;
-                let rare = if df(token, FLOOR + 1)? <= FLOOR {
-                    true
-                } else {
-                    if threshold.is_none() {
-                        let at = Instant::now();
-                        let active_count = db.query_row(
-                            &format!("SELECT count(*) FROM node_versions n WHERE {active}"),
-                            params![Option::<i64>::None, scope],
-                            |r| r.get::<_, i64>(0),
-                        );
-                        note(Stage::PartialPopulation, at);
-                        threshold = Some(FLOOR.max(active_count? / 100));
-                    }
-                    let threshold = threshold.unwrap();
-                    threshold > FLOOR && df(token, threshold + 1)? <= threshold
-                };
+                let rare = population.is_rare(
+                    db, &active, scope, |cap| df(token, cap), Some(Stage::PartialPopulation),
+                )?;
                 rarity.insert(token.clone(), rare);
             }
             if rarity[token] {
