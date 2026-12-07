@@ -766,19 +766,25 @@ impl Retrieval {
         timings.count(Count::Finished, records.len());
         clock = timings.lap(Stage::Finish, clock);
         let mut emit = Emitter::new(named);
-        Self::emit_rows(&inputs, &mut emit, records, &and_targets, &or_only)?;
+        let emitted = Self::emit_rows(&inputs, &mut emit, records, &and_targets, &or_only);
         clock = timings.lap(Stage::Rows, clock);
         timings.absorb_notes(false);
+        emitted?;
         if period.is_none() {
             let before = emit.output.len();
             // A narrow given-name ask the one current person answers needs no partial-name
             // lookup (its rarity scan counts the whole population): the same row the early
             // pass offers, found under its own short bound. Anything else about the word, or
             // an answer that cannot be placed or finished in time, takes the partial route.
-            let named = request.automatic
-                && contexts(&emit.output) < 2.min(limit)
-                && Self::first_name(&inputs, &emit.facts, &mut emit.output)?;
-            if !named {
+            let named = if request.automatic && contexts(&emit.output) < 2.min(limit) {
+                Self::first_name(&inputs, &emit.facts, &mut emit.output)
+            } else {
+                Ok(false)
+            };
+            let partials = named.and_then(|named| {
+                if named {
+                    return Ok(());
+                }
                 anchors::add_partials(
                     db,
                     &request.query,
@@ -790,8 +796,13 @@ impl Retrieval {
                     limit,
                     threshold,
                     request.automatic,
-                )?;
+                )
+            });
+            if partials.is_err() {
+                timings.lap(Stage::PartialAnchors, clock);
+                timings.absorb_notes(false);
             }
+            partials?;
             timings.count(Count::PartialAnchors, emit.output.len().saturating_sub(before));
             // Placement writes `output` directly; the emitter's id set follows it (review B F1)
             // so no later stage can deliver a placed partial entity a second time.
@@ -3239,6 +3250,42 @@ mod tests {
             assert!(edges.iter().all(|e| e["id"] != bio && e["id"] != coworker));
             assert!(rows.len() <= 6);
         }
+    }
+    #[test]
+    fn t3_partial_names_below_the_vector_floor_skip_rarity_reads() {
+        let mut f = Fixture::new();
+        f.add(
+            "Juniper Vale",
+            "person",
+            "2026-01-01T00:00:00Z",
+            0.5,
+            0.1,
+            "personal",
+        );
+        let mut vector = [0.; 768];
+        vector[0] = 1.;
+        let query = "Juniper";
+        let request = RecallRequest {
+            query: query.into(),
+            ..Default::default()
+        };
+        let timings = RecallTimings::default();
+        timings.absorb_notes(true);
+        let mut output = Vec::new();
+        f.store
+            .read(|tx| {
+                anchors::add_partials(
+                    tx.sql(), query, &vector, None, TEXT_FLOOR, &[],
+                    &mut output, 6, None, false,
+                )
+            })
+            .unwrap();
+        timings.absorb_notes(false);
+        let value = timings.json(&request, Duration::ZERO);
+        assert!(output.is_empty());
+        assert_ne!(value["stages_us"]["partial_vectors"], 0);
+        assert_eq!(value["stages_us"]["partial_df"], 0);
+        assert_eq!(value["stages_us"]["partial_population"], 0);
     }
     #[test]
     fn t3_gloss_and_full_name_terms_never_turn_unnamed_roles_into_partial_names() {

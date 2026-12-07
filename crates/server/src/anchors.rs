@@ -1200,21 +1200,6 @@ fn partials(
         if only? {
             continue;
         }
-        let mut rare = Vec::new();
-        for token in &overlap {
-            if !rarity.contains_key(token) {
-                let rare = population.is_rare(
-                    db, &active, scope, |cap| df(token, cap), Some(Stage::PartialPopulation),
-                )?;
-                rarity.insert(token.clone(), rare);
-            }
-            if rarity[token] {
-                rare.push(token.clone());
-            }
-        }
-        if rare.is_empty() {
-            continue;
-        }
         // Keyed current-vector reads only; no whole-vector scan and no new ANN mask.
         let kind = if item["tier"] == "durable" {
             "node"
@@ -1222,11 +1207,11 @@ fn partials(
             "candidate"
         };
         let at = Instant::now();
-        let bytes: Option<Vec<u8>> = db
+        let bytes: rusqlite::Result<Option<Vec<u8>>> = db
             .query_row("SELECT b.embedding FROM vector_items i JOIN vector_blobs b ON b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1 ORDER BY i.seq LIMIT 1", params![id, kind, version], |r| r.get(0))
-            .optional()?;
+            .optional();
         note(Stage::PartialVectors, at);
-        let Some(bytes) = bytes else { continue };
+        let Some(bytes) = bytes? else { continue };
         let values = memento_core::F32Blob::from_bytes(bytes)?.values();
         let norm = values
             .iter()
@@ -1241,6 +1226,23 @@ fn partials(
             .sum::<f64>()
             / norm;
         if !norm.is_finite() || norm <= 0. || !cosine.is_finite() || cosine < floor {
+            continue;
+        }
+        // A name that cannot clear the vector gate cannot consume a slot or affect ambiguity.
+        // Check it before potentially scanning postings and the eligible node population.
+        let mut rare = Vec::new();
+        for token in &overlap {
+            if !rarity.contains_key(token) {
+                let rare = population.is_rare(
+                    db, &active, scope, |cap| df(token, cap), Some(Stage::PartialPopulation),
+                )?;
+                rarity.insert(token.clone(), rare);
+            }
+            if rarity[token] {
+                rare.push(token.clone());
+            }
+        }
+        if rare.is_empty() {
             continue;
         }
         item.as_object_mut().unwrap().remove("name");
