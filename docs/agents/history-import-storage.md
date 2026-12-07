@@ -42,7 +42,7 @@ Watch for `Building episode status index` and `Episode status index build comple
 
 Raw-frame covering-index replacement also builds once at startup, logging `Building raw frame status index` and `Raw frame status index build completed in N seconds`; same wait + no-restart guidance applies.
 
-The recall population index builds once, under the writer lease, by scanning node versions. Large node tables can delay first readiness. Reopening a store with the current index reuses it.
+The recall population index builds once, under the writer lease, by scanning node versions. Large node tables can delay first readiness. Reopening a store with the current index reuses it. The recall population counter (`recall_population_v1`) likewise rebuilds at open, under the writer lease, when missing or out of step with `node_versions` (one full scan); a store reopened with a current counter does no DDL. The index is no longer read by recall and stays only until a later cleanup.
 
 Node full-text index is derived: one document per node identity, keyed by small `node_fts_documents` mapping that survives `VACUUM`. First start on existing database rebuilds it once from current version of every node inside same startup transaction, logged with timing; interruption rolls back to previous index, next start repeats rebuild. Node history, versions, evidence, vectors not rewritten. Unchanged-text new version (corroboration, pin, merge survivor) reuses node's existing vector row, no duplicate added; stale `current=0` node vectors written before this change stay in place, harmless. Lexical ranking statistics change because historical duplicate documents gone.
 

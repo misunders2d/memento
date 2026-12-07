@@ -72,6 +72,26 @@ fn acceptable(db: &Connection) -> Result<bool> {
     }
     Ok(true)
 }
+/// Whether `recall_population.sql`'s table and trigger exist and the trigger has counted
+/// exactly the node versions present.
+fn recall_population_ready(db: &Connection) -> Result<bool> {
+    let present: bool = db.query_row(
+        "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='recall_population_v1')=1 \
+         AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='recall_population_v1' \
+         AND tbl_name='node_versions')=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT active FROM recall_population_v1 WHERE kind=2 AND scope=''),-1)=\
+         (SELECT count(*) FROM node_versions) AND EXISTS(SELECT 1 FROM recall_population_v1 WHERE kind=0 AND scope='')",
+        [],
+        |r| r.get(0),
+    )?)
+}
 pub struct Store {
     directory: PathBuf,
     writer: Mutex<Connection>,
@@ -246,6 +266,15 @@ impl Store {
         if loop_indexes != 2 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(include_str!("loop_responsibility_indexes.sql"))?;
+            tx.commit()?;
+        }
+        // Recall's exact eligible-population counter (disposable derived state). Present and
+        // in step means its trigger has counted every node version; anything else (missing,
+        // or rows copied while triggers were dropped, as a legacy import does) rebuilds it in
+        // one transaction. A healthy reopen only reads.
+        if !recall_population_ready(&db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("recall_population.sql"))?;
             tx.commit()?;
         }
         let blobs = crate::blobs::BlobStore::new(directory.join("blobs"))?;

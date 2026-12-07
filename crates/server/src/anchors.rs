@@ -5,7 +5,7 @@ use crate::records::{self, merge, one, rows};
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, legacy_only, visible_sql};
 use memento_core::{Error, Result};
 use memento_domain::unicode::{name_contained as contained, name_tokens as tokens};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use crate::recall_timings::{Stage, note};
 use std::collections::{BTreeMap, HashSet};
@@ -170,17 +170,14 @@ pub struct Legacy {
 #[derive(Default)]
 struct NamePopulation {
     threshold: Option<i64>,
-    at_least: i64,
-    max_threshold: Option<i64>,
 }
 
 impl NamePopulation {
-    // Beyond the fixed floor, rarity is exactly active >= 100 * df.
-    // Reuse a witnessed population bound on the same read snapshot.
+    // Rarity is exactly df <= 16, or eligible >= 100 * df; with the exact eligible count read
+    // once per read snapshot, the latter is df <= max(16, eligible / 100) above the floor.
     fn is_rare(
         &mut self,
         db: &Connection,
-        active: &str,
         scope: Option<&str>,
         df: impl Fn(i64) -> Result<i64>,
         stage: Option<Stage>,
@@ -189,71 +186,173 @@ impl NamePopulation {
         if df(FLOOR + 1)? <= FLOOR {
             return Ok(true);
         }
-        if let Some(threshold) = self.threshold {
-            return Ok(threshold > FLOOR && df(threshold + 1)? <= threshold);
-        }
-        let max_threshold = if let Some(upper) = self.max_threshold {
-            upper
-        } else {
-            let versions: i64 =
-                db.query_row("SELECT count(*) FROM node_versions", [], |r| r.get(0))?;
-            let upper = FLOOR.max(versions / 100);
-            self.max_threshold = Some(upper);
-            upper
+        let threshold = match self.threshold {
+            Some(threshold) => threshold,
+            None => {
+                let at = Instant::now();
+                let eligible = eligible_population(db, scope);
+                if let Some(stage) = stage {
+                    note(stage, at);
+                }
+                let threshold = FLOOR.max(eligible? / 100);
+                self.threshold = Some(threshold);
+                threshold
+            }
         };
-        let frequency = df(max_threshold + 1)?;
-        if frequency > max_threshold {
-            return Ok(false);
-        }
-        let needed = frequency * 100;
-        if needed <= self.at_least {
-            return Ok(true);
-        }
-        let at = Instant::now();
-        // Match the population-only covering index without changing eligibility.
-        let eligible: rusqlite::Result<i64> = db.query_row(
-            &format!("SELECT count(*) FROM (SELECT 1 FROM node_versions n WHERE n.state IS 'active' AND {active} LIMIT ?3)"),
-            params![Option::<i64>::None, scope, needed],
-            |r| r.get(0),
-        );
-        if let Some(stage) = stage {
-            note(stage, at);
-        }
-        let eligible = eligible?;
-        if eligible == needed {
-            self.at_least = needed;
-            Ok(true)
-        } else {
-            self.threshold = Some(FLOOR.max(eligible / 100));
-            Ok(false)
-        }
+        Ok(threshold > FLOOR && df(threshold + 1)? <= threshold)
     }
+}
+/// The exact eligible node population on this read snapshot (MEL-740): nodes whose latest
+/// version is active, in `scope` if given, visible (captured media) and not forgotten.
+/// The counter maintained with every node version (`recall_population.sql`) gives the latest
+/// active nodes; the forgotten and media-hidden ones among them are subtracted, reached from
+/// `forgotten_targets` and `captured_media` with keyed node reads only. Work is bounded by
+/// those two tables, never by the node population. A missing counter is an error, not a scan.
+pub(crate) fn eligible_population(db: &Connection, scope: Option<&str>) -> Result<i64> {
+    let counted: Option<i64> = db
+        .query_row(
+            "SELECT active FROM recall_population_v1 WHERE kind=?1 AND scope=?2",
+            params![i64::from(scope.is_some()), scope.unwrap_or("")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let counted = match (counted, scope) {
+        (Some(counted), _) => counted,
+        // No node has carried this scope value while latest and active.
+        (None, Some(_)) => 0,
+        (None, None) => return Err(Error::Unavailable("Recall population counter is missing")),
+    };
+    let hidden: i64 = db.query_row(&hidden_population_sql(), params![scope], |r| r.get(0))?;
+    Ok(counted - hidden)
+}
+/// Latest active nodes in scope `?1` that are forgotten or media-hidden. CROSS JOIN keeps the
+/// small exception tables outermost, so node_versions is read only by primary key.
+fn hidden_population_sql() -> String {
+    format!(
+        "SELECT count(*) FROM (SELECT target AS id FROM forgotten_targets UNION SELECT node_id FROM captured_media WHERE node_id IS NOT NULL) c \
+         CROSS JOIN node_versions n WHERE n.id=c.id AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.id) \
+         AND n.state='active' AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) \
+         AND (EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) OR NOT {})",
+        visible_sql("n.id")
+    )
 }
 
 #[cfg(test)]
 #[test]
 fn name_rarity_keeps_the_exact_scoped_boundary_without_counting_every_match() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE node_versions (scope TEXT, state TEXT NOT NULL DEFAULT 'active');
-         WITH RECURSIVE fixtures(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixtures WHERE n < 4000)
-         INSERT INTO node_versions(scope) SELECT CASE WHEN n <= 2000 THEN 'owner' ELSE 'other' END FROM fixtures;",
-    )
-    .unwrap();
-    let mut population = NamePopulation::default();
-    let mut rare = |frequency: i64| {
-        population
-            .is_rare(&db, "n.scope=?2", Some("owner"), |limit| Ok(frequency.min(limit)), None)
+    let dir = tempfile::tempdir().unwrap();
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    store
+        .write(|tx| {
+            tx.sql().execute_batch(
+                "INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Rarity fixture','2026-01-01T00:00:00Z');
+                 WITH RECURSIVE fixtures(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixtures WHERE n < 4000)
+                 INSERT INTO node_versions SELECT 'n'||n,1,'c0','knowledge','Rarity fixture node','active',NULL,NULL,NULL,0,
+                     CASE WHEN n <= 2000 THEN '[\"owner\"]' ELSE '[\"other\"]' END FROM fixtures;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|tx| {
+            let db = tx.sql();
+            let mut population = NamePopulation::default();
+            let mut rare = |frequency: i64| {
+                population.is_rare(db, Some("owner"), |limit| Ok(frequency.min(limit)), None).unwrap()
+            };
+            assert!(rare(16));
+            assert!(!rare(41));
+            assert!(rare(20));
+            assert!(rare(19));
+            assert!(!rare(21));
+            assert!(rare(20));
+            assert_eq!(population.threshold, Some(20));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn eligible_population_matches_the_full_predicate_through_visibility_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    let episode = |event: &str| {
+        store
+            .capture(
+                serde_json::from_value(json!({
+                    "source":"synthetic","event_id":event,"conversation_id":"population",
+                    "kind":"user","text":"Population fixture source","metadata":{}
+                }))
+                .unwrap(),
+            )
             .unwrap()
+            .id
     };
-    assert!(rare(16));
-    assert!(!rare(41));
-    assert!(rare(20));
-    assert!(rare(19));
-    assert!(!rare(21));
-    assert!(rare(20));
-    assert_eq!(population.at_least, 2000);
-    assert_eq!(population.threshold, Some(20));
+    let (live, gone) = (episode("live"), episode("gone"));
+    let old = |db: &Connection, scope: Option<&str>| -> i64 {
+        let active = format!(
+            "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
+            visible_sql("n.id")
+        );
+        db.query_row(
+            &format!("SELECT count(*) FROM node_versions n WHERE n.state IS 'active' AND {active}"),
+            params![Option::<i64>::None, scope],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let check = |label: &str| {
+        store
+            .read(|tx| {
+                for scope in [None, Some("personal"), Some("professional"), Some("absent")] {
+                    assert_eq!(eligible_population(tx.sql(), scope).unwrap(), old(tx.sql(), scope), "{label} {scope:?}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    let write = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+        store.write(|tx| Ok(tx.sql().execute(sql, values)?)).unwrap();
+    };
+    write("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Population fixture','2026-01-01T00:00:00Z')", &[]);
+    for (id, scope) in [("plain", "[\"personal\"]"), ("forgot", "[\"personal\"]"), ("shown", "[\"professional\"]"),
+        ("bare", "[\"personal\",\"professional\"]"), ("source", "[\"personal\"]"), ("shared", "[\"professional\"]"),
+        ("owner", "[\"professional\"]"), ("retired", "[\"personal\"]")] {
+        write("INSERT INTO node_versions VALUES(?1,1,'c0','media',?1,'active',NULL,NULL,NULL,0,?2)", &[&id, &scope]);
+    }
+    check("plain nodes");
+    write("INSERT INTO forgotten_targets VALUES('forgot','c0','node')", &[]);
+    check("forgotten target");
+    // `shown` has a live reference; `bare` has none; `source` is referenced only from a forgotten source.
+    for (sha, node) in [("s-shown", "shown"), ("s-bare", "bare"), ("s-source", "source"), ("s-shared", "shared")] {
+        write("INSERT INTO captured_media VALUES(?1,'image','x.png','indexed',NULL,?2,NULL)", &[&sha, &node]);
+    }
+    write("INSERT INTO captured_media_refs VALUES('s-shown',?1,0,1,'x')", &[&live]);
+    write("INSERT INTO captured_media_refs VALUES('s-source',?1,0,1,'x')", &[&gone]);
+    write("INSERT INTO captured_media_refs VALUES('s-shared',?1,0,1,'x')", &[&live]);
+    check("captured media");
+    write("INSERT INTO forgotten_sources SELECT source,event_id,'source','c0' FROM episodes WHERE id=?1", &[&gone]);
+    check("forgotten source episode");
+    // A forgotten media node holding the same blob tombstones every capture of it.
+    write("INSERT INTO media_files VALUES('owner','s-shared','x.png','image','c0')", &[]);
+    write("INSERT INTO forgotten_targets VALUES('owner','c0','node')", &[]);
+    check("shared blob tombstone");
+    write("INSERT INTO captured_media_refs VALUES('s-bare',?1,0,1,'x')", &[&live]);
+    check("new live reference");
+    write("INSERT INTO node_versions VALUES('retired',2,'c0','media','retired','retired',NULL,NULL,NULL,0,'[\"personal\"]')", &[]);
+    write("INSERT INTO node_versions VALUES('shown',2,'c0','media','shown','active',NULL,NULL,NULL,0,'[\"personal\"]')", &[]);
+    check("retired latest and scope change");
+    // The hidden-node read reaches node_versions only by key.
+    store
+        .read(|tx| {
+            let mut q = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {}", hidden_population_sql()))?;
+            let plan = q.query_map(params![Some("personal")], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(plan.iter().all(|step| !(step.starts_with("SCAN n") || step.starts_with("SCAN x") || step.contains("SCAN node_versions"))), "{plan:#?}");
+            assert!(plan.iter().any(|step| step.contains("SEARCH n USING INDEX sqlite_autoindex_node_versions_1 (id=?")), "{plan:#?}");
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn common_name(
@@ -298,7 +397,7 @@ fn common_name(
         }
         Ok(count)
     };
-    Ok(!population.is_rare(db, &active, scope, df, None)?)
+    Ok(!population.is_rare(db, scope, df, None)?)
 }
 pub fn legacy(
     db: &Connection,
@@ -1229,12 +1328,12 @@ fn partials(
             continue;
         }
         // A name that cannot clear the vector gate cannot consume a slot or affect ambiguity.
-        // Check it before potentially scanning postings and the eligible node population.
+        // Check it before potentially scanning postings or reading the eligible population.
         let mut rare = Vec::new();
         for token in &overlap {
             if !rarity.contains_key(token) {
                 let rare = population.is_rare(
-                    db, &active, scope, |cap| df(token, cap), Some(Stage::PartialPopulation),
+                    db, scope, |cap| df(token, cap), Some(Stage::PartialPopulation),
                 )?;
                 rarity.insert(token.clone(), rare);
             }
