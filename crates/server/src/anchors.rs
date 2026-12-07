@@ -152,8 +152,8 @@ pub struct Legacy {
     /// in this store, held back so they take a context only after the facts, their recorded
     /// connections and partial names (in anchor order).
     pub common: Vec<Value>,
-    /// The rarity threshold max(16, active/100) if the common-word check read the population;
-    /// the partial lookup on the same read snapshot reuses it instead of counting again.
+    /// The rarity threshold max(16, active/100) if the common-word check settled it exactly;
+    /// the partial lookup on the same read snapshot reuses it instead of reading again.
     pub threshold: Option<i64>,
 }
 /// Debate 2 item 4b: a one-token entity name that is a common word here, by the partial
@@ -169,12 +169,35 @@ pub struct Legacy {
 /// Unrelated growth only raises it, so it can only return a name to main's order.
 #[derive(Default)]
 struct NamePopulation {
+    /// The exact threshold max(16, eligible/100), once known on this read snapshot.
     threshold: Option<i64>,
+    /// What this snapshot has learned about the eligible count without the full exception read.
+    bounds: Option<PopulationBounds>,
+    /// Exception queries this population ran (tests check which decisions skipped them).
+    exact_reads: u32,
+}
+/// eligible = counted - hidden, with hidden_min <= hidden <= hidden_max.
+#[derive(Clone, Copy)]
+struct PopulationBounds {
+    counted: i64,
+    hidden_min: i64,
+    hidden_max: i64,
+}
+impl PopulationBounds {
+    const FLOOR: i64 = 16;
+    fn low(&self) -> i64 {
+        Self::FLOOR.max(self.counted.saturating_sub(self.hidden_max) / 100)
+    }
+    fn high(&self) -> i64 {
+        Self::FLOOR.max((self.counted - self.hidden_min) / 100)
+    }
 }
 
 impl NamePopulation {
-    // Rarity is exactly df <= 16, or eligible >= 100 * df; with the exact eligible count read
-    // once per read snapshot, the latter is df <= max(16, eligible / 100) above the floor.
+    // Rarity is exactly df <= 16, or eligible >= 100 * df; that is df <= max(16, eligible/100).
+    // The threshold lies in [low, high] from the counter and a key-only bound on the exception
+    // tables, so a df outside (low, high] is decided without the exception query. Inside, the
+    // exception read stops as soon as it has seen enough hidden nodes to make the token common.
     fn is_rare(
         &mut self,
         db: &Connection,
@@ -182,33 +205,58 @@ impl NamePopulation {
         df: impl Fn(i64) -> Result<i64>,
         stage: Option<Stage>,
     ) -> Result<bool> {
-        const FLOOR: i64 = 16;
+        const FLOOR: i64 = PopulationBounds::FLOOR;
         if df(FLOOR + 1)? <= FLOOR {
             return Ok(true);
         }
-        let threshold = match self.threshold {
-            Some(threshold) => threshold,
+        if let Some(threshold) = self.threshold {
+            return Ok(threshold > FLOOR && df(threshold + 1)? <= threshold);
+        }
+        let bounds = match self.bounds {
+            Some(bounds) => bounds,
             None => {
                 let at = Instant::now();
-                let eligible = eligible_population(db, scope);
+                let bounds = population_bounds(db, scope);
                 if let Some(stage) = stage {
                     note(stage, at);
                 }
-                let threshold = FLOOR.max(eligible? / 100);
-                self.threshold = Some(threshold);
-                threshold
+                let bounds = bounds?;
+                self.bounds = Some(bounds);
+                bounds
             }
         };
-        Ok(threshold > FLOOR && df(threshold + 1)? <= threshold)
+        if bounds.low() == bounds.high() {
+            self.threshold = Some(bounds.high());
+            return Ok(bounds.high() > FLOOR && df(bounds.high() + 1)? <= bounds.high());
+        }
+        let frequency = df(bounds.high() + 1)?;
+        if frequency > bounds.high() {
+            return Ok(false);
+        }
+        if frequency <= bounds.low() {
+            return Ok(true);
+        }
+        // low < df <= high: rare exactly when hidden <= counted - 100 * df (the slack).
+        let slack = bounds.counted - 100 * frequency;
+        let at = Instant::now();
+        self.exact_reads += 1;
+        let hidden = hidden_population(db, scope, slack + 1);
+        if let Some(stage) = stage {
+            note(stage, at);
+        }
+        let hidden = hidden?;
+        if hidden <= slack {
+            // The read finished below its limit: this is the exact hidden count.
+            self.threshold = Some(FLOOR.max((bounds.counted - hidden) / 100));
+            return Ok(true);
+        }
+        self.bounds = Some(PopulationBounds { hidden_min: hidden, ..bounds });
+        Ok(false)
     }
 }
-/// The exact eligible node population on this read snapshot (MEL-740): nodes whose latest
-/// version is active, in `scope` if given, visible (captured media) and not forgotten.
-/// The counter maintained with every node version (`recall_population.sql`) gives the latest
-/// active nodes; the forgotten and media-hidden ones among them are subtracted, reached from
-/// `forgotten_targets` and `captured_media` with keyed node reads only. Work is bounded by
-/// those two tables, never by the node population. A missing counter is an error, not a scan.
-pub(crate) fn eligible_population(db: &Connection, scope: Option<&str>) -> Result<i64> {
+/// The latest-active counter for `scope` (MEL-740, `recall_population.sql`); 0 when no node
+/// has carried this scope value while latest and active. A missing counter is an error.
+fn counted_population(db: &Connection, scope: Option<&str>) -> Result<i64> {
     let counted: Option<i64> = db
         .query_row(
             "SELECT active FROM recall_population_v1 WHERE kind=?1 AND scope=?2",
@@ -216,23 +264,58 @@ pub(crate) fn eligible_population(db: &Connection, scope: Option<&str>) -> Resul
             |r| r.get(0),
         )
         .optional()?;
-    let counted = match (counted, scope) {
-        (Some(counted), _) => counted,
-        // No node has carried this scope value while latest and active.
-        (None, Some(_)) => 0,
-        (None, None) => return Err(Error::Unavailable("Recall population counter is missing")),
-    };
-    let hidden: i64 = db.query_row(&hidden_population_sql(), params![scope], |r| r.get(0))?;
-    Ok(counted - hidden)
+    match (counted, scope) {
+        (Some(counted), _) => Ok(counted),
+        (None, Some(_)) => Ok(0),
+        (None, None) => Err(Error::Unavailable("Recall population counter is missing")),
+    }
 }
-/// Latest active nodes in scope `?1` that are forgotten or media-hidden. CROSS JOIN keeps the
-/// small exception tables outermost, so node_versions is read only by primary key.
+/// Upper bound on rows that can hide a counted node, read from the rowid ends of
+/// `forgotten_targets` and `captured_media` (rowids are distinct integers, so
+/// max - min + 1 is at least the row count). Four b-tree edge reads; no row is visited.
+const EXCEPTION_BOUND_SQL: &str = "SELECT coalesce((SELECT max(rowid) FROM forgotten_targets)-(SELECT min(rowid) FROM forgotten_targets)+1,0), \
+     coalesce((SELECT max(rowid) FROM captured_media)-(SELECT min(rowid) FROM captured_media)+1,0)";
+fn population_bounds(db: &Connection, scope: Option<&str>) -> Result<PopulationBounds> {
+    let counted = counted_population(db, scope)?;
+    if counted < 100 * (PopulationBounds::FLOOR + 1) {
+        // eligible <= counted < 1,700: the threshold is exactly the floor; no exception read.
+        return Ok(PopulationBounds { counted, hidden_min: 0, hidden_max: 0 });
+    }
+    let (forgotten, media): (i64, i64) = db.query_row(EXCEPTION_BOUND_SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(PopulationBounds { counted, hidden_min: 0, hidden_max: forgotten.saturating_add(media).min(counted) })
+}
+/// The exact eligible node population on this read snapshot (MEL-740): nodes whose latest
+/// version is active, in `scope` if given, visible (captured media) and not forgotten.
+/// The counter gives the latest active nodes; the forgotten and media-hidden ones among them
+/// are subtracted (see `hidden_population`). Never reads node_versions beyond those keys.
+pub(crate) fn eligible_population(db: &Connection, scope: Option<&str>) -> Result<i64> {
+    let counted = counted_population(db, scope)?;
+    if counted == 0 {
+        return Ok(0);
+    }
+    Ok(counted - hidden_population(db, scope, -1)?)
+}
+/// min(hidden, limit) (no limit when negative): latest active nodes in `scope` that are
+/// forgotten or media-hidden. It visits every `forgotten_targets` row and every distinct
+/// captured media node until `limit` hidden nodes are found, reading node_versions by key only;
+/// its work grows with those two tables, never with the node population.
+fn hidden_population(db: &Connection, scope: Option<&str>, limit: i64) -> Result<i64> {
+    Ok(db.query_row(&hidden_population_sql(), params![scope, limit], |r| r.get(0))?)
+}
+/// Forgotten nodes, then media-hidden nodes that are not forgotten: two disjoint streams, so
+/// the count needs no de-duplication table and stops at `?2`. CROSS JOIN keeps the exception
+/// tables outermost. Scope matching is the counter's own: text that is not JSON carries no
+/// scope value (and never fails the read).
 fn hidden_population_sql() -> String {
+    let latest_in_scope = "n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND n.state='active' \
+        AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(n.scope, 2) THEN n.scope ELSE '[]' END) WHERE value=?1))";
     format!(
-        "SELECT count(*) FROM (SELECT target AS id FROM forgotten_targets UNION SELECT node_id FROM captured_media WHERE node_id IS NOT NULL) c \
-         CROSS JOIN node_versions n WHERE n.id=c.id AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.id) \
-         AND n.state='active' AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) \
-         AND (EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) OR NOT {})",
+        "SELECT count(*) FROM (\
+         SELECT 1 FROM forgotten_targets f CROSS JOIN node_versions n WHERE n.id=f.target AND {latest_in_scope} \
+         UNION ALL \
+         SELECT 1 FROM (SELECT DISTINCT node_id AS id FROM captured_media WHERE node_id IS NOT NULL) c CROSS JOIN node_versions n \
+         WHERE n.id=c.id AND {latest_in_scope} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND NOT {} \
+         LIMIT ?2)",
         visible_sql("n.id")
     )
 }
@@ -347,9 +430,194 @@ fn eligible_population_matches_the_full_predicate_through_visibility_changes() {
     store
         .read(|tx| {
             let mut q = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {}", hidden_population_sql()))?;
-            let plan = q.query_map(params![Some("personal")], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let plan = q.query_map(params![Some("personal"), -1], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(plan.iter().all(|step| !(step.starts_with("SCAN n") || step.starts_with("SCAN x") || step.contains("SCAN node_versions"))), "{plan:#?}");
             assert!(plan.iter().any(|step| step.contains("SEARCH n USING INDEX sqlite_autoindex_node_versions_1 (id=?")), "{plan:#?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+// MEL-740 counter correction fixtures: synthetic text only.
+#[cfg(test)]
+fn population_store(nodes: &[(&str, i64)]) -> (tempfile::TempDir, std::sync::Arc<memento_core::Store>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    let live = store
+        .capture(
+            serde_json::from_value(json!({
+                "source":"synthetic","event_id":"live","conversation_id":"population",
+                "kind":"user","text":"Population fixture source","metadata":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .id;
+    store
+        .write(|tx| {
+            let db = tx.sql();
+            db.execute("INSERT INTO graph_commits VALUES('c0','c0','{}','{}','owner','Population fixture','2026-01-01T00:00:00Z')", [])?;
+            for (scope, count) in nodes {
+                db.execute(
+                    "WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n < ?2)
+                     INSERT INTO node_versions SELECT ?1||'-'||n,1,'c0','knowledge','Population fixture node','active',NULL,NULL,NULL,0,?1 FROM k",
+                    params![scope, count],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (dir, store, live)
+}
+// The full predicate the counter replaces, with the counter's scope matching (text that is
+// not JSON carries no scope value instead of failing the read).
+#[cfg(test)]
+fn full_population(db: &Connection, scope: Option<&str>) -> i64 {
+    db.query_row(
+        &format!(
+            "SELECT count(*) FROM node_versions n WHERE n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(n.scope, 2) THEN n.scope ELSE '[]' END) WHERE value=?1))",
+            visible_sql("n.id")
+        ),
+        params![scope],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn eligible_population_skips_malformed_scopes_on_forgotten_and_hidden_media_nodes() {
+    let (_dir, store, _) = population_store(&[("[\"owner\"]", 3), ("not json", 2), ("{\"owner\"", 1)]);
+    store
+        .write(|tx| {
+            // A forgotten node and a hidden media node (no live reference), both with scope
+            // text that is not JSON; one more of each in the owner scope.
+            tx.sql().execute_batch(
+                "INSERT INTO forgotten_targets VALUES('not json-1','c0','node');
+                 INSERT INTO captured_media VALUES('s-bad','image','x.png','indexed',NULL,'not json-2',NULL);
+                 INSERT INTO captured_media VALUES('s-bad2','image','x.png','indexed',NULL,'{\"owner\"-1',NULL);
+                 INSERT INTO forgotten_targets VALUES('[\"owner\"]-1','c0','node');
+                 INSERT INTO captured_media VALUES('s-own','image','x.png','indexed',NULL,'[\"owner\"]-2',NULL);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|tx| {
+            let db = tx.sql();
+            assert_eq!(eligible_population(db, Some("owner"))?, 1);
+            assert_eq!(eligible_population(db, Some("owner"))?, full_population(db, Some("owner")));
+            assert_eq!(eligible_population(db, None)?, 6 - 5);
+            assert_eq!(eligible_population(db, None)?, full_population(db, None));
+            assert_eq!(eligible_population(db, Some("absent"))?, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn name_rarity_decides_from_bounds_and_reads_exceptions_only_inside_the_band() {
+    let decide = |nodes: i64, sql: &str, frequency: i64| -> (bool, Option<i64>, u32) {
+        let (_dir, store, live) = population_store(&[("[\"owner\"]", nodes), ("[\"other\"]", 50)]);
+        store
+            .write(|tx| {
+                tx.sql().execute_batch(sql)?;
+                tx.sql().execute("UPDATE captured_media_refs SET episode_id=?1", [&live])?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let mut population = NamePopulation::default();
+                let rare = population.is_rare(db, Some("owner"), |cap| Ok(frequency.min(cap)), None)?;
+                // The decision is the full predicate's: df <= max(16, eligible / 100).
+                let exact = 16.max(full_population(db, Some("owner")) / 100);
+                assert_eq!(rare, frequency <= 16 || (exact > 16 && frequency <= exact), "{nodes} {frequency}");
+                Ok((rare, population.threshold, population.exact_reads))
+            })
+            .unwrap()
+    };
+    let one_hidden = "INSERT INTO forgotten_targets VALUES('[\"owner\"]-1','c0','node');";
+    // Counter below 1,700: the threshold is exactly 16; no exception read of any kind.
+    assert_eq!(decide(1699, one_hidden, 17), (false, Some(16), 0));
+    // 1,700 counted, one forgotten: 1,699 eligible keeps the threshold at 16, not 17; the
+    // exception read stops at the first hidden node (slack 0).
+    assert_eq!(decide(1700, one_hidden, 17), (false, None, 1));
+    // 2,000 counted, one hidden: bounds [19, 20]; 19 rare and 21 common without the exact
+    // read; 20 is inside the band and one hidden node (1,999 eligible) makes it common.
+    assert_eq!(decide(2000, one_hidden, 19), (true, None, 0));
+    assert_eq!(decide(2000, one_hidden, 21), (false, None, 0));
+    assert_eq!(decide(2000, one_hidden, 20), (false, None, 1));
+    // Visible media widen the bound but never move the threshold.
+    let visible = "WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n < 150)
+        INSERT INTO captured_media SELECT 'v'||n,'image','x.png','indexed',NULL,'[\"owner\"]-'||n,NULL FROM k;
+        INSERT INTO captured_media_refs SELECT sha256,'pending',0,1,'x' FROM captured_media;";
+    assert_eq!(decide(2000, visible, 20), (true, Some(20), 1));
+    assert_eq!(decide(2000, visible, 18), (true, None, 0));
+    // Nothing hidden: bounds meet, so the threshold is exact without any exception read.
+    assert_eq!(decide(2000, "", 20), (true, Some(20), 0));
+}
+
+// Exception-heavy synthetic fixture (MEL-740): EP_NODES owner nodes plus as many forgotten
+// and as many hidden-media nodes in another scope, and visible media. Checks every decision
+// against the full predicate and prints timings; EXPLAIN shows the bound query visits no row.
+// `EP_NODES=100000 cargo test --release -p memento-server --lib exception_heavy -- --nocapture`
+#[cfg(test)]
+#[test]
+fn exception_heavy_population_bounds_and_plans() {
+    let nodes: i64 = std::env::var("EP_NODES").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+    let (_dir, store, live) = population_store(&[("[\"owner\"]", nodes), ("[\"other\"]", 2 * nodes), ("not json", nodes / 10)]);
+    store
+        .write(|tx| {
+            let db = tx.sql();
+            db.execute("INSERT INTO forgotten_targets SELECT id,'c0','node' FROM node_versions WHERE id LIKE '[\"other\"]-%' AND CAST(substr(id,11) AS INTEGER) <= ?1", [nodes])?;
+            db.execute("INSERT INTO captured_media SELECT 'h'||id,'image','x.png','indexed',NULL,id,NULL FROM node_versions WHERE id LIKE '[\"other\"]-%' AND CAST(substr(id,11) AS INTEGER) > ?1", [nodes])?;
+            db.execute("INSERT INTO captured_media SELECT 'v'||id,'image','x.png','indexed',NULL,id,NULL FROM node_versions WHERE id LIKE '[\"owner\"]-%' AND CAST(substr(id,11) AS INTEGER) <= ?1", [nodes / 2])?;
+            db.execute("INSERT INTO captured_media_refs SELECT sha256,?1,0,1,'x' FROM captured_media WHERE sha256 LIKE 'v%'", [&live])?;
+            db.execute("INSERT INTO forgotten_targets SELECT id,'c0','node' FROM node_versions WHERE id LIKE 'not json-%'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|tx| {
+            let db = tx.sql();
+            let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<Vec<String>> {
+                let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                q.query_map(values, |r| r.get::<_, String>(3))?.collect()
+            };
+            let bound_plan = plan(EXCEPTION_BOUND_SQL, &[])?;
+            assert!(bound_plan.iter().all(|step| step == "SCAN CONSTANT ROW" || !step.contains("SCAN")), "{bound_plan:#?}");
+            assert_eq!(bound_plan.iter().filter(|step| step.starts_with("SEARCH ")).count(), 4, "{bound_plan:#?}");
+            let hidden_plan = plan(&hidden_population_sql(), &[&"owner", &-1])?;
+            assert!(hidden_plan.iter().all(|step| !(step.starts_with("SCAN n") || step.contains("SCAN node_versions"))), "{hidden_plan:#?}");
+            for scope in [Some("owner"), Some("other"), None] {
+                let at = Instant::now();
+                let bounds = population_bounds(db, scope)?;
+                let bounds_us = at.elapsed().as_micros();
+                let at = Instant::now();
+                let eligible = eligible_population(db, scope)?;
+                let exact_us = at.elapsed().as_micros();
+                let at = Instant::now();
+                let full = full_population(db, scope);
+                let full_us = at.elapsed().as_micros();
+                assert_eq!(eligible, full, "{scope:?}");
+                let exact = 16.max(eligible / 100);
+                assert!(bounds.low() <= exact && exact <= bounds.high(), "{scope:?}");
+                let (mut skipped, mut read, mut slowest) = (0, 0, 0);
+                for frequency in 17..=bounds.high() + 2 {
+                    let mut population = NamePopulation::default();
+                    let at = Instant::now();
+                    let rare = population.is_rare(db, scope, |cap| Ok(frequency.min(cap)), None)?;
+                    slowest = slowest.max(at.elapsed().as_micros());
+                    assert_eq!(rare, exact > 16 && frequency <= exact, "{scope:?} {frequency}");
+                    if population.exact_reads == 0 { skipped += 1 } else { read += 1 }
+                }
+                println!("EP_POPULATION {}", json!({"nodes": nodes, "scope": scope, "eligible": eligible, "low": bounds.low(), "high": bounds.high(), "threshold": exact,
+                    "bounds_us": bounds_us, "exact_us": exact_us, "full_scan_us": full_us, "df_decided_by_bounds": skipped, "df_needing_exact": read, "slowest_decision_us": slowest}));
+            }
+            println!("EP_PLAN bound={bound_plan:?}\nEP_PLAN hidden={hidden_plan:?}");
             Ok(())
         })
         .unwrap();
