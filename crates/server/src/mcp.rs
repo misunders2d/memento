@@ -1,4 +1,5 @@
 //! Stateless Streamable HTTP MCP; memory tools and agent-neutral processing.
+use crate::recall_timings::{self, Count, RecallTimings, Stage};
 use crate::{AppState, CAPTURE_BYTES, RecallRequest, blocking, parse};
 use axum::{
     Json,
@@ -185,7 +186,8 @@ pub async fn request(State(state): State<AppState>, request: Request) -> Respons
             let name = name.to_owned();
             let processing_tool = name == "work";
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-            let result = blocking(move || call(&state, &name, arguments)).await;
+            let queued = Instant::now();
+            let result = blocking(move || call(&state, &name, arguments, queued)).await;
             match result {
                 Ok((mut value, text)) => {
                     if processing_tool {
@@ -290,7 +292,7 @@ fn limit() -> usize {
 fn optional(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.is_empty())
 }
-fn call(state: &AppState, name: &str, arguments: Value) -> Result<(Value, String)> {
+fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Result<(Value, String)> {
     let value = match name {
         "work" => state
             .processing
@@ -316,8 +318,18 @@ fn call(state: &AppState, name: &str, arguments: Value) -> Result<(Value, String
                 explain: false,
             };
             let period = request.memory_since.is_some() || request.memory_until.is_some();
+            let started = Instant::now();
+            let timings = RecallTimings::default();
+            timings.lap(Stage::Queue, queued);
+            timings.count(Count::QueryChars, request.query.chars().count());
             let memories =
-                state.recall_memories(&request, Instant::now() + Duration::from_secs(30))?;
+                state.recall_memories_timed(&request, started + Duration::from_secs(30), &timings);
+            timings.count(Count::Returned, memories.as_ref().map_or(0, Vec::len));
+            let mut outcome =
+                timings.json_outcome(&request, queued.elapsed(), memories.as_ref().err());
+            outcome["transport"] = json!("mcp");
+            recall_timings::log(&outcome, memories.is_ok());
+            let memories = memories?;
             let lines = memories
                 .iter()
                 .map(|item| {

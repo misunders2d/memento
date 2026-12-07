@@ -14,10 +14,8 @@ use std::time::Instant;
 pub fn contains_name(name: &str, text: &str) -> bool {
     contained(name, &tokens(text))
 }
-/// Alias spellings per merge target over the reviewed merge lineage (as T1). Read at most once
-/// per cut, the first time a recorded-connection check needs aliases (debate 2 item 2): the
-/// same merge-chain query main ran for every checked endpoint, on the same snapshot.
-pub type ConnectionAliases = std::collections::HashMap<String, Vec<String>>;
+/// Merge targets with an alias matching this request, read lazily once per cut.
+pub type ConnectionAliases = HashSet<String>;
 pub fn connection_name_matches(
     db: &Connection,
     item: &Value,
@@ -40,7 +38,10 @@ fn connection_name_matches_inner(
     // Debate 2 item 4a (automatic recall only; explicit keeps main's tokens, review B F4): a
     // possessive "'s" is not a word of its own, so "what's my son's" shares no token with
     // "Mira's husband"; a standalone one-letter word still counts.
-    let request = tokens(&possessive_free(query, automatic));
+    let request: HashSet<_> = tokens(&possessive_free(query, automatic)).into_iter().collect();
+    if request.is_empty() {
+        return Ok(false);
+    }
     let overlaps = |name: &str| {
         tokens(&possessive_free(name_head(name), automatic))
             .iter()
@@ -54,22 +55,46 @@ fn connection_name_matches_inner(
         return Ok(true);
     }
     if aliases.is_none() {
-        // The same reviewed merge lineage as T1; aliases never create or merge identities here.
+        // Use the same token check before resolving the reviewed merge lineage. FTS token
+        // boundaries differ from name tokens, so a MATCH filter could drop valid aliases.
         let at = Instant::now();
         let read = (|| -> Result<ConnectionAliases> {
-            let mut map = ConnectionAliases::new();
-            let mut statement = db.prepare("WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT c.target,a.text FROM alias_fts a JOIN canonical c ON c.source=a.id")?;
-            for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
-                let (target, text) = row?;
-                map.entry(target).or_default().push(text);
+            let mut sources = Vec::new();
+            let mut spellings = db.prepare("SELECT id,text FROM alias_fts")?;
+            let mut spellings = spellings.query([])?;
+            while let Some(row) = spellings.next()? {
+                if overlaps(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?) {
+                    sources.push(row.get::<_, String>(0)?);
+                }
             }
-            Ok(map)
+            if sources.is_empty() {
+                return Ok(ConnectionAliases::new());
+            }
+            let sources = json!(sources).to_string();
+            let mut lineage = db.prepare(
+                "WITH RECURSIVE canonical(target,depth) AS (
+                    SELECT target,0 FROM entity_merges
+                    WHERE source IN (SELECT value FROM json_each(?1))
+                    UNION ALL
+                    SELECT m.superseded_by,c.depth+1 FROM canonical c
+                    JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined')
+                    AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id)
+                    WHERE m.superseded_by IS NOT NULL AND c.depth<64
+                ) SELECT target FROM canonical",
+            )?;
+            let mut targets = ConnectionAliases::new();
+            for target in lineage.query_map([sources], |row| row.get::<_, String>(0))? {
+                targets.insert(target?);
+            }
+            Ok(targets)
         })();
         note(Stage::ConnectionAlias, at);
         *aliases = Some(read?);
     }
-    let named = aliases.as_ref().unwrap().get(item["id"].as_str().unwrap());
-    Ok(named.is_some_and(|names| names.iter().any(|alias| overlaps(alias))))
+    Ok(aliases
+        .as_ref()
+        .unwrap()
+        .contains(item["id"].as_str().unwrap()))
 }
 /// Item 4a's possessive rule applies to automatic recall only; explicit text is unchanged.
 fn possessive_free(text: &str, automatic: bool) -> String {

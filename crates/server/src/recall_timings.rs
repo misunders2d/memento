@@ -383,7 +383,7 @@ impl RecallTimings {
         })
     }
 }
-/// The single stderr line per HTTP `/recall`, beside the service's other JSON diagnostics.
+/// Recall timings on stderr, beside the service's other JSON diagnostics.
 pub(crate) fn log(timings: &Value, ok: bool) {
     let line = json!({"event":"recall_timing","ok":ok,"timings":timings}).to_string();
     #[cfg(test)]

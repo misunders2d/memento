@@ -2143,7 +2143,7 @@ struct Emitter {
     media: i32,
     // Set for the additive phase: rows only fill, never fold into or change an emitted row.
     additive: bool,
-    // Recorded-connection alias spellings, read once per cut on first need.
+    // Recorded-connection targets with matching aliases, resolved once per cut on first need.
     connection_aliases: Option<anchors::ConnectionAliases>,
 }
 impl Emitter {
