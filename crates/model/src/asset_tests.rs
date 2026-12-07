@@ -5,6 +5,51 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[test]
+#[ignore = "requires explicitly supplied pinned EmbeddingGemma text assets and ORT"]
+fn short_queries_keep_their_vectors_while_the_long_session_is_busy() {
+    use std::time::{Duration, Instant};
+
+    let root = PathBuf::from(std::env::var_os("MEMENTO_MODEL_DIR").expect("text assets"));
+    let runtime = PathBuf::from(std::env::var_os("MEMENTO_ORT_LIBRARY").expect("pinned runtime"));
+    initialize_runtime(&runtime).unwrap();
+    let graph_dir = root.join("onnx");
+    let assets = Arc::new(Assets {
+        mappings: vec![Assets::mapping(&root, &graph_dir, GRAPH_FILES[0]).unwrap()],
+        graph_dir,
+    });
+    let mut model = EmbeddingModel {
+        core: Arc::new(Core {
+            preprocessor: Preprocessor::load(&root.join("tokenizer.json")).unwrap(),
+            foreground: Mutex::new(SessionSet::load(assets.clone(), 1, false).unwrap()),
+            short_queries: None,
+            background: Mutex::new(SessionSet::load(assets.clone(), 1, false).unwrap()),
+        }),
+    };
+    let question = "Who maintains the kiln schedule?";
+    let reference = model.encode_query(question).unwrap();
+    Arc::get_mut(&mut model.core).unwrap().short_queries =
+        Some(Mutex::new(SessionSet::load(assets, 1, false).unwrap()));
+    let _busy = model.core.foreground.lock().unwrap();
+    let budget = Duration::from_secs(3);
+    let actual = model
+        .encode_query_until(question, Some(Instant::now() + budget), &mut QueryTiming::default())
+        .unwrap();
+    assert_eq!(actual, reference);
+    let (adaptive, fallback) = model
+        .foreground()
+        .encode_query_within(
+            question,
+            &|| panic!("the short query should not need a fallback"),
+            Instant::now() + budget,
+            Duration::ZERO,
+            &mut QueryTiming::default(),
+        )
+        .unwrap();
+    assert_eq!(adaptive, reference);
+    assert!(fallback.is_none());
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
     root: PathBuf,

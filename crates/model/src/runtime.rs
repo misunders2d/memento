@@ -14,7 +14,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 const GRAPH_FILES: [(&str, &str, &str, u64); 3] = [
@@ -53,6 +53,8 @@ pub struct ModelConfig {
     /// ORT intra-op threads for the background text session only (indexing).
     /// Foreground recall, vision and audio sessions always use one thread.
     pub background_text_threads: usize,
+    /// Reserve a session for short queries when the service has spare CPU capacity.
+    pub parallel_query_encoding: bool,
 }
 
 impl ModelConfig {
@@ -64,6 +66,7 @@ impl ModelConfig {
             tokenizer_path: None,
             graph_dir: None,
             background_text_threads: 1,
+            parallel_query_encoding: false,
         }
     }
 }
@@ -324,6 +327,7 @@ fn empty_features() -> Result<Tensor<f32>> {
 struct Core {
     preprocessor: Preprocessor,
     foreground: Mutex<SessionSet>,
+    short_queries: Option<Mutex<SessionSet>>,
     background: Mutex<SessionSet>,
 }
 
@@ -353,6 +357,13 @@ impl EmbeddingModel {
         let preprocessor = Preprocessor::load(&tokenizer)?;
         let assets = Arc::new(Assets::load(&config)?);
         let foreground = Mutex::new(SessionSet::load(assets.clone(), 1, false)?);
+        let mut short_queries = None;
+        if config.parallel_query_encoding {
+            match SessionSet::load(assets.clone(), 1, false) {
+                Ok(session) => short_queries = Some(Mutex::new(session)),
+                Err(_) => eprintln!("Short-query encoder unavailable; using one query session"),
+            }
+        }
         // ORT creates each session's intra-op pool threads on the loading
         // thread, and Linux threads inherit that thread's niceness. Loading the
         // background set on a niced thread keeps indexing below interactive work.
@@ -374,6 +385,7 @@ impl EmbeddingModel {
             core: Arc::new(Core {
                 preprocessor,
                 foreground,
+                short_queries,
                 background,
             }),
         })
@@ -456,10 +468,38 @@ pub struct QueryTiming {
     pub full_tokens: usize,
 }
 impl ForegroundLane {
+    fn prepare(
+        &self,
+        text: &str,
+        deadline: Option<std::time::Instant>,
+        timing: &mut QueryTiming,
+    ) -> Result<(TextInput, MutexGuard<'_, SessionSet>)> {
+        if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            return Err(Error::Deadline);
+        }
+        let at = std::time::Instant::now();
+        let input = self.core.preprocessor.query(text);
+        timing.tokenize = at.elapsed();
+        let input = input?;
+        // Covers the server's 96-token bounded query plus its task prefix and
+        // special tokens. The lane choice does not truncate or rewrite input.
+        const SHORT_QUERY_TOKENS: usize = 128;
+        let lane = self
+            .core
+            .short_queries
+            .as_ref()
+            .filter(|_| input.input_ids.len() <= SHORT_QUERY_TOKENS)
+            .unwrap_or(&self.core.foreground);
+        let at = std::time::Instant::now();
+        let lane = admit(lane, deadline);
+        timing.lane_wait = at.elapsed();
+        Ok((input, lane?))
+    }
+
     pub fn encode_query(&self, text: &str) -> Result<[f32; DIMENSIONS]> {
         self.encode_query_timed(text, &mut QueryTiming::default())
     }
-    /// `encode_query` with the same lock/tokenize/inference order, also timed on error.
+    /// `encode_query` timed on success and error.
     pub fn encode_query_timed(
         &self,
         text: &str,
@@ -476,14 +516,7 @@ impl ForegroundLane {
         deadline: Option<std::time::Instant>,
         timing: &mut QueryTiming,
     ) -> Result<[f32; DIMENSIONS]> {
-        let at = std::time::Instant::now();
-        let lane = admit(&self.core.foreground, deadline);
-        timing.lane_wait = at.elapsed();
-        let mut lane = lane?;
-        let at = std::time::Instant::now();
-        let input = self.core.preprocessor.query(text);
-        timing.tokenize = at.elapsed();
-        let input = input?;
+        let (input, mut lane) = self.prepare(text, deadline, timing)?;
         timing.tokens = input.input_ids.len();
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Err(Error::Deadline);
@@ -510,14 +543,7 @@ impl ForegroundLane {
         reserve: std::time::Duration,
         timing: &mut QueryTiming,
     ) -> Result<([f32; DIMENSIONS], Option<String>)> {
-        let at = std::time::Instant::now();
-        let lane = admit(&self.core.foreground, Some(deadline));
-        timing.lane_wait = at.elapsed();
-        let mut lane = lane?;
-        let at = std::time::Instant::now();
-        let input = self.core.preprocessor.query(text);
-        timing.tokenize = at.elapsed();
-        let input = input?;
+        let (input, mut lane) = self.prepare(text, Some(deadline), timing)?;
         let tokens = input.input_ids.len();
         let full_until = deadline.checked_sub(reserve).unwrap_or(deadline);
         if std::time::Instant::now() < full_until {

@@ -342,7 +342,7 @@ impl Application {
             Arc::new(move || compact_store.compact_with_helper(&helper)),
         )?;
         let owner = Some(OwnerServer::start(admin)?);
-        if let Some(model_config) = config.model {
+        if let Some(mut model_config) = config.model {
             let background_services = services.clone();
             let graph = state.graph.clone();
             let queue = state.processing.queue.clone();
@@ -358,6 +358,15 @@ impl Application {
                                 &background_services.stop,
                             )?;
                         }
+                        // Leave capacity for the indexing encoder and passage scorer
+                        // before running two one-thread query sessions side by side.
+                        model_config.parallel_query_encoding =
+                            std::thread::available_parallelism().is_ok_and(|cpus| {
+                                cpus.get()
+                                    >= model_config.background_text_threads
+                                        + config.text_scorer_threads
+                                        + 2
+                            });
                         let runtime_library = model_config.runtime_library.clone();
                         let model = EmbeddingModel::load(model_config).map_err(|_| {
                             Error::Unavailable("Pinned multimodal model failed to load")
