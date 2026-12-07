@@ -3,9 +3,10 @@ use rusqlite::Connection;
 use serde_json::json;
 
 const DROP: &str = "DROP INDEX vector_blobs_status_current_v1;DROP INDEX episodes_status_indexable_v2;DROP \
-    INDEX episodes_status_raw_v1;";
+    INDEX episodes_status_raw_v1;DROP INDEX node_versions_recall_population_v1;";
 const COUNT: &str = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN \
-    ('vector_blobs_status_current_v1','episodes_status_indexable_v2','episodes_status_raw_v1')";
+    ('vector_blobs_status_current_v1','episodes_status_indexable_v2','episodes_status_raw_v1',\
+     'node_versions_recall_population_v1')";
 
 #[test]
 fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fences() {
@@ -81,7 +82,7 @@ fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fenc
     let before = snapshot(&store);
     store
         .write(|tx| {
-            assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 3);
+            assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 4);
             tx.sql().execute_batch(DROP)?;
             Ok(())
         })
@@ -99,7 +100,7 @@ fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fenc
     assert_eq!(snapshot(&reopened), before);
     let version = reopened
         .read(|tx| {
-            assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 3);
+            assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 4);
             assert_eq!(
                 tx.sql()
                     .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,

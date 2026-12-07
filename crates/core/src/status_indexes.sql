@@ -1,5 +1,9 @@
 -- Disposable covering indexes; no authority fields, UDFs or format change.
 CREATE INDEX IF NOT EXISTS vector_blobs_status_current_v1 ON vector_blobs(seq,current);
+-- Recall's eligible-population probe need not read node text. The primary key
+-- still decides the latest version, including newer inactive versions.
+CREATE INDEX IF NOT EXISTS node_versions_recall_population_v1
+    ON node_versions(state,id,version,scope) WHERE state='active';
 -- Communicated user/assistant messages, the only raw episodes with vectors.
 -- WHERE text must match indexing.rs `message!` so lookups stay index-only.
 CREATE INDEX IF NOT EXISTS episodes_status_indexable_v2 ON episodes(id)
