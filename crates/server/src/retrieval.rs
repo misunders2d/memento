@@ -54,6 +54,27 @@ struct PassInputs<'a, 't, 's> {
     deadline: Instant,
     score: Option<&'a TextScore<'s>>,
     timings: &'a RecallTimings,
+    hydrated: &'a Hydrations,
+}
+/// Current hydrated rows of one read cut by hit identity (MEL-740). `hydrate` reads only the
+/// hit's kind, target and version on one snapshot, so lexical discovery and admission share
+/// one read per hit instead of repeating it; callers get their own copy to annotate.
+#[derive(Default)]
+struct Hydrations(std::cell::RefCell<HashMap<(String, String, i64), Option<Value>>>);
+impl Hydrations {
+    fn current(&self, tx: &ReadTxn<'_>, hit: &SearchHit) -> Result<Option<Value>> {
+        let key = (hit.kind.clone(), hit.target.clone(), hit.version);
+        #[cfg(test)]
+        if HYDRATION_MEMO_OFF.with(std::cell::Cell::get) {
+            return hydrate(tx, hit, false);
+        }
+        if let Some(row) = self.0.borrow().get(&key) {
+            return Ok(row.clone());
+        }
+        let row = hydrate(tx, hit, false)?;
+        self.0.borrow_mut().insert(key, row.clone());
+        Ok(row)
+    }
 }
 
 fn number(v: &Value, key: &str, default: f64) -> f64 {
@@ -685,6 +706,7 @@ impl Retrieval {
             (limit * 20).min(1000)
         };
         let mut hits = curated;
+        let hydrations = Hydrations::default();
         let inputs = PassInputs {
             tx,
             db,
@@ -698,6 +720,7 @@ impl Retrieval {
             deadline,
             score,
             timings,
+            hydrated: &hydrations,
         };
         take_keyword_sql();
         let lexical = Self::lexical_discovery(&inputs, allowed, &mut matches, &mut keyword_targets);
@@ -1106,7 +1129,7 @@ impl Retrieval {
                     version,
                     cosine: 0.,
                 };
-                if let Some(row) = hydrate(tx, &hit, false)? {
+                if let Some(row) = inputs.hydrated.current(tx, &hit)? {
                     and_targets.insert(key(&row).to_owned());
                 }
             }
@@ -1124,7 +1147,7 @@ impl Retrieval {
             &mut discoveries,
         )?;
         for hit in &discoveries {
-            if let Some(record) = hydrate(tx, hit, false)? {
+            if let Some(record) = inputs.hydrated.current(tx, hit)? {
                 if hit.cosine as f64 >= floor(&record, request.automatic) {
                     keyword_targets.insert(key(&record).to_owned());
                     if !and_targets.contains(key(&record)) {
@@ -1151,7 +1174,7 @@ impl Retrieval {
         } = *inputs;
         for hit in hits {
             check(deadline)?;
-            let Some(mut record) = hydrate(tx, &hit, false)? else {
+            let Some(mut record) = inputs.hydrated.current(tx, &hit)? else {
                 continue;
             };
             let id = key(&record).to_owned();
@@ -2369,7 +2392,15 @@ fn sensitive_type(db: &rusqlite::Connection, kind: &str) -> Result<bool> {
     )?
     .is_some())
 }
+#[cfg(test)]
+thread_local! {
+    // Test-only: bypass the per-cut hydration memo, and count hydration reads.
+    static HYDRATION_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HYDRATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option<Value>> {
+    #[cfg(test)]
+    HYDRATE_CALLS.with(|n| n.set(n.get() + 1));
     match hit.kind.as_str() {
         "node" => records::node(tx.sql(), &hit.target, hit.version),
         "candidate" => records::candidate(tx.sql(), &hit.target),
@@ -2544,6 +2575,7 @@ mod tests {
     include!("review_b_tests.rs");
     include!("connected_recall_tests.rs");
     include!("first_name_recall_tests.rs");
+    include!("recall_scale_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,
