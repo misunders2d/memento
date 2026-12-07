@@ -3,10 +3,12 @@ use rusqlite::Connection;
 use serde_json::json;
 
 const DROP: &str = "DROP INDEX vector_blobs_status_current_v1;DROP INDEX episodes_status_indexable_v2;DROP \
-    INDEX episodes_status_raw_v1;DROP INDEX node_versions_recall_population_v1;";
+    INDEX episodes_status_raw_v1;DROP INDEX node_versions_recall_population_v2;";
 const COUNT: &str = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN \
     ('vector_blobs_status_current_v1','episodes_status_indexable_v2','episodes_status_raw_v1',\
-     'node_versions_recall_population_v1')";
+     'node_versions_recall_population_v2')";
+const OLD_RECALL_INDEX: &str = "CREATE INDEX node_versions_recall_population_v1
+    ON node_versions(state,id,version,scope) WHERE state='active'";
 
 #[test]
 fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fences() {
@@ -84,6 +86,7 @@ fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fenc
         .write(|tx| {
             assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 4);
             tx.sql().execute_batch(DROP)?;
+            tx.sql().execute_batch(OLD_RECALL_INDEX)?;
             Ok(())
         })
         .unwrap();
@@ -101,6 +104,11 @@ fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fenc
     let version = reopened
         .read(|tx| {
             assert_eq!(tx.sql().query_row(COUNT, [], |r| r.get::<_, i64>(0))?, 4);
+            assert!(!tx.sql().query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='node_versions_recall_population_v1')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?);
             assert_eq!(
                 tx.sql()
                     .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
@@ -120,6 +128,42 @@ fn additive_status_indexes_preserve_authority_and_respect_writer_and_reopen_fenc
                 tx.sql()
                     .query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))?,
                 version
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn recall_population_index_preserves_the_indexing_cursor_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("data")).unwrap();
+    store
+        .read(|tx| {
+            let plan = |sql: &str| -> rusqlite::Result<Vec<String>> {
+                tx.sql()
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map([], |row| row.get(3))?
+                    .collect()
+            };
+            let latest = "n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id)";
+            let cursor = plan(&format!(
+                "SELECT n.text FROM node_versions n WHERE n.state='active' AND n.type<>'media' \
+                 AND {latest} AND n.rowid>200 ORDER BY n.rowid LIMIT 1"
+            ))?;
+            assert!(
+                cursor.iter().any(|row| row.contains("INTEGER PRIMARY KEY (rowid>?)")),
+                "{cursor:?}"
+            );
+            assert!(!cursor.iter().any(|row| row.contains("TEMP B-TREE")), "{cursor:?}");
+            let population = plan(&format!(
+                "SELECT count(*) FROM (SELECT 1 FROM node_versions n
+                 WHERE n.state IS 'active' AND n.state='active' AND {latest}
+                 AND EXISTS (SELECT 1 FROM json_each(n.scope) WHERE value='personal') LIMIT 1700)"
+            ))?;
+            assert!(
+                population.iter().any(|row| row.contains("COVERING INDEX node_versions_recall_population_v2")),
+                "{population:?}"
             );
             Ok(())
         })

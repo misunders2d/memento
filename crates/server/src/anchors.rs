@@ -210,8 +210,9 @@ impl NamePopulation {
             return Ok(true);
         }
         let at = Instant::now();
+        // Match the population-only covering index without changing eligibility.
         let eligible: rusqlite::Result<i64> = db.query_row(
-            &format!("SELECT count(*) FROM (SELECT 1 FROM node_versions n WHERE {active} LIMIT ?3)"),
+            &format!("SELECT count(*) FROM (SELECT 1 FROM node_versions n WHERE n.state IS 'active' AND {active} LIMIT ?3)"),
             params![Option::<i64>::None, scope, needed],
             |r| r.get(0),
         );
@@ -234,9 +235,9 @@ impl NamePopulation {
 fn name_rarity_keeps_the_exact_scoped_boundary_without_counting_every_match() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE node_versions (scope TEXT);
+        "CREATE TABLE node_versions (scope TEXT, state TEXT NOT NULL DEFAULT 'active');
          WITH RECURSIVE fixtures(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixtures WHERE n < 4000)
-         INSERT INTO node_versions SELECT CASE WHEN n <= 2000 THEN 'owner' ELSE 'other' END FROM fixtures;",
+         INSERT INTO node_versions(scope) SELECT CASE WHEN n <= 2000 THEN 'owner' ELSE 'other' END FROM fixtures;",
     )
     .unwrap();
     let mut population = NamePopulation::default();
