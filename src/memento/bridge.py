@@ -38,6 +38,7 @@ from uuid import uuid4
 
 MAX_BODY = 1024 * 1024
 RECONCILE_SLICE = 2 * MAX_BODY  # Background journal bytes read between upload rounds.
+SPOOL_RECLAIM_BYTES = 16 * 1024 * 1024
 # Service refusals that a retry of the same bytes cannot fix (validation, size, media type).
 TERMINAL_HTTP = frozenset((400, 413, 415, 422))
 CONTEXT_BYTES = 1500  # A conservative byte ceiling, including framing and citations.
@@ -271,6 +272,8 @@ class Spool:
         self.db = sqlite3.connect(self.path, timeout=timeout)
         self.db.execute('PRAGMA busy_timeout=' + str(int(timeout * 1000)))
         self.db.execute('PRAGMA synchronous=FULL')
+        if self.path.stat().st_size == 0:
+            self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL,
@@ -692,8 +695,45 @@ def kick(config_path, paths=()):
                      close_fds=True, start_new_session=True)
 
 
+def reclaim_spool_pages(db, deadline):
+    """Release one batch of free pages at the end of a detached upload."""
+    # This is the last operation on the worker's connection. Skip a busy
+    # spool and give maintenance no more than 100 ms of the remaining budget.
+    until = min(deadline, time.monotonic() + .1)
+    with contextlib.suppress(sqlite3.Error):
+        db.execute('PRAGMA busy_timeout=0')
+        if db.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+            return
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        pages = SPOOL_RECLAIM_BYTES // page_size
+        if db.execute('PRAGMA freelist_count').fetchone()[0] >= pages:
+            db.set_progress_handler(lambda: time.monotonic() >= until, 100)
+            db.execute(f'PRAGMA incremental_vacuum({pages})').fetchall()
+
+
+def compact_spool(config_path):
+    """Convert or compact one existing client spool while its hooks are idle."""
+    config_path = Path(config_path).resolve()
+    path = config_path.with_suffix('.bridge.sqlite3')
+    if not path.exists():
+        return {'status': 'absent'}
+    lock_path = config_path.with_suffix('.bridge.lock')
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = path.stat().st_size
+        with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as db:
+            db.execute('SELECT id FROM outbox LIMIT 0')
+            db.execute('PRAGMA synchronous=FULL')
+            db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+            db.execute('VACUUM')
+            if db.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+                return {'status': 'error', 'error': 'incremental_vacuum_unavailable'}
+        return {'status': 'compacted', 'before_bytes': before, 'after_bytes': path.stat().st_size}
+
+
 def upload(config_path, config, *, background=False, paths=()):
-    lock_path = Path(config_path).with_suffix('.bridge.lock')
+    lock_path = Path(config_path).resolve().with_suffix('.bridge.lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w') as lock:
         if background:
@@ -799,6 +839,8 @@ def upload(config_path, config, *, background=False, paths=()):
                 if background and attempt < 4 and time.monotonic() < deadline:
                     time.sleep(.5)
             counts = dict(spool.db.execute('SELECT state,count(*) FROM outbox GROUP BY state'))
+            if background and time.monotonic() + .1 < deadline:
+                reclaim_spool_pages(spool.db, deadline)
             return {'pending': counts.get('pending', 0), 'conflicts': counts.get('conflict', 0),
                     **({'rejected': counts['rejected']} if counts.get('rejected') else {}),
                     **({'error': failure} if failure else {})}
@@ -2188,7 +2230,7 @@ def install(config_path, native_config_dir=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=['install', 'upload', 'import-history', 'status', 'flush-conversation', 'claude', 'codex', 'agy', 'native', 'recall-worker'])
+    parser.add_argument('operation', choices=['install', 'upload', 'import-history', 'status', 'compact-spool', 'flush-conversation', 'claude', 'codex', 'agy', 'native', 'recall-worker'])
     parser.add_argument('--config', required=True)
     parser.add_argument('--native-config-dir')
     parser.add_argument('--background', action='store_true', help=argparse.SUPPRESS)
@@ -2222,6 +2264,11 @@ def main(argv=None):
         if args.operation == 'install':
             print(json.dumps(install(args.config, args.native_config_dir)))
             return 0
+        if args.operation == 'compact-spool':
+            read_config(args.config)
+            result = compact_spool(args.config)
+            print(json.dumps(result))
+            return int(result['status'] == 'error')
         if os.environ.get('MEMENTO_PROCESSING') == '1':
             if args.operation == 'native':
                 print('{"context":"","shown":[]}')
@@ -2291,6 +2338,15 @@ def main(argv=None):
             return 1
         if args.operation == 'import-history':
             print('{"status":"error","error":"history_import_failed"}')
+            return 1
+        if args.operation == 'compact-spool':
+            code = getattr(exc, 'sqlite_errorcode', 0) & 255
+            busy = isinstance(exc, BlockingIOError) or code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            if busy:
+                error = 'spool_busy'
+            else:
+                error = 'insufficient_disk_space' if code == sqlite3.SQLITE_FULL else 'spool_compaction_failed'
+            print(json.dumps({'status': 'error', 'error': error}))
             return 1
         if args.operation == 'upload':
             counts = {'pending': None, 'conflicts': None}

@@ -1481,6 +1481,7 @@ def main(argv=None):
                          help='explicit additional root for referenced native attachments')
     history.add_argument('--config', type=Path, default=argparse.SUPPRESS)
     for name, description in (('upload', 'drain the durable capture outbox; retry after an outage'),
+                              ('compact-spool', 'reclaim disk space from one idle local connector database'),
                               ('status', 'show local capture and service processing stages')):
         operation = sub.add_parser(name, help=description)
         operation.add_argument('--agent', choices=('pi', 'omp', 'claude', 'codex', 'agy'))
@@ -1521,7 +1522,7 @@ def main(argv=None):
             return 0
         if args.operation == 'status':
             return operation_status(args)
-        if args.operation in ('import-history', 'upload'):
+        if args.operation in ('import-history', 'upload', 'compact-spool'):
             path, config = selected_config(args)
             extra = []
             if args.operation == 'import-history':

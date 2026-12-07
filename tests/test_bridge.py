@@ -901,6 +901,66 @@ def test_live_journal_then_import_preserves_conversation_and_events(tmp_path, ha
     spool.close()
 
 
+def test_compact_spool_upgrades_existing_database_and_keeps_queued_rows(tmp_path, capfd):
+    from memento.__main__ import main
+
+    spool = spool_at(tmp_path, uid=os.getuid(), mode='client', agent='claude', deadline_seconds=60)
+    config_path = tmp_path / 'runner.json'
+    config_path.chmod(0o600)
+    spool.db.execute('PRAGMA auto_vacuum=NONE')
+    spool.db.execute('VACUUM')
+    assert spool.db.execute('PRAGMA auto_vacuum').fetchone() == (0,)
+    spool.episode('claude', 'sample', 'message', 'user', 'Pending upload.')
+    spool.db.execute("INSERT INTO records VALUES ('native', 'sample', 'message', 'sha')")
+    spool.db.execute("INSERT INTO projections VALUES ('native', 'sample', 'message')")
+    spool.db.execute("INSERT INTO outbox(key,endpoint,body,state) VALUES('conflict','/episodes','payload','conflict')")
+    spool.db.execute("INSERT INTO outbox(key,endpoint,body) VALUES('old','/episodes',zeroblob(1048576))")
+    spool.commit()
+    spool.db.execute("DELETE FROM outbox WHERE key='old'")
+    spool.commit()
+    original = list(spool.db.iterdump())
+    spool.close()
+
+    assert main(['compact-spool', '--config', str(config_path)]) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result['status'] == 'compacted'
+    assert result['before_bytes'] > result['after_bytes']
+    with contextlib.closing(sqlite3.connect(spool.path)) as db:
+        assert db.execute('PRAGMA auto_vacuum').fetchone() == (2,)
+        assert db.execute('PRAGMA quick_check').fetchone() == ('ok',)
+        assert list(db.iterdump()) == original
+
+
+def test_compact_spool_skips_a_busy_connector(tmp_path, capsys):
+    spool = spool_at(tmp_path)
+    try:
+        spool.db.execute('BEGIN IMMEDIATE')
+        assert bridge.main(['compact-spool', '--config', str(tmp_path / 'runner.json')]) == 1
+        assert json.loads(capsys.readouterr().out) == {'status': 'error', 'error': 'spool_busy'}
+    finally:
+        spool.close()
+
+
+def test_background_upload_reclaims_a_bounded_batch(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    assert spool.db.execute('PRAGMA auto_vacuum').fetchone() == (2,)
+    for i in range(10):
+        spool.queue('/episodes', {'text': 'x' * 32768, 'id': i})
+    spool.db.execute("INSERT INTO outbox(key,endpoint,body,state) VALUES('conflict','/episodes','retained','conflict')")
+    spool.commit()
+    before = spool.path.stat().st_size
+    spool.close()
+    monkeypatch.setattr(bridge, 'SPOOL_RECLAIM_BYTES', 64 * 1024)
+    monkeypatch.setattr(bridge, 'http', lambda *args, **kwargs: {})
+    monkeypatch.setattr(bridge.time, 'sleep', lambda seconds: None)
+
+    assert bridge.upload(tmp_path / 'runner.json', spool.config, background=True) == {'pending': 0, 'conflicts': 1}
+    assert before - spool.path.stat().st_size == bridge.SPOOL_RECLAIM_BYTES
+    with contextlib.closing(sqlite3.connect(spool.path)) as db:
+        assert db.execute('PRAGMA freelist_count').fetchone()[0] > 0
+        assert db.execute('SELECT key,state,body FROM outbox').fetchall() == [('conflict', 'conflict', 'retained')]
+
+
 def test_large_legacy_outbox_upload_selects_in_bounded_work_and_preserves_priority(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     config = spool.config
