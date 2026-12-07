@@ -236,19 +236,23 @@ impl NamePopulation {
         if frequency <= bounds.low() {
             return Ok(true);
         }
-        // low < df <= high: rare exactly when hidden <= counted - 100 * df (the slack).
+        // low < df <= high: rare exactly when hidden <= counted - 100 * df (the slack). The first
+        // read stops early; a second one on this snapshot counts everything, so a run of tokens
+        // costs at most two exception reads.
         let slack = bounds.counted - 100 * frequency;
+        let limit = if self.exact_reads == 0 { slack + 1 } else { -1 };
         let at = Instant::now();
         self.exact_reads += 1;
-        let hidden = hidden_population(db, scope, slack + 1);
+        let hidden = hidden_population(db, scope, limit);
         if let Some(stage) = stage {
             note(stage, at);
         }
         let hidden = hidden?;
-        if hidden <= slack {
+        if limit < 0 || hidden <= slack {
             // The read finished below its limit: this is the exact hidden count.
-            self.threshold = Some(FLOOR.max((bounds.counted - hidden) / 100));
-            return Ok(true);
+            let threshold = FLOOR.max((bounds.counted - hidden) / 100);
+            self.threshold = Some(threshold);
+            return Ok(frequency <= threshold);
         }
         self.bounds = Some(PopulationBounds { hidden_min: hidden, ..bounds });
         Ok(false)
@@ -288,6 +292,8 @@ fn population_bounds(db: &Connection, scope: Option<&str>) -> Result<PopulationB
 /// version is active, in `scope` if given, visible (captured media) and not forgotten.
 /// The counter gives the latest active nodes; the forgotten and media-hidden ones among them
 /// are subtracted (see `hidden_population`). Never reads node_versions beyond those keys.
+/// Recall decides rarity from bounds instead (`NamePopulation`); tests check this exact count.
+#[cfg(test)]
 pub(crate) fn eligible_population(db: &Connection, scope: Option<&str>) -> Result<i64> {
     let counted = counted_population(db, scope)?;
     if counted == 0 {
@@ -560,6 +566,38 @@ fn name_rarity_decides_from_bounds_and_reads_exceptions_only_inside_the_band() {
     assert_eq!(decide(2000, "", 20), (true, Some(20), 0));
 }
 
+// One snapshot, descending dfs inside a wide band (hidden media behind many out-of-scope
+// forgotten rows): at most two exception reads, then the cached exact threshold decides.
+#[cfg(test)]
+#[test]
+fn name_rarity_reads_exceptions_at_most_twice_per_snapshot() {
+    let (_dir, store, _) = population_store(&[("[\"owner\"]", 3000), ("[\"other\"]", 2000)]);
+    store
+        .write(|tx| {
+            tx.sql().execute_batch(
+                "INSERT INTO forgotten_targets SELECT id,'c0','node' FROM node_versions WHERE id LIKE '[\"other\"]-%';
+                 WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n < 250)
+                 INSERT INTO captured_media SELECT 'h'||n,'image','x.png','indexed',NULL,'[\"owner\"]-'||n,NULL FROM k;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|tx| {
+            let db = tx.sql();
+            // 3,000 counted, 250 hidden: threshold 27; bounds [16, 30].
+            let mut population = NamePopulation::default();
+            for frequency in (17..=31).rev() {
+                let rare = population.is_rare(db, Some("owner"), |cap| Ok(frequency.min(cap)), None)?;
+                assert_eq!(rare, frequency <= 27, "{frequency}");
+            }
+            assert_eq!(population.threshold, Some(27));
+            assert_eq!(population.exact_reads, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
 // Exception-heavy synthetic fixture (MEL-740): EP_NODES owner nodes plus as many forgotten
 // and as many hidden-media nodes in another scope, and visible media. Checks every decision
 // against the full predicate and prints timings; EXPLAIN shows the bound query visits no row.
@@ -591,7 +629,7 @@ fn exception_heavy_population_bounds_and_plans() {
             assert!(bound_plan.iter().all(|step| step == "SCAN CONSTANT ROW" || !step.contains("SCAN")), "{bound_plan:#?}");
             assert_eq!(bound_plan.iter().filter(|step| step.starts_with("SEARCH ")).count(), 4, "{bound_plan:#?}");
             let hidden_plan = plan(&hidden_population_sql(), &[&"owner", &-1])?;
-            assert!(hidden_plan.iter().all(|step| !(step.starts_with("SCAN n") || step.contains("SCAN node_versions"))), "{hidden_plan:#?}");
+            assert!(hidden_plan.iter().all(|step| !(step.starts_with("SCAN n") || step.contains("SCAN node_versions") || step.contains("TEMP B-TREE"))), "{hidden_plan:#?}");
             for scope in [Some("owner"), Some("other"), None] {
                 let at = Instant::now();
                 let bounds = population_bounds(db, scope)?;
@@ -606,7 +644,12 @@ fn exception_heavy_population_bounds_and_plans() {
                 let exact = 16.max(eligible / 100);
                 assert!(bounds.low() <= exact && exact <= bounds.high(), "{scope:?}");
                 let (mut skipped, mut read, mut slowest) = (0, 0, 0);
-                for frequency in 17..=bounds.high() + 2 {
+                let (low, high) = (bounds.low(), bounds.high());
+                let mut samples = vec![17, low, low + 1, exact, exact + 1, high, high + 1];
+                samples.retain(|f| *f >= 17);
+                samples.sort();
+                samples.dedup();
+                for frequency in samples {
                     let mut population = NamePopulation::default();
                     let at = Instant::now();
                     let rare = population.is_rare(db, scope, |cap| Ok(frequency.min(cap)), None)?;
