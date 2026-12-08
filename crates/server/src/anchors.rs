@@ -152,9 +152,8 @@ pub struct Legacy {
     /// in this store, held back so they take a context only after the facts, their recorded
     /// connections and partial names (in anchor order).
     pub common: Vec<Value>,
-    /// The rarity threshold max(16, active/100) if the common-word check settled it exactly;
-    /// the partial lookup on the same read snapshot reuses it instead of reading again.
-    pub threshold: Option<i64>,
+    /// Reused by partial lookup on the same read snapshot, including any unresolved bounds.
+    pub(crate) population: NamePopulation,
 }
 /// Debate 2 item 4b: a one-token entity name that is a common word here, by the partial
 /// lookup's rarity rule (more than max(16, active/100) eligible nodes carry the token).
@@ -168,7 +167,7 @@ pub struct Legacy {
 /// The population threshold is the partial lookup's, on the same snapshot and scope.
 /// Unrelated growth only raises it, so it can only return a name to main's order.
 #[derive(Default)]
-struct NamePopulation {
+pub(crate) struct NamePopulation {
     /// The exact threshold max(16, eligible/100), once known on this read snapshot.
     threshold: Option<i64>,
     /// What this snapshot has learned about the eligible count without the full exception read.
@@ -598,6 +597,56 @@ fn name_rarity_reads_exceptions_at_most_twice_per_snapshot() {
         .unwrap();
 }
 
+#[cfg(test)]
+#[test]
+fn recall_shares_exception_reads_between_exact_and_partial_names() {
+    let (_dir, store, _) = population_store(&[(r#"["owner"]"#, 3000), (r#"["other"]"#, 300)]);
+    let mut vector = [0.; 768];
+    vector[0] = 1.;
+    store
+        .write(|tx| {
+            let db = tx.sql();
+            db.execute_batch(
+                r#"INSERT INTO forgotten_targets
+                       SELECT id,'c0','node' FROM node_versions WHERE scope='["other"]';
+                   WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n < 250)
+                   INSERT INTO captured_media SELECT 'h'||n,'image','fixture.png','indexed',NULL,'["owner"]-'||n,NULL FROM k;
+                   INSERT INTO node_versions VALUES
+                       ('amber',1,'c0','organization','Amber','active',NULL,NULL,NULL,0,'["owner"]'),
+                       ('opal',1,'c0','person','Opal Moss','active',NULL,NULL,NULL,0,'["owner"]');
+                   WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n < 29)
+                   INSERT INTO node_versions
+                       SELECT 'fact-'||n,1,'c0','knowledge',
+                           CASE WHEN n <= 26 THEN 'amber opal notes' ELSE 'amber notes' END,
+                           'active',NULL,NULL,NULL,0,'["owner"]' FROM k;
+                   INSERT INTO vector_items VALUES(1,'opal','node',1);"#,
+            )?;
+            db.execute(
+                "INSERT INTO vector_blobs VALUES(1,?1,1,0,'hot')",
+                [memento_core::F32Blob::from_values(&vector)?.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|tx| {
+            let db = tx.sql();
+            let mut names = legacy(db, "amber opal", 6, Some("owner"), true)?;
+            assert_eq!(names.common[0]["id"], "amber");
+            assert_eq!(names.population.exact_reads, 1);
+            assert_eq!(names.population.threshold, None);
+            let mut output = names.anchors;
+            add_partials(
+                db, "amber opal", &vector, Some("owner"), -1., &[], &mut output, 6,
+                &mut names.population, true,
+            )?;
+            assert_eq!(names.population.exact_reads, 2);
+            assert_eq!(names.population.threshold, Some(27));
+            Ok(())
+        })
+        .unwrap();
+}
+
 // Exception-heavy synthetic fixture (MEL-740): EP_NODES owner nodes plus as many forgotten
 // and as many hidden-media nodes in another scope, and visible media. Checks every decision
 // against the full predicate and prints timings; EXPLAIN shows the bound query visits no row.
@@ -731,7 +780,6 @@ pub fn legacy(
     let mut ordered = found.into_values().collect::<Vec<_>>();
     ordered.sort_by(anchor_order);
     let mut counted = 0;
-    let mut population = NamePopulation::default();
     for (i, item) in ordered
         .into_iter()
         .enumerate()
@@ -752,7 +800,7 @@ pub fn legacy(
             if i < budget * 2 && out.gate < budget {
                 out.gate += 1;
             }
-            if defer_parked && !partial_view && common_name(db, &item, scope, &mut population, aliases.get(item["id"].as_str().unwrap_or("")))? {
+            if defer_parked && !partial_view && common_name(db, &item, scope, &mut out.population, aliases.get(item["id"].as_str().unwrap_or("")))? {
                 out.common.push(anchor);
                 continue;
             }
@@ -763,7 +811,6 @@ pub fn legacy(
             break;
         }
     }
-    out.threshold = population.threshold;
     Ok(out)
 }
 /// The one current person a narrow identity ask (`Who is Arlen?`, bare `Arlen`) names by given
@@ -1487,7 +1534,7 @@ fn partials(
     vector: &[f32; 768],
     scope: Option<&str>,
     floor: f64,
-    seed: Option<i64>,
+    population: &mut NamePopulation,
     automatic: bool,
 ) -> Result<Vec<Partial>> {
     use rusqlite::OptionalExtension;
@@ -1580,7 +1627,6 @@ fn partials(
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let mut population = NamePopulation { threshold: seed, ..NamePopulation::default() };
     let df = |token: &str, cap: i64| -> Result<i64> {
         let at = Instant::now();
         let df = db.query_row(
@@ -1685,7 +1731,7 @@ fn partials(
 }
 /// Add relevance-qualified partial-name contexts after the actually retained facts/T2.
 /// No identity decision, inferred edge or basis_memory_id is made by this path.
-pub fn add_partials(
+pub(crate) fn add_partials(
     db: &Connection,
     query: &str,
     vector: &[f32; 768],
@@ -1694,7 +1740,7 @@ pub fn add_partials(
     facts: &[Value],
     output: &mut Vec<Value>,
     limit: usize,
-    threshold: Option<i64>,
+    population: &mut NamePopulation,
     automatic: bool,
 ) -> Result<()> {
     let budget = 2.min(limit);
@@ -1706,7 +1752,7 @@ pub fn add_partials(
     if budget == 0 || contexts(output) >= budget {
         return Ok(());
     }
-    let candidates = partials(db, query, vector, scope, floor, threshold, automatic)?;
+    let candidates = partials(db, query, vector, scope, floor, population, automatic)?;
     let placing = Instant::now();
     let query = automatic.then(|| tokens(query));
     let placed = place(db, scope, facts, output, limit, budget, candidates, query.as_deref());
@@ -3114,7 +3160,7 @@ mod name_anchor_scale {
                 for _ in 0..3 {
                     let mut out = Vec::new();
                     let at = Instant::now();
-                    add_partials(db, "Who is Arlen?", &vector, None, -1.0, &[], &mut out, 6, None, true)?;
+                    add_partials(db, "Who is Arlen?", &vector, None, -1.0, &[], &mut out, 6, &mut NamePopulation::default(), true)?;
                     best = best.min(at.elapsed());
                     kept = out.len();
                 }
@@ -3282,10 +3328,10 @@ pub(crate) mod name_sql_scale {
         let timings = RecallTimings::default();
         timings.absorb_notes(true);
         let at = Instant::now();
-        let legacy = legacy(db, prompt, 6, None, true)?;
+        let mut legacy = legacy(db, prompt, 6, None, true)?;
         let at = timings.lap(crate::recall_timings::Stage::NameAnchors, at);
         let mut output = legacy.anchors.clone();
-        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6, legacy.threshold, true)?;
+        add_partials(db, prompt, vector, None, -1.0, &[], &mut output, 6, &mut legacy.population, true)?;
         let at = timings.lap(crate::recall_timings::Stage::PartialAnchors, at);
         let mut checks = Vec::new();
         let mut aliases = None;

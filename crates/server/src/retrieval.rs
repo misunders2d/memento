@@ -696,7 +696,7 @@ impl Retrieval {
         };
         clock = timings.lap(Stage::NameAnchors, clock);
         timings.absorb_notes(false);
-        let anchors::Legacy { anchors: named, parked, gate, found, common, threshold } = named?;
+        let anchors::Legacy { anchors: named, parked, gate, found, common, mut population } = named?;
         timings.count(Count::Named, named.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
         let mut keyword_targets = HashSet::new();
@@ -817,7 +817,7 @@ impl Retrieval {
                     &emit.facts,
                     &mut emit.output,
                     limit,
-                    threshold,
+                    &mut population,
                     request.automatic,
                 )
             });
@@ -3308,7 +3308,7 @@ mod tests {
             .read(|tx| {
                 anchors::add_partials(
                     tx.sql(), query, &vector, None, TEXT_FLOOR, &[],
-                    &mut output, 6, None, false,
+                    &mut output, 6, &mut anchors::NamePopulation::default(), false,
                 )
             })
             .unwrap();
@@ -3870,7 +3870,7 @@ mod tests {
                     &[],
                     &mut output,
                     6,
-                    None,
+                    &mut anchors::NamePopulation::default(),
                     true,
                 )?;
                 assert!(output.is_empty());
@@ -4381,7 +4381,7 @@ mod tests {
                             &[fact],
                             &mut output,
                             6,
-                            None,
+                            &mut anchors::NamePopulation::default(),
                             true,
                         )?;
                         assert_eq!(output.len(), 1);

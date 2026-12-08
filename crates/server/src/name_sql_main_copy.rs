@@ -513,20 +513,20 @@ pub(super) mod equivalence {
                 // the prompt has none.
                 for floor in [-1.0, 0.0] {
                     let main = partial_view(partials_main(db, prompt, &query, *scope, floor)?);
-                    let explicit = partial_view(partials(db, prompt, &query, *scope, floor, None, false)?);
+                    let explicit = partial_view(partials(db, prompt, &query, *scope, floor, &mut NamePopulation::default(), false)?);
                     assert_eq!(main, explicit, "explicit partials {prompt:?} {scope:?} {floor}");
                     if super::without_possessive(prompt) == *prompt {
-                        let automatic = partial_view(partials(db, prompt, &query, *scope, floor, None, true)?);
+                        let automatic = partial_view(partials(db, prompt, &query, *scope, floor, &mut NamePopulation::default(), true)?);
                         assert_eq!(main, automatic, "automatic partials {prompt:?} {scope:?} {floor}");
                     }
                 }
-                // The threshold the common-word check read on this snapshot seeds the partial
-                // lookup without changing its output.
-                let seed = legacy(db, prompt, 6, *scope, true)?.threshold;
+                // The partial lookup can reuse the common-word check's work on this snapshot
+                // without changing its output.
                 for floor in [-1.0, 0.0] {
-                    let seeded = partial_view(partials(db, prompt, &query, *scope, floor, seed, true)?);
-                    let fresh = partial_view(partials(db, prompt, &query, *scope, floor, None, true)?);
-                    assert_eq!(seeded, fresh, "seeded partials {prompt:?} {scope:?} {floor} seed={seed:?}");
+                    let mut population = legacy(db, prompt, 6, *scope, true)?.population;
+                    let seeded = partial_view(partials(db, prompt, &query, *scope, floor, &mut population, true)?);
+                    let fresh = partial_view(partials(db, prompt, &query, *scope, floor, &mut NamePopulation::default(), true)?);
+                    assert_eq!(seeded, fresh, "seeded partials {prompt:?} {scope:?} {floor}");
                 }
                 compared += 1;
             }
