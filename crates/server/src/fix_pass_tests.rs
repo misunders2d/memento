@@ -70,10 +70,17 @@ fn fix1_partial_context_is_rendered_from_a_fresh_cut_after_forget_and_retirement
     let (rows, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &score);
     assert!(fired.get(), "the scorer must run inside the Hot cut");
     let rows = rows.unwrap();
-    assert_eq!(t["status"], "archive_incomplete", "{t}");
-    let anchor = rows.iter().find(|r| r["id"] == p.as_str()).expect("entity still delivered");
+    // Automatic recall stays on curated Hot memory only and never enters a Cold archive cut.
+    assert_eq!(t["status"], "complete", "{t}");
+    assert!(t["cuts"].as_array().unwrap().iter().all(|c| c["pass"] != "archive"), "{t}");
+    assert!(rows.iter().any(|r| r["id"] == p.as_str()), "entity still delivered");
+    // A subsequent request sees the committed forget and retirement on its fresh Hot cut.
+    let (next, t2) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &|d, _| Ok(vec![-10.; d.len()]));
+    let next = next.unwrap();
+    assert_eq!(t2["status"], "complete", "{t2}");
+    let anchor = next.iter().find(|r| r["id"] == p.as_str()).expect("entity still delivered");
     let text = anchor["text"].as_str().unwrap();
-    let delivered = fp_delivered(&rows);
+    let delivered = fp_delivered(&next);
     for gone in ["tide tables", fact.as_str(), fact_edge.as_str(), "dock lease", lease_edge.as_str()] {
         assert!(!delivered.contains(gone), "{gone:?} delivered after forget/retirement: {text}\n{delivered}");
     }
@@ -163,10 +170,10 @@ fn od2_archive_cut_over_a_lagging_cold_index_is_labelled_partial() {
     gf_rebuild(&f, true);
     od2_lag(&f);
     let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
-    let rows = rows.unwrap_or_else(|e| panic!("archive lag still fails: {e:?} {t}"));
+    let rows = rows.unwrap_or_else(|e| panic!("hot lag still fails: {e:?} {t}"));
     assert_eq!((t["status"].as_str(), t["failure"].as_str()), (Some("index_behind"), Some("index_lag")), "{t}");
     assert!(rows.iter().any(|r| r["id"] == p.as_str()), "{rows:?}");
-    assert!(t["cuts"].as_array().unwrap().iter().any(|c| c["pass"] == "archive" && c["ok"] == true), "{t}");
+    assert!(t["cuts"].as_array().unwrap().iter().all(|c| c["pass"] != "archive"), "{t}");
 }
 
 // #3: the intended name inside the old 64-term window keeps its connected offer when two

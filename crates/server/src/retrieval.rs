@@ -470,53 +470,16 @@ impl Retrieval {
             (value, at)
         };
         let (value, at) = cut(deep, deadline, if deep { "archive" } else { "hot" });
-        let first = at.elapsed();
         timings.lap(Stage::FirstPass, at);
         timings.pass(if deep { "archive" } else { "hot" });
         let (mut results, need_archive) = value?;
-        if need_archive && !deep {
-            // Automatic recall reserves time to re-render its Hot context on a fresh cut if
-            // the archive cut fails: twice the measured first pass, at most half of what is
-            // left. Explicit recall keeps the whole deadline and its failure.
-            let keep_hot = request.automatic && !results.is_empty();
-            let archive_deadline = if keep_hot {
-                let left = deadline.saturating_duration_since(Instant::now());
-                deadline - (2 * first).min(left / 2)
-            } else {
-                deadline
-            };
+        if need_archive && !deep && !request.automatic {
             // A new cut, acquired cold->hot, prevents mixing a future index with an old snapshot.
-            // Hot answers never wait for archive construction unless the existing raw fallback is required.
-            let (value, at) = cut(true, archive_deadline, "archive");
+            // Explicit recall falls back to Cold raw history only when curated Hot memory was insufficient.
+            let (value, at) = cut(true, deadline, "archive");
             timings.lap(Stage::ArchivePass, at);
             timings.pass("archive");
-            match value {
-                Ok((rows, _)) => results = rows,
-                // OD2: lag beyond the foreground admission stays a distinct failure in either cut.
-                Err(Error::Unavailable(memento_ann::LAGGING)) => {
-                    return Err(Error::Unavailable(memento_ann::LAGGING));
-                }
-                // Automatic recall keeps Hot context when the archive cut fails, marked
-                // incomplete; it never becomes healthy-empty or complete. The kept context is
-                // rendered again on a fresh Hot cut, so a forget, retirement, decision or
-                // revision committed meanwhile is applied by the same renderer and rules.
-                // Nothing usable keeps the archive failure. Explicit recall is unchanged.
-                Err(error) if keep_hot => {
-                    let (fresh, at) = cut(false, deadline, "hot_rerender");
-                    timings.lap(Stage::ArchivePass, at);
-                    match fresh {
-                        Ok((rows, _)) if !rows.is_empty() => {
-                            timings.incomplete(
-                                "archive_incomplete",
-                                crate::recall_timings::failure_class(&error),
-                            );
-                            results = rows;
-                        }
-                        _ => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            results = value?.0;
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
@@ -758,10 +721,13 @@ impl Retrieval {
         let meaningful = matches.values().try_fold(false, |yes, v| {
             Ok::<_, Error>(yes || records::meaningful(db, v)?)
         })?;
-        let need_archive = scope.is_none()
+        // Automatic recall stays on curated Hot memory only (no Cold raw-history fallback);
+        // explicit non-deep recall still falls back to Cold raw passages when Hot is insufficient.
+        let need_archive = !request.automatic
+            && scope.is_none()
             && period.is_none()
             && !meaningful
-            && (request.effort != "deep" || request.automatic)
+            && request.effort != "deep"
             && matches.len() + gate < limit;
         clock = timings.lap(Stage::Validation, clock);
         let fallback = if request.effort == "deep"

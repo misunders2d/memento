@@ -497,15 +497,14 @@ fn goal_fixture_report() {
     assert_eq!((r["ok"].as_bool(), r["forbidden_present"].as_u64(), r["connected_hit"].as_u64()), (Some(true), Some(0), Some(1)), "{r}");
     let r = gf_case(&reports, "cold_down_hot_useful");
     assert_eq!((r["ok"].as_bool(), r["connected_hit"].as_u64()), (Some(true), Some(1)), "{r}");
-    // Never healthy-empty when the archive tier needed for completeness is down.
+    // Automatic recall stays on curated Hot memory only: Cold down/stalled never fails or delays it.
     let r = gf_case(&reports, "cold_down_hot_empty");
-    assert_eq!(r["ok"], false, "{r}");
-    // J4: a failed or stalled archive cut keeps the Hot entity context, marked incomplete.
-    for (case, class) in [("cold_down_hot_labels_only", "index_unavailable"), ("cold_stall_hot_labels_only", "deadline")] {
+    assert_eq!((r["ok"].as_bool(), r["status"].as_str()), (Some(true), Some("complete")), "{r}");
+    for case in ["cold_down_hot_labels_only", "cold_stall_hot_labels_only"] {
         let r = gf_case(&reports, case);
         assert_eq!(
             (r["ok"].as_bool(), r["entity_hit"].as_bool(), r["status"].as_str(), r["failure"].as_str(), r["failure_tier"].as_str()),
-            (Some(true), Some(true), Some("archive_incomplete"), Some(class), Some("cold")),
+            (Some(true), Some(true), Some("complete"), None, None),
             "{r}"
         );
     }
@@ -565,7 +564,7 @@ fn j4_real_cold_stall_keeps_hot_labels() {
     let r = gf_report(&GoalCase { case: "cold_stall_real", entity: Some(p), connected: vec![], forbidden: vec![] }, &rows, &t);
     assert_eq!(
         (r["ok"].as_bool(), r["entity_hit"].as_bool(), r["status"].as_str(), r["failure"].as_str(), r["failure_tier"].as_str()),
-        (Some(true), Some(true), Some("archive_incomplete"), Some("deadline"), Some("cold")),
+        (Some(true), Some(true), Some("complete"), None, None),
         "{r}"
     );
 }
@@ -601,31 +600,23 @@ fn j4_kept_hot_rows_are_revalidated_against_forget_and_revision() {
     let reject = |documents: &[&str], _: Instant| Ok(vec![-10.; documents.len()]);
     let (rows, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &reject);
     let rows = rows.unwrap();
-    assert_eq!(t["status"], "archive_incomplete", "{t}");
+    assert_eq!(t["status"], "complete", "{t}");
     assert!(rows.iter().any(|r| r["id"] == p.as_str() && gf_connections(r).contains(&fact)));
     assert!(rows.iter().any(|r| r["id"] == other.as_str()));
-    // A forget of one anchor and of the other's connected fact land after the Hot cut
-    // pinned its read, before the failed archive cut is handled.
-    let fired = std::cell::Cell::new(false);
-    let score = |documents: &[&str], _: Instant| {
-        if !fired.replace(true) {
-            f.store
-                .write(|tx| {
-                    tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&other])?;
-                    tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&fact])?;
-                    tx.touch_target(&other)?;
-                    tx.touch_target(&fact)?;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        Ok(vec![-10.; documents.len()])
-    };
+    // Commit forget of one anchor and of the other's connected fact; the next Hot cut drops both.
+    f.store
+        .write(|tx| {
+            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&other])?;
+            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'gf-c','node')", [&fact])?;
+            tx.touch_target(&other)?;
+            tx.touch_target(&fact)?;
+            Ok(())
+        })
+        .unwrap();
     gf_commit(&f);
-    let (kept, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &score);
-    assert!(fired.get());
+    let (kept, t) = gf_recall_scored(&f, "has Odile Brack written", "", None, 5 * SECOND, &reject);
     let kept = kept.unwrap();
-    assert_eq!(t["status"], "archive_incomplete", "{t}");
+    assert_eq!(t["status"], "complete", "{t}");
     assert!(kept.iter().all(|r| r["id"] != other.as_str()));
     let anchor = kept.iter().find(|r| r["id"] == p.as_str()).unwrap();
     assert!(!gf_connections(anchor).contains(&fact));

@@ -29,9 +29,9 @@ fn dc_pins() -> BTreeMap<String, Value> {
 // current matched. Per case: (main role no longer delivered, rows delivered instead).
 fn dc_j11_intended(case: &str) -> Option<(&'static str, Vec<&'static str>)> {
     match case {
-        // limit 1: the held label no longer closes the archive gate; the Cold passage is the
-        // current offer and keeps the one slot.
-        "limit1_held_parked_label" => Some(("parked_name", vec!["cold_passage"])),
+        // Automatic recall skips Cold raw-history fallback (curated Hot memory only);
+        // the late curated name fills the free slot instead of a Cold raw passage.
+        "limit1_cold_passage_late_name" => Some(("cold_passage", vec!["late_name"])),
         // A current fact only the additive phase reaches suppresses the parked fallback.
         "held_parked_with_additive_fact" => Some(("parked_name", vec!["lexical_beyond_window"])),
         _ => None,

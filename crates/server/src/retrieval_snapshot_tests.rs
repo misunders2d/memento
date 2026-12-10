@@ -86,7 +86,9 @@ fn optional_parked_preview_error_is_only_observed_when_pool_is_used() {
         let value=Retrieval::current_owned_scored(tx,preview(),|_,_|panic!("Scoped request must not use Cold"),&scoped,&vector,true,deadline,None,&RecallTimings::default())?;
         assert!(value.0.is_empty());
         let automatic=RecallRequest{query:"unrelated probe".into(),automatic:true,..Default::default()};
-        assert!(matches!(Retrieval::current_owned_scored(tx,preview(),|_,_|Ok(Vec::new()),&automatic,&vector,true,deadline,None,&RecallTimings::default()),Err(Error::Unavailable("optional preview sentinel"))));
+        let auto_value=Retrieval::current_owned_scored(tx,preview(),|_,_|panic!("Automatic request must not use Cold"),&automatic,&vector,true,deadline,None,&RecallTimings::default())?;
+        assert!(auto_value.0.is_empty());
+        assert!(!auto_value.1);
         Ok(())
     }).unwrap();
 }

@@ -158,11 +158,7 @@ fn parked_candidate_full_text_keeps_the_long_body_and_unverified_framing() {
     vector[0] = 1.;
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let rows = f.projection.snapshot_until(true, true, deadline, |tx, view| Retrieval::current_scored(tx, view, &request, &vector, true, deadline, Some(&score))).unwrap().0;
-    let parked = row(&rows, id);
-    assert!(parked["text"].as_str().unwrap().contains("Unverified historical candidate (source 2026-10-20): "));
-    assert_eq!(parked["text_truncated"], true);
-    assert!(parked["full_text"].as_str().unwrap().ends_with(&format!("Unverified historical candidate (source 2026-10-20): {body}")));
-    assert!(parked.get("_full_render").is_none());
+    assert!(rows.is_empty(), "automatic recall skips archive parked-candidate fallback: {rows:?}");
 }
 
 #[test]

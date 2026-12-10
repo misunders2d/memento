@@ -222,24 +222,24 @@ fn raw_pool_fresh_fallback_prefilters_forbidden_sources_and_labels_actual_parkin
     }
     f.projection.rebuild(Tier::Hot,&AtomicBool::new(false)).unwrap();
     f.projection.rebuild(Tier::Cold,&AtomicBool::new(false)).unwrap();
-    for automatic in [false,true] {
-        let rows=raw_current(&f,automatic,false,None,true).0;
-        assert_eq!(rows.len(),1);
-        assert_eq!(rows[0]["id"],fresh.chunk);
-        assert_eq!(rows[0]["episode_id"],fresh.episode);
-        assert_eq!(rows[0]["tier"],"raw");
-        assert_eq!(rows[0]["confirmed"],false);
-        assert_eq!(rows[0]["historical"],false);
-        assert_ne!(rows[0]["category"],"historical_raw");
-        if automatic {assert!(rows[0]["text"].as_str().unwrap().starts_with("Unverified raw passage"));}
-        assert!(raw_current(&f,automatic,false,Some("personal"),true).0.is_empty());
-    }
+    // Explicit non-deep recall still falls back to Cold raw passages; automatic recall stays on Hot curated memory only.
+    let rows=raw_current(&f,false,false,None,true).0;
+    assert_eq!(rows.len(),1);
+    assert_eq!(rows[0]["id"],fresh.chunk);
+    assert_eq!(rows[0]["episode_id"],fresh.episode);
+    assert_eq!(rows[0]["tier"],"raw");
+    assert_eq!(rows[0]["confirmed"],false);
+    assert_eq!(rows[0]["historical"],false);
+    assert_ne!(rows[0]["category"],"historical_raw");
+    assert!(raw_current(&f,false,false,Some("personal"),true).0.is_empty());
+    assert_eq!(raw_current(&f,true,false,None,false),(vec![],false));
+    assert_eq!(raw_current(&f,true,false,None,true),(vec![],false));
     let mut query=[0.;768];query[0]=1.;
     let keyword=f.projection.snapshot(true,true,|tx,view|Retrieval::raw_fallback(tx,view,"salinity",&query,10,true,Utc::now())).unwrap();
     assert_eq!(keyword.len(),1);
     assert_eq!(keyword[0]["id"],fresh.chunk);
     assert_eq!(keyword[0]["historical"],false);
-    // Deep Ordinary remains broader than automatic/normal raw fallback.
+    // Deep Ordinary remains broader than normal raw fallback.
     let deep=raw_current(&f,false,true,None,true).0;
     assert!(deep.iter().any(|r|r["id"]!=fresh.chunk));
     assert!(raw_current(&f,false,true,Some("personal"),true).0.is_empty());
@@ -250,11 +250,10 @@ fn raw_pool_fresh_fallback_prefilters_forbidden_sources_and_labels_actual_parkin
             SELECT source,conversation_id,seq,seq,0 FROM episodes WHERE id=?",[&fresh.episode])?;
         tx.touch_conversation("synthetic","fresh")?;Ok(())
     }).unwrap();
-    let parked=raw_current(&f,true,false,None,true).0;
+    let parked=raw_current(&f,false,false,None,true).0;
     assert_eq!(parked[0]["id"],fresh.chunk);
     assert_eq!(parked[0]["historical"],true);
-    assert_eq!(parked[0]["category"],"historical_raw");
-    assert!(parked[0]["text"].as_str().unwrap().starts_with("Unverified historical raw passage"));
+    assert!(raw_current(&f,true,false,None,true).0.is_empty());
     let citation=f.graph.cite(memento_domain::dto::Citation{event_id:"parked-citation".into(),ids:vec![fresh.chunk],query:None,shown:vec![]}).unwrap();
     assert_eq!(citation["demand_jobs"].as_array().unwrap().len(),1);
 }
