@@ -89,7 +89,7 @@ pub fn candidate(db: &Connection, id: &str) -> Result<Option<Value>> {
             "SELECT c.id,c.type,substr(c.text,1,240) AS text,c.kind AS \
         candidate_kind,c.src,c.dst,c.confidence,c.valid_from,c.valid_to,c.scope,\
         coalesce(ns.importance,0.5) AS importance,coalesce(ns.decay,1) AS decay,\
-        coalesce(ns.archived,0) AS archived,ns.last_cited_at AS last_cited_at,\
+        coalesce(ns.archived,0) AS archived,\
         substr(c.why,1,240) AS why,r.episode_id,r.recorded_at AS \
         created_at,EXISTS(SELECT 1 FROM historical_parked_candidates h WHERE h.candidate_id=c.id \
         AND h.released_at IS NULL) AS historical FROM candidates c JOIN extraction_runs r ON \

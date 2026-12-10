@@ -120,7 +120,7 @@ fn j3_discover(f: &Fixture, query: &str, automatic: bool, before: bool) -> Vec<(
         if automatic {
             // Main's discovery, then the additive rows beyond its window.
             let far = Instant::now() + std::time::Duration::from_secs(60);
-            let beyond = Retrieval::discover_beyond(tx, &literal(query, true), 6, None, None, &vector, far, &HashSet::new())?;
+            let beyond = Retrieval::discover_beyond(tx, &literal(query, true), 6, None, None, &vector, far, &HashSet::new(), None)?;
             hits.extend(beyond.0.into_iter().map(|(hit, _)| hit));
         }
         Ok(())

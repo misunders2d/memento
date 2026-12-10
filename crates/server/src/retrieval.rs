@@ -297,6 +297,7 @@ fn ranked(db: &rusqlite::Connection, record: &mut Value, at: DateTime<Utc>) -> R
         overridden.as_ref().map(|v| v.as_str()),
         at,
     )?;
+    record.as_object_mut().unwrap().remove("_last_cited_at");
     records::merge(record, fields);
     Ok(())
 }
@@ -685,12 +686,22 @@ impl Retrieval {
             timings,
             hydrated: &hydrations,
         };
+        let curated_map: HashMap<(String, String, i64), SearchHit> = hits
+            .iter()
+            .map(|h| ((h.kind.clone(), h.target.clone(), h.version), h.clone()))
+            .collect();
         take_keyword_sql();
-        let lexical = Self::lexical_discovery(&inputs, allowed, &mut matches, &mut keyword_targets);
+        let lexical = Self::lexical_discovery(
+            &inputs,
+            allowed,
+            &curated_map,
+            &mut matches,
+            &mut keyword_targets,
+        );
         clock = timings.lap(Stage::Lexical, clock);
         // P0: the FTS keyword SQL inside `lexical`.
         timings.add(Stage::KeywordSql, take_keyword_sql());
-        let (and_targets, or_only, discoveries) = lexical?;
+        let (and_targets, or_only, discoveries, cached_or) = lexical?;
         timings.count(Count::LexicalHits, and_targets.len());
         timings.count(Count::Discovered, discoveries.len());
         hits.extend(discoveries);
@@ -824,7 +835,7 @@ impl Retrieval {
         // A Hot result the archive cut replaces gets no additions (they would only spend the
         // archive cut's time).
         if additive_enabled() && !(need_archive && !archive) {
-            Self::additive(&inputs, allowed, &mut emit, &found, &or_only, reserve);
+            Self::additive(&inputs, allowed, &mut emit, &found, &or_only, cached_or.as_deref(), reserve);
             timings.lap(Stage::Additive, clock);
             timings.absorb_notes(false);
         }
@@ -880,6 +891,7 @@ impl Retrieval {
         emit: &mut Emitter,
         found: &BTreeMap<String, Value>,
         or_only: &HashSet<String>,
+        cached_or: Option<&[(String, String, i64)]>,
         reserve: usize,
     ) {
         let PassInputs { db, deadline, timings, .. } = *inputs;
@@ -888,7 +900,7 @@ impl Retrieval {
         // SQL and any lock wait inside the phase stop at its own bound.
         db.progress_handler(1000, Some(move || Instant::now() >= soft));
         let outer = memento_core::store::wait_deadline(Some(soft));
-        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, soft, reserve);
+        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, cached_or, soft, reserve);
         // The cut's own bounds again.
         memento_core::store::wait_deadline(outer);
         db.progress_handler(1000, Some(move || Instant::now() >= deadline));
@@ -902,6 +914,7 @@ impl Retrieval {
         emit: &mut Emitter,
         found: &BTreeMap<String, Value>,
         or_only: &HashSet<String>,
+        cached_or: Option<&[(String, String, i64)]>,
         soft: Instant,
         reserve: usize,
     ) -> Result<()> {
@@ -911,7 +924,7 @@ impl Retrieval {
         let inputs = PassInputs { deadline: soft, limit, ..*inputs };
         emit.additive = true;
         if request.automatic && emit.output.len() < limit {
-            let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids)?;
+            let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids, cached_or)?;
             let mut or_extra = or_only.clone();
             or_extra.extend(extras.keys().cloned());
             validate_text_passages(
@@ -966,10 +979,11 @@ impl Retrieval {
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
         skip: &HashSet<String>,
+        cached_or: Option<&[(String, String, i64)]>,
     ) -> Result<BTreeMap<String, Value>> {
         let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
         let query = literal(&request.query, true);
-        let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip);
+        let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip, cached_or);
         timings.add(Stage::KeywordSql, take_keyword_sql());
         let (rows, capped) = found?;
         timings.count(Count::LexicalScanCapped, capped);
@@ -985,15 +999,26 @@ impl Retrieval {
         vector: &[f32; 768],
         deadline: Instant,
         skip: &HashSet<String>,
+        cached_or: Option<&[(String, String, i64)]>,
     ) -> Result<(Vec<(SearchHit, Value)>, usize)> {
         let db = tx.sql();
         let k = (limit * 4).min(100);
         let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
-        let rows = keyword_ids(tx, query, scan, scope, allowed)?;
+        let owned;
+        let rows: &[(String, String, i64)] = match cached_or {
+            Some(rows) => rows,
+            None => {
+                owned = keyword_ids(tx, query, scan, scope, allowed)?;
+                &owned
+            }
+        };
         let mut seen = HashMap::<String, usize>::new();
         let mut kept = HashMap::<String, usize>::new();
         let mut out = Vec::<(SearchHit, Value)>::new();
         for (kind, id, version) in rows {
+            let kind = kind.clone();
+            let id = id.clone();
+            let version = *version;
             check(deadline)?;
             let position = seen.entry(kind.clone()).or_default();
             *position += 1;
@@ -1048,13 +1073,20 @@ impl Retrieval {
             .count();
         Ok((out, capped))
     }
-    // All-term literal admission, then OR discovery: (AND targets, OR-only targets, discovered hits).
+    // All-term literal admission, then OR discovery:
+    // (AND targets, OR-only targets, discovered hits, optional cached OR scan for additive J3).
     fn lexical_discovery(
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
+        curated_map: &HashMap<(String, String, i64), SearchHit>,
         matches: &mut BTreeMap<String, Value>,
         keyword_targets: &mut HashSet<String>,
-    ) -> Result<(HashSet<String>, HashSet<String>, Vec<SearchHit>)> {
+    ) -> Result<(
+        HashSet<String>,
+        HashSet<String>,
+        Vec<SearchHit>,
+        Option<Vec<(String, String, i64)>>,
+    )> {
         let PassInputs {
             tx,
             request,
@@ -1063,31 +1095,55 @@ impl Retrieval {
             vector,
             ..
         } = *inputs;
+        let k = (limit * 4).min(100);
+        let and_query = literal(&request.query, false);
+        let or_query = literal(&request.query, true);
+        let same_query = and_query == or_query;
+        // For automatic recall with additive enabled, fetch up to AUTOMATIC_LEXICAL_SCAN (100)
+        // once so J3's `discover_beyond` reuses the exact same OR FTS scan without re-running it.
+        let or_limit = if request.automatic && additive_enabled() {
+            AUTOMATIC_LEXICAL_SCAN.max(k)
+        } else {
+            k
+        };
+        let or_rows = keyword_ids(tx, &or_query, or_limit, scope, allowed)?;
+        let first_k = |rows: &[(String, String, i64)]| -> Vec<(String, String, i64)> {
+            let mut counts = HashMap::<&str, usize>::new();
+            rows.iter()
+                .filter(|(kind, _, _)| {
+                    let count = counts.entry(kind.as_str()).or_default();
+                    *count += 1;
+                    *count <= k
+                })
+                .cloned()
+                .collect()
+        };
+        let or_window = if or_limit > k {
+            first_k(&or_rows)
+        } else {
+            or_rows.clone()
+        };
         if !request.automatic {
             // Existing all-term literal admission stays unchanged. Semantic-only OR discovery
             // below requires native cosine admission; a shared name token is not an identity anchor.
-            Self::keywords(
-                tx,
-                &literal(&request.query, false),
-                limit,
-                scope,
-                allowed,
-                matches,
-                keyword_targets,
-            )?;
+            let and_rows = if same_query {
+                or_window.clone()
+            } else {
+                keyword_ids(tx, &and_query, k, scope, allowed)?
+            };
+            Self::keywords_from_rows(tx, and_rows, matches, keyword_targets)?;
         }
         // Public hybrid scores combine literal and OR discovery provenance.
         // Preserve that wire shape, but only actual all-term FTS admission is
         // exempt from passage scoring. Automatic lookup records provenance only.
         let mut and_targets = keyword_targets.clone();
         if request.automatic {
-            for (kind, target, version) in keyword_ids(
-                tx,
-                &literal(&request.query, false),
-                (limit * 4).min(100),
-                scope,
-                allowed,
-            )? {
+            let and_rows = if same_query {
+                or_window.clone()
+            } else {
+                keyword_ids(tx, &and_query, k, scope, allowed)?
+            };
+            for (kind, target, version) in and_rows {
                 let hit = SearchHit {
                     seq: 0,
                     target,
@@ -1102,12 +1158,10 @@ impl Retrieval {
         }
         let mut or_only = HashSet::new();
         let mut discoveries = Vec::new();
-        Self::discover(
+        Self::discover_rows(
             tx,
-            &literal(&request.query, true),
-            limit,
-            scope,
-            allowed,
+            &or_window,
+            curated_map,
             vector,
             request.automatic,
             &mut discoveries,
@@ -1122,7 +1176,8 @@ impl Retrieval {
                 }
             }
         }
-        Ok((and_targets, or_only, discoveries))
+        let cached_or = (request.automatic && additive_enabled()).then_some(or_rows);
+        Ok((and_targets, or_only, discoveries, cached_or))
     }
     // Hydrates each hit and admits it into `matches` by its floor or keyword provenance.
     fn admit_hits(
@@ -1346,6 +1401,7 @@ impl Retrieval {
             at,
             ..
         } = *inputs;
+        let qkey = (!request.automatic).then(|| importance::query_key(&request.query));
         let mut records = Vec::new();
         for (_, mut row) in matches {
             if !records::media_sources(db, &mut row)? {
@@ -1366,13 +1422,12 @@ impl Retrieval {
                 // A file pointer is complete; the stored body length does not apply to it.
                 row.as_object_mut().unwrap().remove("text_truncated");
             }
-            if !request.automatic {
-                let feedback: Option<(i64, i64)> = db
-                    .query_row(
-                        "SELECT shown,cited FROM query_feedback WHERE query_key=? AND target=?",
-                        params![importance::query_key(&request.query), key(&row)],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+            if let Some(qkey) = qkey.as_deref() {
+                let mut stmt = db.prepare_cached(
+                    "SELECT shown,cited FROM query_feedback WHERE query_key=? AND target=?",
+                )?;
+                let feedback: Option<(i64, i64)> = stmt
+                    .query_row(params![qkey, key(&row)], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
                 let f = feedback
                     .map(|(shown, cited)| {
@@ -1731,16 +1786,13 @@ impl Retrieval {
             });
         }
     }
-    fn keywords(
+    fn keywords_from_rows(
         tx: &ReadTxn<'_>,
-        query: &str,
-        limit: usize,
-        scope: Option<&str>,
-        allowed: Option<&str>,
+        rows: Vec<(String, String, i64)>,
         found: &mut BTreeMap<String, Value>,
         targets: &mut HashSet<String>,
     ) -> Result<()> {
-        for (kind, id, version) in keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)? {
+        for (kind, id, version) in rows {
             let hit = SearchHit {
                 seq: 0,
                 target: id,
@@ -1756,6 +1808,7 @@ impl Retrieval {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn discover(
         tx: &ReadTxn<'_>,
         query: &str,
@@ -1766,19 +1819,46 @@ impl Retrieval {
         automatic: bool,
         hits: &mut Vec<SearchHit>,
     ) -> Result<()> {
-        for (kind, id, version) in keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)? {
-            let mut statement = tx.sql().prepare(
+        let rows = keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)?;
+        Self::discover_rows(tx, &rows, &HashMap::new(), vector, automatic, hits)
+    }
+    fn discover_rows(
+        tx: &ReadTxn<'_>,
+        rows: &[(String, String, i64)],
+        curated_map: &HashMap<(String, String, i64), SearchHit>,
+        vector: &[f32; 768],
+        automatic: bool,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<()> {
+        let query_norm = vector
+            .iter()
+            .map(|v| (*v as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if query_norm == 0. {
+            return Ok(());
+        }
+        for (kind, id, version) in rows {
+            if let Some(existing) = curated_map.get(&(kind.clone(), id.clone(), *version)) {
+                hits.push(existing.clone());
+                continue;
+            }
+            let mut statement = tx.sql().prepare_cached(
                 "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
                 b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
             )?;
-            for row in statement.query_map(params![id, kind, version], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })? {
-                let (seq, bytes, generation) = row?;
+            let mut cursor = statement.query(params![id, kind, version])?;
+            let mut blobs = Vec::new();
+            while let Some(row) = cursor.next()? {
+                blobs.push((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ));
+            }
+            drop(cursor);
+            drop(statement);
+            for (seq, bytes, generation) in blobs {
                 let blob = F32Blob::from_bytes(bytes)?;
                 let flags = eligibility::payload(
                     tx.sql(),
@@ -1786,7 +1866,7 @@ impl Retrieval {
                         seq,
                         target: id.clone(),
                         kind: kind.clone(),
-                        version,
+                        version: *version,
                         embedding: blob.clone(),
                         current: true,
                         generation,
@@ -1806,17 +1886,13 @@ impl Retrieval {
                     .map(|v| (*v as f64).powi(2))
                     .sum::<f64>()
                     .sqrt()
-                    * vector
-                        .iter()
-                        .map(|v| (*v as f64).powi(2))
-                        .sum::<f64>()
-                        .sqrt();
+                    * query_norm;
                 if norm > 0. {
                     hits.push(SearchHit {
                         seq,
                         target: id.clone(),
                         kind: kind.clone(),
-                        version,
+                        version: *version,
                         cosine: (dot / norm).clamp(-1., 1.) as f32,
                     });
                 }
@@ -2324,28 +2400,32 @@ pub(crate) fn finish(db: &rusqlite::Connection, row: &mut Value, at: DateTime<Ut
         "node_versions"
     };
     if row["tier"] != "raw" {
-        let sql = if table == "candidates" {
-            "SELECT text FROM candidates WHERE id=?1"
+        // `text` is `substr(stored, 1, 240)` (character count). Only summaries of length >= 240
+        // can possibly be truncated; shorter ones already carry the complete stored assertion.
+        let summary_len = row["text"].as_str().map(|s| s.chars().count());
+        if summary_len.is_some_and(|n| n < 240) {
+            row["_full_text"] = row["text"].clone();
+            row["text_truncated"] = json!(false);
         } else {
-            "SELECT text FROM node_versions WHERE id=?1 AND version=?2"
-        };
-        row["_full_text"] = if table == "candidates" {
-            db.query_row(sql, [key(row)], |r| r.get::<_, String>(0))
+            let full = if table == "candidates" {
+                let mut stmt = db.prepare_cached("SELECT text FROM candidates WHERE id=?1")?;
+                stmt.query_row([key(row)], |r| r.get::<_, String>(0)).optional()?
+            } else {
+                let mut stmt = db.prepare_cached(
+                    "SELECT text FROM node_versions WHERE id=?1 AND version=?2",
+                )?;
+                stmt.query_row(params![key(row), row["version"].as_i64()], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()?
-        } else {
-            db.query_row(sql, params![key(row), row["version"].as_i64()], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-        }
-        .map(Value::String)
-        .unwrap_or(Value::Null);
-        // `text` is the stored assertion's 240-character summary (SQLite substr counts characters).
-        let truncated = row["_full_text"]
-            .as_str()
-            .map(|full| full.chars().count() > 240);
-        if let Some(truncated) = truncated {
-            row["text_truncated"] = json!(truncated);
+            };
+            row["_full_text"] = full.map(Value::String).unwrap_or(Value::Null);
+            let truncated = row["_full_text"]
+                .as_str()
+                .map(|full| full.chars().count() > 240);
+            if let Some(truncated) = truncated {
+                row["text_truncated"] = json!(truncated);
+            }
         }
     }
     Ok(())

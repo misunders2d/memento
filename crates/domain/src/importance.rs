@@ -181,12 +181,19 @@ pub fn query_recency_at(
         )?
         .and_then(|value| value["occurred_at"].as_str().map(str::to_owned))
     };
-    let cited = one(
-        db,
-        "SELECT last_cited_at FROM node_stats WHERE node_id=?",
-        [target],
-    )?
-    .and_then(|value| value["last_cited_at"].as_str().map(str::to_owned));
+    let cited = if let Some(existing) = record
+        .get("last_cited_at")
+        .or_else(|| record.get("_last_cited_at"))
+    {
+        existing.as_str().map(str::to_owned)
+    } else {
+        one(
+            db,
+            "SELECT last_cited_at FROM node_stats WHERE node_id=?",
+            [target],
+        )?
+        .and_then(|value| value["last_cited_at"].as_str().map(str::to_owned))
+    };
     let source_at = source.as_deref().and_then(|value| parse_time(value).ok());
     let cited_at = cited.as_deref().and_then(|value| parse_time(value).ok());
     let anchor = source_at.into_iter().chain(cited_at).max();
