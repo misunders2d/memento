@@ -132,6 +132,7 @@ def test_real_native_tool_local_lock(native_tool):
     spool = bridge.Spool(config, json.loads(config.read_text()))
     spool.close()
     with sqlite3.connect(config.with_suffix('.bridge.sqlite3')) as blocker:
+        blocker.execute('PRAGMA locking_mode=EXCLUSIVE')
         blocker.execute('BEGIN EXCLUSIVE')
         try:
             assert run()['error'].startswith('Memento tool failed (local lock).')

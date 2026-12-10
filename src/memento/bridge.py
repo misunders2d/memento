@@ -47,8 +47,8 @@ STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
-# Reserve the foreground for full recall until an early offer must be handed over.
-EARLY_MARGIN = .25
+# Hand over a usable early offer immediately (full result still wins when already ready).
+EARLY_MARGIN = RECALL_WAIT
 # The service answers an automatic request within its own 15 s deadline counted from
 # that request's start; a full request that follows an early pass gets the worker
 # lifetime renewed to cover it, plus this much for the reply to arrive.
@@ -112,30 +112,85 @@ def _http_exception():
     return HTTPException
 
 
-def http(config, endpoint, body=None, timeout=1, *, content_type=None, on_revision=None):
-    import urllib.request
+_HTTP_POOL = {}
+_HTTP_POOL_REGISTERED = False
 
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, request, fp, code, message, headers, url):
-            return None
+
+def _close_http_pool():
+    for conn in list(_HTTP_POOL.values()):
+        with contextlib.suppress(Exception):
+            conn.close()
+    _HTTP_POOL.clear()
+
+
+def http(config, endpoint, body=None, timeout=1, *, content_type=None, on_revision=None):
+    global _HTTP_POOL_REGISTERED
+    import atexit
+    import http.client
 
     data = body if isinstance(body, bytes) else None if body is None else encode(body)
     if data is not None and len(data) > (MAX_ATTACHMENT if content_type else MAX_BODY):
         raise ValueError('request body too large')
-    request = urllib.request.Request(config['url'].rstrip('/') + endpoint, data=data,
-                                     headers={'Content-Type': content_type or 'application/json'})
-    # Captured evidence must not follow redirects or environment HTTP proxies.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=timeout) as response:
-        raw = response.read(4 * MAX_BODY + 1)
+    full_url = config['url'].rstrip('/') + endpoint
+    parsed = urllib.parse.urlsplit(full_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError('invalid service url')
+    port = parsed.port or (443 if scheme == 'https' else 80)
+    target = (parsed.path or '/') + (('?' + parsed.query) if parsed.query else '')
+    method = 'POST' if data is not None else 'GET'
+    headers = {'Content-Type': content_type or 'application/json', 'Connection': 'keep-alive'}
+    if data is not None:
+        headers['Content-Length'] = str(len(data))
+    key = (scheme, parsed.hostname, port)
+    if not _HTTP_POOL_REGISTERED:
+        atexit.register(_close_http_pool)
+        _HTTP_POOL_REGISTERED = True
+
+    for attempt in range(2):
+        conn = _HTTP_POOL.pop(key, None)
+        reused = conn is not None
+        if conn is None:
+            cls = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
+            conn = cls(parsed.hostname, port, timeout=timeout)
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, target, body=data, headers=headers)
+            response = conn.getresponse()
+            raw = response.read(4 * MAX_BODY + 1)
+            status = response.status
+            reason = response.reason
+            resp_headers = response.headers
+            keep = not response.will_close and len(raw) <= 4 * MAX_BODY and status < 300
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                BrokenPipeError, ConnectionResetError):
+            with contextlib.suppress(Exception):
+                conn.close()
+            if reused and attempt == 0:
+                continue
+            raise
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise
+        if keep:
+            _HTTP_POOL[key] = conn
+        else:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if status >= 300:
+            raise urllib.error.HTTPError(full_url, status, reason, resp_headers, None)
         if on_revision is not None:
-            on_revision(response.headers.get(_CLIENT_REVISION_HEADER))
-    if len(raw) > 4 * MAX_BODY:
-        raise BridgeResponseError(oversized=True)
-    try:
-        return json.loads(raw)
-    except ValueError:
-        raise BridgeResponseError() from None
+            on_revision(resp_headers.get(_CLIENT_REVISION_HEADER))
+        if len(raw) > 4 * MAX_BODY:
+            raise BridgeResponseError(oversized=True)
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise BridgeResponseError() from None
 
 
 def upload_error(error):
@@ -217,16 +272,20 @@ def agy_tool_calls(record):
 def agy_request(path):
     """Latest native user request in a bounded transcript tail."""
     with open(path, 'rb') as stream:
-        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4 * MAX_BODY))
-        lines = stream.read().split(b'\n')
-    for line in reversed(lines):
-        try:
-            record = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if isinstance(record, dict) and record.get('type') == 'USER_INPUT':
-            message = agy_message(record)
-            return message['content'] if message else ''
+        size = os.fstat(stream.fileno()).st_size
+        for window in (65536, 4 * MAX_BODY):
+            stream.seek(max(0, size - window))
+            lines = stream.read().split(b'\n')
+            for line in reversed(lines):
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(record, dict) and record.get('type') == 'USER_INPUT':
+                    message = agy_message(record)
+                    return message['content'] if message else ''
+            if size <= window:
+                break
     return ''
 
 
@@ -260,6 +319,9 @@ def aware_time(value):
     return None
 
 
+_SPOOL_SCHEMA_VERSION = 2
+
+
 class Spool:
     def __init__(self, config_path, config, *, timeout=3):
         self.config_path = str(Path(config_path).resolve())
@@ -271,9 +333,25 @@ class Spool:
         os.chmod(self.path, 0o600)
         self.db = sqlite3.connect(self.path, timeout=timeout)
         self.db.execute('PRAGMA busy_timeout=' + str(int(timeout * 1000)))
-        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA temp_store=MEMORY')
+        self.db.execute('PRAGMA synchronous=NORMAL')
+        self.attachment_roots = ()
+        self.partial = False
+        self.coverage = {'unsupported_records': 0, 'attachments': 0,
+                         'missing_attachments': 0, 'unsupported_attachments': 0,
+                         'inline_payload_bytes': 0}
+        # Fast path: skip all DDL and write locks when the spool schema is current.
+        ready = (
+            self.db.execute('PRAGMA user_version').fetchone()[0] == _SPOOL_SCHEMA_VERSION
+            and self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='outbox_pending_order'"
+            ).fetchone() is not None
+        )
+        if ready:
+            return
         if self.path.stat().st_size == 0:
             self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+        self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL,
@@ -309,11 +387,7 @@ class Spool:
                 self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + declaration)
         self.db.execute('''CREATE INDEX IF NOT EXISTS outbox_pending_order
             ON outbox(content_type IS NOT NULL,id) WHERE state='pending' ''')
-        self.attachment_roots = ()
-        self.partial = False
-        self.coverage = {'unsupported_records': 0, 'attachments': 0,
-                         'missing_attachments': 0, 'unsupported_attachments': 0,
-                         'inline_payload_bytes': 0}
+        self.db.execute(f'PRAGMA user_version={_SPOOL_SCHEMA_VERSION}')
         self.db.commit()
 
     def queue(self, endpoint, body, key=None):
@@ -709,6 +783,7 @@ def reclaim_spool_pages(db, deadline):
         if db.execute('PRAGMA freelist_count').fetchone()[0] >= pages:
             db.set_progress_handler(lambda: time.monotonic() >= until, 100)
             db.execute(f'PRAGMA incremental_vacuum({pages})').fetchall()
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
 
 
 def compact_spool(config_path):
@@ -721,9 +796,10 @@ def compact_spool(config_path):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        before = path.stat().st_size
         with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as db:
             db.execute('SELECT id FROM outbox LIMIT 0')
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+            before = path.stat().st_size
             db.execute('PRAGMA synchronous=FULL')
             db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.execute('VACUUM')
@@ -1511,7 +1587,7 @@ def _automatic(spool, conversation, query, cwd=None, *, budget, notice_in_contex
                         {**recall_cached(spool, conversation, query, budget, outage=True), 'error': 'recall_unavailable', 'query': query,
                          **({'warning': True} if warning else {})})
             spool.commit()
-        time.sleep(min(.05, max(0, until - time.monotonic())))
+        time.sleep(min(.01, max(0, until - time.monotonic())))
     if delayed:
         spool.db.execute('BEGIN IMMEDIATE')
         state = recall_state(spool, conversation)
@@ -1767,7 +1843,9 @@ def native(spool, data, *, recall=automatic):
         spool.episode(harness, conversation, 'live:' + identity + ':' + digest(live), 'native_live_record',
                       encode(live).decode('utf-8'), metadata={'extraction_mode': 'skip', 'native_id': identity})
     if data.get('session_file'):
-        spool.journal(data['session_file'], harness, conversation)
+        defer_journal = data.get('action') == 'recall' or (
+            data.get('action') == 'tool' and data.get('tool') == 'recall')
+        spool.journal(data['session_file'], harness, conversation, defer=defer_journal)
     if data.get('action') == 'compaction':
         spool.queue('/work/compaction', {'source': source(spool.config, harness), 'conversation_id': conversation})
     if data.get('action') == 'recall':
@@ -1863,7 +1941,7 @@ def codex_late(spool, data):
                     return {}  # The synchronous context filled the turn budget, or never yielded safely.
                 # Release may race this snapshot. Never claim with its reserved
                 # zero allowance; re-read the released budget on the next check.
-                time.sleep(min(.05, max(0, until - time.monotonic())))
+                time.sleep(min(.01, max(0, until - time.monotonic())))
                 continue
             result = recall_ready(spool, conversation, turn, budget=budget, harness='codex')
             if not result.get('pending'):
@@ -1878,14 +1956,17 @@ def codex_late(spool, data):
                         if context else {})
         elif attached:
             return {}  # A newer human event owns this conversation now.
-        time.sleep(min(.05, max(0, until - time.monotonic())))
+        time.sleep(min(.01, max(0, until - time.monotonic())))
     return {}  # Missing/untrusted/cancelled async delivery leaves next-human fallback.
 
 
 def defer_hook_capture(harness, data):
-    return (harness == 'codex' and data.get('hook_event_name') in (
+    event = data.get('hook_event_name')
+    if harness == 'claude' and event == 'UserPromptSubmit':
+        return True
+    return (harness == 'codex' and event in (
         'SessionStart', 'UserPromptSubmit', 'Stop', 'SubagentStop', 'Interrupt', 'SessionEnd')
-        and not (data.get('hook_event_name') == 'SessionStart' and data.get('source') == 'compact'))
+        and not (event == 'SessionStart' and data.get('source') == 'compact'))
 
 
 def hook(spool, harness, data, *, recall=automatic):
@@ -1963,7 +2044,7 @@ def agy_hook(spool, event, data, *, recall=automatic):
     """Antigravity hooks: camelCase payloads, named-event argv and injectSteps output."""
     conversation = str(data.get('conversationId') or 'unknown')
     if data.get('transcriptPath'):
-        spool.journal(data['transcriptPath'], 'agy', conversation)
+        spool.journal(data['transcriptPath'], 'agy', conversation, defer=(event != 'PreToolUse'))
     turn = event == 'PreInvocation' and not data.get('invocationNum')
     if event != 'PreInvocation' or turn:
         # Later invocations in one turn only advance the journal.
@@ -2306,7 +2387,8 @@ def main(argv=None):
         ready_only = args.operation == 'native' and data.get('action') in (
             'recall-ready', 'step-recall', 'step-ready', 'step-end')
         ready_only = ready_only or step_hook_event(args.operation, data or {})
-        deferred_capture = bool(data and not args.late_recall and defer_hook_capture(args.operation, data))
+        deferred_capture = bool(data and not args.late_recall and args.operation == 'codex'
+                                and defer_hook_capture(args.operation, data))
         paths = ([data['session_file']] if data and data.get('session_file') else [])
         paths += [data[name] for name in ('transcript_path', 'agent_transcript_path', 'transcriptPath')
                   if data and data.get(name)]

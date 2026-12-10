@@ -810,7 +810,7 @@ def test_early_connected_offer_arrives_inside_the_wait_and_the_full_result_adds_
     client.routes['long paste'] = gate, {'memories': [ORLA, INVOICE]}
     started = time.monotonic()
     offered = bridge.automatic(client.spool, 's', 'long paste', harness='pi', turn='t1')
-    assert bridge.RECALL_WAIT - bridge.EARLY_MARGIN <= time.monotonic() - started < 3.5
+    assert time.monotonic() - started < 1.5
     assert offered['pending'] and offered['incomplete'] == 'semantic_pending' and offered['shown'] == ['orla']
     assert 'Recall partial (semantic_pending)' in offered['context'] and '[memory:orla]' in offered['context']
     assert 'part of memory search failed' not in offered['context']
@@ -896,9 +896,9 @@ def test_full_result_ready_with_the_early_offer_is_delivered_instead_of_it(clien
                                                ('claude', False), ('agy', False), ('codex', False)])
 def test_full_result_keeps_its_foreground_window_when_early_cannot_help(
         client, monkeypatch, harness, oversized):
-    if oversized:
-        # Take the early branch on the first poll and confirm that failed packing rolls back.
-        monkeypatch.setattr(bridge, 'EARLY_MARGIN', bridge.RECALL_WAIT)
+    if not oversized:
+        # When early handover is delayed, a full result arriving first still takes priority.
+        monkeypatch.setattr(bridge, 'EARLY_MARGIN', .25)
     item = dict(EARLY_ITEM, text='x' * 1000) if oversized else EARLY_ITEM
     seed_early(client.spool, 's', 'long paste', [item])
     invoice = dict(EARLY_ITEM, id='invoice', prefix='[memory:invoice] [fact] ', text=INVOICE['text'])

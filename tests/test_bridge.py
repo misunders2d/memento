@@ -79,6 +79,52 @@ def test_http_redirect_never_resends_captured_evidence(status):
         thread.join()
 
 
+def test_http_reuses_keep_alive_connection_across_requests():
+    connections = set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            connections.add(self.connection.getpeername())
+            raw = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = dict(url=f'http://127.0.0.1:{server.server_port}')
+        assert bridge.http(config, '/one') == {'ok': True}
+        assert bridge.http(config, '/two') == {'ok': True}
+        assert len(connections) == 1
+    finally:
+        bridge._close_http_pool()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_spool_reopen_uses_wal_and_skips_startup_ddl(tmp_path):
+    spool = spool_at(tmp_path)
+    assert spool.db.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'
+    config_path, config = spool.config_path, spool.config
+    spool.close()
+    reopened = bridge.Spool(config_path, config)
+    try:
+        assert reopened.db.execute('PRAGMA user_version').fetchone()[0] == bridge._SPOOL_SCHEMA_VERSION
+        assert reopened.db.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'
+    finally:
+        reopened.close()
+
+
 def test_exact_unicode_chunks_survive_restart(tmp_path):
     spool = spool_at(tmp_path)
     text = ('𝄞é中文\n"\\' * 120000)
@@ -948,8 +994,8 @@ def test_background_upload_reclaims_a_bounded_batch(tmp_path, monkeypatch):
         spool.queue('/episodes', {'text': 'x' * 32768, 'id': i})
     spool.db.execute("INSERT INTO outbox(key,endpoint,body,state) VALUES('conflict','/episodes','retained','conflict')")
     spool.commit()
-    before = spool.path.stat().st_size
     spool.close()
+    before = spool.path.stat().st_size
     monkeypatch.setattr(bridge, 'SPOOL_RECLAIM_BYTES', 64 * 1024)
     monkeypatch.setattr(bridge, 'http', lambda *args, **kwargs: {})
     monkeypatch.setattr(bridge.time, 'sleep', lambda seconds: None)
@@ -1816,3 +1862,48 @@ def test_rewritten_journal_progresses_through_bounded_slices_across_restarts(tmp
     config = json.loads((tmp_path / 'runner.json').read_bytes())
     assert bridge.upload(tmp_path / 'runner.json', config, background=True, paths=[]) == {'pending': 0, 'conflicts': 0}
     assert [body['text'] for body in uploaded if body.get('kind') == 'native_record'][-1] == new[-1]
+
+
+def test_recall_hooks_defer_journal_reconciliation_for_claude_agy_and_pi(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    calls = []
+    real_journal = spool.journal
+
+    def spy_journal(path, harness, conversation, *, defer=False):
+        calls.append((harness, defer))
+        return real_journal(path, harness, conversation, defer=defer)
+
+    monkeypatch.setattr(spool, 'journal', spy_journal)
+    fake_recall = lambda *_a, **_kw: {'context': '', 'shown': []}
+
+    claude_journal = tmp_path / 'claude.jsonl'
+    claude_journal.write_text(json.dumps({'type': 'user', 'uuid': 'u1', 'message': {'role': 'user', 'content': 'hi'}}) + '\n', encoding='utf-8')
+    bridge.hook(spool, 'claude', {
+        'hook_event_name': 'UserPromptSubmit',
+        'session_id': 'c1',
+        'prompt': 'hi',
+        'transcript_path': str(claude_journal),
+    }, recall=fake_recall)
+
+    agy_journal = tmp_path / 'agy.jsonl'
+    agy_journal.write_text(json.dumps({'type': 'USER_INPUT', 'content': '<USER_REQUEST>\nhi\n</USER_REQUEST>'}) + '\n', encoding='utf-8')
+    bridge.agy_hook(spool, 'PreInvocation', {
+        'conversationId': 'a1',
+        'invocationNum': 0,
+        'transcriptPath': str(agy_journal),
+    }, recall=fake_recall)
+
+    pi_journal = tmp_path / 'pi.jsonl'
+    pi_journal.write_text(json.dumps({'type': 'message', 'id': 'p1', 'message': {'role': 'user', 'content': 'hi'}}) + '\n', encoding='utf-8')
+    bridge.native(spool, {
+        'harness': 'pi',
+        'action': 'recall',
+        'session_id': 'p1',
+        'query': 'hi',
+        'session_file': str(pi_journal),
+    }, recall=fake_recall)
+
+    assert calls == [('claude', True), ('agy', True), ('pi', True)]
+    assert spool.db.execute('SELECT count(*) FROM records').fetchone()[0] == 0
+    assert spool.db.execute('SELECT count(*) FROM journals').fetchone()[0] == 3
+    spool.close()
