@@ -108,7 +108,7 @@ fn run() -> Result<()> {
         if let Some(path) = std::env::var_os("MEMENTO_GRAPH_DIR") {
             config.graph_dir = Some(path.into());
         }
-        // Indexing-only ORT threads; recall stays on its own one-thread session.
+        // Indexing-only ORT threads; default 1 keeps the two-CPU budget.
         config.background_text_threads = std::env::var("MEMENTO_BACKGROUND_TEXT_THREADS")
             .ok()
             .map(|s| {
@@ -121,6 +121,24 @@ fn run() -> Result<()> {
             })
             .transpose()?
             .unwrap_or(1);
+        // Foreground query encoder ORT threads; default 1 keeps the two-CPU budget.
+        config.query_text_threads = std::env::var("MEMENTO_QUERY_ENCODER_THREADS")
+            .ok()
+            .map(|s| {
+                s.parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=8).contains(n))
+                    .ok_or(Error::Validation(
+                        "MEMENTO_QUERY_ENCODER_THREADS must be 1..8",
+                    ))
+            })
+            .transpose()?
+            .unwrap_or(1);
+        let prepack = std::env::var("MEMENTO_ORT_PREPACK").unwrap_or_else(|_| "0".into());
+        if !["0", "1"].contains(&prepack.as_str()) {
+            return Err(Error::Validation("MEMENTO_ORT_PREPACK must be 0 or 1"));
+        }
+        config.ort_prepack = prepack == "1";
         Some(config)
     } else {
         None
@@ -177,9 +195,11 @@ fn run() -> Result<()> {
     {
         return Err(Error::Validation("Invalid cold importance configuration"));
     }
-    // Bound both reactor and blocking work under the shared two-CPU/256-PID contract.
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
         .max_blocking_threads(32)
         .enable_all()
         .build()?;

@@ -21,16 +21,16 @@ fn short_queries_keep_their_vectors_while_the_long_session_is_busy() {
     let mut model = EmbeddingModel {
         core: Arc::new(Core {
             preprocessor: Preprocessor::load(&root.join("tokenizer.json")).unwrap(),
-            foreground: Mutex::new(SessionSet::load(assets.clone(), 1, false).unwrap()),
+            foreground: Lane::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
             short_queries: None,
-            background: Mutex::new(SessionSet::load(assets.clone(), 1, false).unwrap()),
+            background: Mutex::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
         }),
     };
     let question = "Who maintains the kiln schedule?";
     let reference = model.encode_query(question).unwrap();
     Arc::get_mut(&mut model.core).unwrap().short_queries =
-        Some(Mutex::new(SessionSet::load(assets, 1, false).unwrap()));
-    let _busy = model.core.foreground.lock().unwrap();
+        Some(Lane::new(SessionSet::load(assets, 1, false, false).unwrap()));
+    let _busy = model.core.foreground.inner.lock().unwrap();
     let budget = Duration::from_secs(3);
     let actual = model
         .encode_query_until(question, Some(Instant::now() + budget), &mut QueryTiming::default())
@@ -216,9 +216,9 @@ fn background_text_threads_outside_bounds_fail_before_runtime_or_assets() {
 // function `encode_query_until` uses, on a plain lock.
 #[test]
 fn expired_request_is_refused_even_on_a_free_lane() {
-    let lane = Mutex::new(());
+    let lane = Lane::new(());
     let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
-    assert!(matches!(admit(&lane, Some(expired)), Err(Error::Deadline)));
-    assert!(admit(&lane, Some(std::time::Instant::now() + std::time::Duration::from_secs(1))).is_ok());
-    assert!(admit(&lane, None).is_ok());
+    assert!(matches!(lane.admit(Some(expired)), Err(Error::Deadline)));
+    assert!(lane.admit(Some(std::time::Instant::now() + std::time::Duration::from_secs(1))).is_ok());
+    assert!(lane.admit(None).is_ok());
 }

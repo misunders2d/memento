@@ -179,19 +179,20 @@ impl TextReranker {
         }
         // XLM-RoBERTa / mmarco-mMiniLMv2 pad token is `<pad>` (id 1); attention_mask=0 masks pad positions.
         let pad_token_id = i64::from(tokenizer.token_to_id("<pad>").unwrap_or(1));
+        let prepack = std::env::var("MEMENTO_ORT_PREPACK").as_deref() == Ok("1");
         let session = Session::builder()
             .map_err(|_| unavailable())?
             .with_intra_threads(threads)
             .map_err(|_| unavailable())?
             .with_inter_threads(1)
             .map_err(|_| unavailable())?
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(true).build()])
             .map_err(|_| unavailable())?
-            .with_optimization_level(GraphOptimizationLevel::Disable)
+            .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|_| unavailable())?
-            .with_memory_pattern(false)
+            .with_memory_pattern(true)
             .map_err(|_| unavailable())?
-            .with_prepacking(false)
+            .with_prepacking(prepack)
             .map_err(|_| unavailable())?
             .commit_from_file(root.join("onnx/model.onnx"))
             .map_err(|_| unavailable())?;

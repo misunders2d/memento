@@ -359,14 +359,18 @@ impl Application {
                             )?;
                         }
                         // Leave capacity for the indexing encoder and passage scorer
-                        // before running two one-thread query sessions side by side.
+                        // before running two query sessions side by side, unless explicitly set.
                         model_config.parallel_query_encoding =
-                            std::thread::available_parallelism().is_ok_and(|cpus| {
-                                cpus.get()
-                                    >= model_config.background_text_threads
-                                        + config.text_scorer_threads
-                                        + 2
-                            });
+                            match std::env::var("MEMENTO_PARALLEL_QUERY_ENCODING").as_deref() {
+                                Ok("1") => true,
+                                Ok("0") => false,
+                                _ => std::thread::available_parallelism().is_ok_and(|cpus| {
+                                    cpus.get()
+                                        >= model_config.background_text_threads
+                                            + config.text_scorer_threads
+                                            + 2
+                                }),
+                            };
                         let runtime_library = model_config.runtime_library.clone();
                         let model = EmbeddingModel::load(model_config).map_err(|_| {
                             Error::Unavailable("Pinned multimodal model failed to load")

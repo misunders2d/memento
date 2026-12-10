@@ -301,11 +301,43 @@ fn ranked(db: &rusqlite::Connection, record: &mut Value, at: DateTime<Utc>) -> R
     records::merge(record, fields);
     Ok(())
 }
+const QUERY_VECTOR_CACHE_CAPACITY: usize = 512;
+
+#[derive(Default)]
+struct QueryVectorCache {
+    tick: u64,
+    entries: HashMap<String, (u64, usize, [f32; 768])>,
+}
+
+impl QueryVectorCache {
+    fn get(&mut self, query: &str) -> Option<(usize, [f32; 768])> {
+        let entry = self.entries.get_mut(query)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some((entry.1, entry.2))
+    }
+    fn put(&mut self, query: String, tokens: usize, vector: [f32; 768]) {
+        if self.entries.len() >= QUERY_VECTOR_CACHE_CAPACITY && !self.entries.contains_key(&query) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(query, (self.tick, tokens, vector));
+    }
+}
+
 pub struct Retrieval {
     pub store: Arc<Store>,
     pub projection: Arc<Projection>,
     pub model: EmbeddingModel,
     pub text_reranker: Arc<TextReranker>,
+    query_cache: std::sync::Mutex<QueryVectorCache>,
 }
 impl Retrieval {
     pub fn new(
@@ -319,6 +351,15 @@ impl Retrieval {
             projection,
             model,
             text_reranker,
+            query_cache: std::sync::Mutex::new(QueryVectorCache::default()),
+        }
+    }
+    fn cached_query(&self, text: &str) -> Option<(usize, [f32; 768])> {
+        self.query_cache.lock().ok()?.get(text)
+    }
+    fn cache_query(&self, text: &str, tokens: usize, vector: [f32; 768]) {
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.put(text.to_owned(), tokens, vector);
         }
     }
     /// EmbeddingGemma query encoding precedes the search lock/SQLite snapshot. Returns the
@@ -332,6 +373,18 @@ impl Retrieval {
     ) -> Result<([f32; 768], String)> {
         let text = effective_query(request);
         let mut timing = memento_embedding::QueryTiming::default();
+        // Check bounded in-memory query embedding cache before acquiring an ORT lane.
+        // Always enforce the deadline first so expired requests still fail closed.
+        let try_cached = |candidate: &str, limit: Instant| -> Option<Result<([f32; 768], String)>> {
+            if Instant::now() >= limit {
+                return Some(Err(Error::Unavailable("Native query encoding deadline expired")));
+            }
+            let (tokens, vector) = self.cached_query(candidate)?;
+            let mut hit = memento_embedding::QueryTiming::default();
+            hit.tokens = tokens;
+            timings.embedding(&hit);
+            Some(Ok((vector, candidate.to_owned())))
+        };
         // A busy foreground lane is waited for only until the request deadline.
         let vector = if request.automatic && request.early {
             // Names-first early pass: a prompt longer than the bounded query is encoded
@@ -341,17 +394,27 @@ impl Retrieval {
             match bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS) {
                 Ok(bounded) if bounded != text => {
                     timings.early();
+                    if let Some(hit) = try_cached(&bounded, early_deadline) {
+                        return hit;
+                    }
                     self.model
                         .encode_query_until(&bounded, Some(early_deadline), &mut timing)
                         .map(|vector| (vector, bounded))
                 }
-                Ok(_) => self
-                    .model
-                    .encode_query_until(&text, Some(deadline), &mut timing)
-                    .map(|vector| (vector, text)),
+                Ok(_) => {
+                    if let Some(hit) = try_cached(&text, deadline) {
+                        return hit;
+                    }
+                    self.model
+                        .encode_query_until(&text, Some(deadline), &mut timing)
+                        .map(|vector| (vector, text))
+                }
                 Err(error) => Err(error),
             }
         } else if request.automatic {
+            if let Some(hit) = try_cached(&text, deadline) {
+                return hit;
+            }
             // J1 adaptive: today's text whenever it can be encoded in time; a bounded query
             // only when the full encode cannot finish before the reserve.
             let fallback = || {
@@ -362,17 +425,24 @@ impl Retrieval {
                 .encode_query_within(&text, &fallback, deadline, AUTO_ENCODE_RESERVE, &mut timing)
                 .map(|(vector, bounded)| (vector, bounded.unwrap_or(text)))
         } else {
+            if let Some(hit) = try_cached(&text, deadline) {
+                return hit;
+            }
             self.model
                 .encode_query_until(&text, Some(deadline), &mut timing)
                 .map(|vector| (vector, text))
         };
         timings.embedding(&timing);
-        vector.map_err(|e| match e {
-            memento_embedding::Error::Deadline => {
-                Error::Unavailable("Native query encoding deadline expired")
+        match vector {
+            Ok((vector, encoded_text)) => {
+                self.cache_query(&encoded_text, timing.tokens, vector);
+                Ok((vector, encoded_text))
             }
-            _ => Error::Unavailable("Native query encoding failed"),
-        })
+            Err(memento_embedding::Error::Deadline) => {
+                Err(Error::Unavailable("Native query encoding deadline expired"))
+            }
+            Err(_) => Err(Error::Unavailable("Native query encoding failed")),
+        }
     }
     /// `query` is the text the vector encodes; the passage scorer reads the same text.
     pub fn recall_vector(
@@ -4437,5 +4507,25 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn query_vector_cache_hits_refreshes_lru_and_bounds_capacity() {
+        let mut cache = QueryVectorCache::default();
+        let vec_for = |x: f32| {
+            let mut v = [0.0f32; 768];
+            v[0] = x;
+            v
+        };
+        for i in 0..QUERY_VECTOR_CACHE_CAPACITY {
+            cache.put(format!("q{i}"), i + 1, vec_for(i as f32));
+        }
+        // Touch q0 so q1 becomes the least recently used entry.
+        assert_eq!(cache.get("q0"), Some((1, vec_for(0.0))));
+        cache.put("overflow".into(), 99, vec_for(99.0));
+        assert_eq!(cache.entries.len(), QUERY_VECTOR_CACHE_CAPACITY);
+        assert!(cache.get("q0").is_some(), "recently read entry must stay cached");
+        assert!(cache.get("q1").is_none(), "least recently used entry must evict");
+        assert_eq!(cache.get("overflow"), Some((99, vec_for(99.0))));
     }
 }

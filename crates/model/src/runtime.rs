@@ -14,7 +14,8 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 const GRAPH_FILES: [(&str, &str, &str, u64); 3] = [
@@ -51,8 +52,11 @@ pub struct ModelConfig {
     /// Defaults to model_dir/onnx; supports separately mounted small graphs.
     pub graph_dir: Option<PathBuf>,
     /// ORT intra-op threads for the background text session only (indexing).
-    /// Foreground recall, vision and audio sessions always use one thread.
     pub background_text_threads: usize,
+    /// ORT intra-op threads for foreground query encoding sessions (1..=8, default 1).
+    pub query_text_threads: usize,
+    /// Enable ORT weight prepacking (faster CPU GEMM, uses extra RAM per session).
+    pub ort_prepack: bool,
     /// Reserve a session for short queries when the service has spare CPU capacity.
     pub parallel_query_encoding: bool,
 }
@@ -66,6 +70,8 @@ impl ModelConfig {
             tokenizer_path: None,
             graph_dir: None,
             background_text_threads: 1,
+            query_text_threads: 1,
+            ort_prepack: false,
             parallel_query_encoding: false,
         }
     }
@@ -218,10 +224,14 @@ struct SessionSet {
 }
 
 impl SessionSet {
-    fn load(assets: Arc<Assets>, text_threads: usize, media: bool) -> Result<Self> {
-        let text = Self::session(&assets, 0, text_threads)?;
-        let vision = media.then(|| Self::session(&assets, 1, 1)).transpose()?;
-        let audio = media.then(|| Self::session(&assets, 2, 1)).transpose()?;
+    fn load(assets: Arc<Assets>, text_threads: usize, media: bool, prepack: bool) -> Result<Self> {
+        let text = Self::session(&assets, 0, text_threads, prepack)?;
+        let vision = media
+            .then(|| Self::session(&assets, 1, 1, false))
+            .transpose()?;
+        let audio = media
+            .then(|| Self::session(&assets, 2, 1, false))
+            .transpose()?;
         Ok(Self {
             text,
             vision,
@@ -234,7 +244,7 @@ impl SessionSet {
             .as_mut()
             .ok_or(Error::InvalidInput("media encoding runs on the background lane only"))
     }
-    fn session(assets: &Assets, index: usize, threads: usize) -> Result<Session> {
+    fn session(assets: &Assets, index: usize, threads: usize, prepack: bool) -> Result<Session> {
         let name = GRAPH_FILES[index].0;
         // SAFETY: this lifetime extension is private to the SessionSet owner.
         // Assets are immutable and Arc-held after all three sessions; session
@@ -246,11 +256,11 @@ impl SessionSet {
             .with_intra_threads(threads)?
             .with_inter_threads(1)?
             .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(false)
+                .with_arena_allocator(true)
                 .build()])?
-            .with_optimization_level(GraphOptimizationLevel::Disable)?
-            .with_memory_pattern(false)?
-            .with_prepacking(false)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_memory_pattern(true)?
+            .with_prepacking(prepack)?
             .with_config_entry(
                 "session.use_external_initializer_file_buffers_directly",
                 "1",
@@ -324,10 +334,95 @@ impl SessionSet {
 fn empty_features() -> Result<Tensor<f32>> {
     Ok(Tensor::from_array(([0, 512], Vec::<f32>::new()))?)
 }
+struct Lane<T> {
+    inner: Mutex<T>,
+    wait: Mutex<()>,
+    wake: Condvar,
+}
+
+impl<T> Lane<T> {
+    fn new(value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+    fn admit(&self, deadline: Option<Instant>) -> Result<LaneGuard<'_, T>> {
+        let Some(deadline) = deadline else {
+            let guard = self.inner.lock().map_err(|_| Error::PoisonedLane)?;
+            return Ok(LaneGuard {
+                guard: Some(guard),
+                wait: &self.wait,
+                wake: &self.wake,
+            });
+        };
+        loop {
+            match self.inner.try_lock() {
+                Ok(_) if Instant::now() >= deadline => return Err(Error::Deadline),
+                Ok(guard) => {
+                    return Ok(LaneGuard {
+                        guard: Some(guard),
+                        wait: &self.wait,
+                        wake: &self.wake,
+                    });
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::PoisonedLane),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Error::Deadline);
+                    }
+                    let w = self.wait.lock().map_err(|_| Error::PoisonedLane)?;
+                    if let Ok(guard) = self.inner.try_lock() {
+                        if Instant::now() >= deadline {
+                            return Err(Error::Deadline);
+                        }
+                        return Ok(LaneGuard {
+                            guard: Some(guard),
+                            wait: &self.wait,
+                            wake: &self.wake,
+                        });
+                    }
+                    let _ = self.wake.wait_timeout(w, left.min(Duration::from_millis(20)));
+                }
+            }
+        }
+    }
+}
+
+struct LaneGuard<'a, T> {
+    guard: Option<MutexGuard<'a, T>>,
+    wait: &'a Mutex<()>,
+    wake: &'a Condvar,
+}
+
+impl<T> std::ops::Deref for LaneGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> std::ops::DerefMut for LaneGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for LaneGuard<'_, T> {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(_w) = self.wait.lock() {
+            self.wake.notify_one();
+        }
+    }
+}
+
 struct Core {
     preprocessor: Preprocessor,
-    foreground: Mutex<SessionSet>,
-    short_queries: Option<Mutex<SessionSet>>,
+    foreground: Lane<SessionSet>,
+    short_queries: Option<Lane<SessionSet>>,
     background: Mutex<SessionSet>,
 }
 
@@ -349,6 +444,9 @@ impl EmbeddingModel {
         if !(1..=8).contains(&config.background_text_threads) {
             return Err(Error::InvalidInput("background text threads must be 1..8"));
         }
+        if !(1..=8).contains(&config.query_text_threads) {
+            return Err(Error::InvalidInput("query text threads must be 1..8"));
+        }
         initialize_runtime(&config.runtime_library)?;
         let tokenizer = config
             .tokenizer_path
@@ -356,11 +454,13 @@ impl EmbeddingModel {
             .unwrap_or_else(|| config.model_dir.join("tokenizer.json"));
         let preprocessor = Preprocessor::load(&tokenizer)?;
         let assets = Arc::new(Assets::load(&config)?);
-        let foreground = Mutex::new(SessionSet::load(assets.clone(), 1, false)?);
+        let prepack = config.ort_prepack;
+        let query_threads = config.query_text_threads;
+        let foreground = Lane::new(SessionSet::load(assets.clone(), query_threads, false, prepack)?);
         let mut short_queries = None;
         if config.parallel_query_encoding {
-            match SessionSet::load(assets.clone(), 1, false) {
-                Ok(session) => short_queries = Some(Mutex::new(session)),
+            match SessionSet::load(assets.clone(), query_threads, false, prepack) {
+                Ok(session) => short_queries = Some(Lane::new(session)),
                 Err(_) => eprintln!("Short-query encoder unavailable; using one query session"),
             }
         }
@@ -376,7 +476,7 @@ impl EmbeddingModel {
                     unsafe {
                         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                     }
-                    SessionSet::load(assets, threads, true)
+                    SessionSet::load(assets, threads, true, false)
                 })?
                 .join()
                 .map_err(|_| Error::InvalidAssets("background session load panicked".into()))?
@@ -473,7 +573,7 @@ impl ForegroundLane {
         text: &str,
         deadline: Option<std::time::Instant>,
         timing: &mut QueryTiming,
-    ) -> Result<(TextInput, MutexGuard<'_, SessionSet>)> {
+    ) -> Result<(TextInput, LaneGuard<'_, SessionSet>)> {
         if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
             return Err(Error::Deadline);
         }
@@ -491,7 +591,7 @@ impl ForegroundLane {
             .filter(|_| input.input_ids.len() <= SHORT_QUERY_TOKENS)
             .unwrap_or(&self.core.foreground);
         let at = std::time::Instant::now();
-        let lane = admit(lane, deadline);
+        let lane = lane.admit(deadline);
         timing.lane_wait = at.elapsed();
         Ok((input, lane?))
     }
@@ -577,29 +677,6 @@ impl ForegroundLane {
         match vector {
             Err(_) if std::time::Instant::now() >= deadline => Err(Error::Deadline),
             vector => Ok((vector?, Some(bounded))),
-        }
-    }
-}
-/// Foreground lane admission: waiting for a busy lane stops at `deadline`, and an
-/// already expired request is refused even when the lane is free.
-fn admit<T>(
-    lane: &Mutex<T>,
-    deadline: Option<std::time::Instant>,
-) -> Result<std::sync::MutexGuard<'_, T>> {
-    let Some(deadline) = deadline else {
-        return lane.lock().map_err(|_| Error::PoisonedLane);
-    };
-    loop {
-        match lane.try_lock() {
-            Ok(_) if std::time::Instant::now() >= deadline => return Err(Error::Deadline),
-            Ok(lane) => return Ok(lane),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::PoisonedLane),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Deadline);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
         }
     }
 }
