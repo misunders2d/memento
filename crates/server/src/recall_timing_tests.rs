@@ -119,10 +119,13 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     assert!(inside <= us(timings, "first_pass"), "{timings}");
     assert!(us(timings, "scorer") <= us(timings, "validation") + us(timings, "fallback"), "{timings}");
     assert!(us(timings, "queue") + us(timings, "first_pass") <= timings["total_us"].as_u64().unwrap(), "{timings}");
-    // An unscoped automatic request without a relevant memory takes the archive cut.
+    // An unscoped automatic request stays on Hot pass 1 (no archive cut);
+    // an unscoped explicit request without a relevant memory takes the archive cut.
     let mut empty = Fixture::new();
     empty.add("Unrelated harbor schedule note.", "knowledge", "2026-10-18T00:00:00Z", 0.5, 0.2, "personal");
-    let archive = runtime.block_on(call(&timed_state(&empty), "GET", &format!("/recall?q={query}&automatic=true&explain=true"), None));
+    let auto_hot = runtime.block_on(call(&timed_state(&empty), "GET", &format!("/recall?q={query}&automatic=true&explain=true"), None));
+    assert_eq!((&auto_hot["timings"]["pass"], &auto_hot["timings"]["counts"]["passes"]), (&json!("hot"), &json!(1)));
+    let archive = runtime.block_on(call(&timed_state(&empty), "GET", &format!("/recall?q={query}&automatic=false&explain=true"), None));
     let timings = &archive["timings"];
     assert_eq!((&timings["pass"], &timings["counts"]["passes"], &timings["scope"]), (&json!("archive"), &json!(2), &json!("all")));
     assert!(us(timings, "archive_pass") <= timings["total_us"].as_u64().unwrap());
@@ -136,7 +139,7 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     cold_down.recall = Some(Arc::new(TimedRecall(down.projection.clone())));
     // A context length no other test uses identifies this request's line in the shared log.
     let marker = "zq".repeat(173);
-    let (status, failed) = runtime.block_on(call_status(&cold_down, "GET", &format!("/recall?q={query}&context={marker}&automatic=true&explain=true"), None));
+    let (status, failed) = runtime.block_on(call_status(&cold_down, "GET", &format!("/recall?q={query}&context={marker}&automatic=false&explain=true"), None));
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{failed}");
     let line = LOGGED.lock().unwrap().iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())

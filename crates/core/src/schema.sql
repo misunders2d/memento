@@ -224,7 +224,11 @@ CREATE VIRTUAL TABLE candidate_fts USING
        fts5(id UNINDEXED,text,tokenize='unicode61');
 
 CREATE TRIGGER candidate_index AFTER INSERT ON candidates
-       BEGIN INSERT INTO candidate_fts(id,text) VALUES(NEW.id,NEW.text); END;
+       BEGIN INSERT INTO candidate_fts(rowid,id,text) VALUES(NEW.rowid,NEW.id,NEW.text); END;
+
+CREATE TRIGGER candidate_fts_prune_v1 AFTER INSERT ON candidate_decisions
+       WHEN NEW.decision IN ('promote','reject')
+       BEGIN DELETE FROM candidate_fts WHERE rowid=(SELECT rowid FROM candidates WHERE id=NEW.candidate_id); END;
 
 CREATE TABLE episode_chunks (
        id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, start INTEGER NOT NULL,
@@ -249,6 +253,9 @@ CREATE VIRTUAL TABLE alias_fts USING
 
 CREATE TABLE forgotten_targets (
        target TEXT PRIMARY KEY, commit_id TEXT NOT NULL, kind TEXT NOT NULL) STRICT;
+
+CREATE TRIGGER candidate_fts_forget_v1 AFTER INSERT ON forgotten_targets
+       BEGIN DELETE FROM candidate_fts WHERE rowid=(SELECT rowid FROM candidates WHERE id=NEW.target); END;
 
 CREATE TABLE forgotten_sources (
        source TEXT NOT NULL, event_id TEXT NOT NULL, target TEXT NOT NULL, commit_id TEXT NOT NULL,

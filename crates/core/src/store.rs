@@ -287,6 +287,17 @@ impl Store {
             tx.execute_batch(include_str!("loop_responsibility_indexes.sql"))?;
             tx.commit()?;
         }
+        let candidate_fts_triggers: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN \
+            ('candidate_fts_prune_v1','candidate_fts_forget_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if candidate_fts_triggers != 2 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("candidate_fts_prune.sql"))?;
+            tx.commit()?;
+        }
         // Recall's exact eligible-population counter (disposable derived state). Present and
         // in step means its trigger has counted every node version; anything else (missing,
         // or rows copied while triggers were dropped, as a legacy import does) rebuilds it in

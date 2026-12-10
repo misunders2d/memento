@@ -147,6 +147,7 @@ fn identity(text: &str) -> String {
         .join(" ")
 }
 /// Main's exact-name anchors (the lookup before J2), unchanged.
+#[cfg(test)]
 pub fn anchors(
     db: &Connection,
     query: &str,
@@ -779,12 +780,30 @@ fn common_name(
     };
     Ok(!population.is_rare(db, scope, df, None)?)
 }
+#[cfg(test)]
 pub fn legacy(
     db: &Connection,
     query: &str,
     limit: usize,
     scope: Option<&str>,
     defer_parked: bool,
+) -> Result<Legacy> {
+    legacy_until(
+        db,
+        query,
+        limit,
+        scope,
+        defer_parked,
+        Instant::now() + std::time::Duration::from_secs(5),
+    )
+}
+pub fn legacy_until(
+    db: &Connection,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    defer_parked: bool,
+    until: Instant,
 ) -> Result<Legacy> {
     let mut out = Legacy::default();
     let budget = 2.min(limit);
@@ -794,7 +813,7 @@ pub fn legacy(
     let request = tokens(query);
     let mut aliases = BTreeMap::new();
     let mut partial_view = false;
-    let found = exact(db, &request, scope, &mut aliases, &mut partial_view)?;
+    let found = exact(db, &request, scope, &mut aliases, &mut partial_view, until)?;
     out.found = found.clone();
     let spelled = spellings(found.values());
     let mut ordered = found.into_values().collect::<Vec<_>>();
@@ -993,7 +1012,7 @@ fn render(
         identity(item["text"].as_str().unwrap()),
     )];
     let mut anchor = if item["tier"] == "durable" {
-        if light {
+        if light || item.get("created_at").is_none() {
             durable(db, &summary(db, item)?, scope, query)?
         } else {
             durable(db, item, scope, query)?
@@ -1028,6 +1047,7 @@ fn exact(
     scope: Option<&str>,
     named_aliases: &mut BTreeMap<String, Vec<String>>,
     partial_view: &mut bool,
+    until: Instant,
 ) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -1040,6 +1060,28 @@ fn exact(
     // probed and the alias read was not cut at its 64-row cap.
     *partial_view = request.iter().collect::<HashSet<_>>().len() > 64;
     if terms.is_empty() {
+        return Ok(found);
+    }
+    // Fast path: when the in-memory NameIndex trie is ready, resolve exact matches via keyed
+    // rowid lookups instead of scanning node_fts, alias_fts and candidate_fts on disk.
+    // Restrict to entities touching the first 64 distinct tokens so additive `fill` retains
+    // its >64-token boundary.
+    let at = Instant::now();
+    if let crate::name_index::Lookup::Ready(proposed) =
+        crate::name_index::lookup(db, request, until)?
+    {
+        note(Stage::NamesPosting, at);
+        let at = Instant::now();
+        let window: HashSet<&str> = terms.iter().map(|t| t.as_str()).collect();
+        found = resolve_with_aliases(
+            db,
+            request,
+            scope,
+            &proposed,
+            Some(named_aliases),
+            Some(&window),
+        )?;
+        note(Stage::NamesLoad, at);
         return Ok(found);
     }
     let matched = terms
@@ -1147,73 +1189,121 @@ fn resolve(
     scope: Option<&str>,
     proposed: &[(crate::name_index::Kind, i64)],
 ) -> Result<BTreeMap<String, Value>> {
+    resolve_with_aliases(db, request, scope, proposed, None, None)
+}
+fn resolve_with_aliases(
+    db: &Connection,
+    request: &[String],
+    scope: Option<&str>,
+    proposed: &[(crate::name_index::Kind, i64)],
+    mut named_aliases: Option<&mut BTreeMap<String, Vec<String>>>,
+    window: Option<&HashSet<&str>>,
+) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
+    if proposed.is_empty() {
+        return Ok(found);
+    }
+    let in_window = |text: &str| {
+        window.is_none_or(|w| tokens(text).iter().any(|t| w.contains(t.as_str())))
+    };
     let visible = visible_node();
     // Ranking needs only light columns; the full summary loads for rendered picks only.
     use crate::name_index::Kind;
-    let ids = |kind: Kind| -> Result<String> {
-        Ok(serde_json::to_string(
-            &proposed.iter().filter(|(k, _)| *k == kind).map(|(_, rowid)| rowid).collect::<Vec<_>>(),
-        )?)
+    let ids = |kind: Kind| -> Result<Option<String>> {
+        let list = proposed
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, rowid)| *rowid)
+            .collect::<Vec<_>>();
+        if list.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::to_string(&list)?))
+        }
     };
     // One live read per source over every proposed row; containment re-checked on live text.
-    for row in live_nodes(db, &ids(Kind::Node)?, scope)? {
-        let id = row["id"].as_str().unwrap().to_owned();
-        if contained(row["text"].as_str().unwrap_or(""), request) {
-            found.entry(id).or_insert(row);
+    if let Some(node_ids) = ids(Kind::Node)? {
+        for row in live_nodes(db, &node_ids, scope)? {
+            let id = row["id"].as_str().unwrap().to_owned();
+            let text = row["text"].as_str().unwrap_or("");
+            if in_window(text) && contained(text, request) {
+                found.entry(id).or_insert(row);
+            }
         }
     }
     // Of several aliases naming one target, the longest (most specific) spelling labels it.
-    let mut aliases = rows(
-        db,
-        "SELECT rowid,id,text FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))",
-        [ids(Kind::Alias)?],
-    )?
-    .into_iter()
-    .filter(|alias| contained(alias["text"].as_str().unwrap_or(""), request))
-    .collect::<Vec<_>>();
-    aliases.sort_by_key(|alias| {
-        (
-            std::cmp::Reverse(tokens(alias["text"].as_str().unwrap_or("")).len()),
-            alias["rowid"].as_i64(),
-        )
-    });
-    // Every contained alias resolves in one merge-chain read, seeded by alias rank; the
-    // chain and the node read run in index order (CROSS JOIN fixes the loop order), so the
-    // cost follows the contained aliases, not the table size. Per alias, as before, at most
-    // 64 targets; the first (longest) alias to reach an id labels it.
-    let seeds = serde_json::to_string(
-        &aliases
-            .iter()
-            .enumerate()
-            .map(|(rank, alias)| json!({"rank":rank,"source":alias["id"],"text":alias["text"]}))
-            .collect::<Vec<_>>(),
-    )?;
-    let canonical = format!(
-        "WITH RECURSIVE seed(rank,source,alias) AS (SELECT json_extract(value,'$.rank'),json_extract(value,'$.source'),json_extract(value,'$.text') FROM json_each(?1)), \
-        canonical(rank,alias,target,depth) AS (SELECT s.rank,s.alias,m.target,0 FROM seed s CROSS JOIN entity_merges m ON m.source=s.source \
-        UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
-        SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target WHERE {visible} ORDER BY a.rank,n.id"
-    );
-    let mut per_alias = std::collections::HashMap::<i64, usize>::new();
-    for mut row in rows(db, &canonical, params![seeds, scope])? {
-        // `rank` is the last column, so removing it keeps the row's key order.
-        let rank = row.as_object_mut().unwrap().remove("rank").and_then(|r| r.as_i64()).unwrap_or(0);
-        let taken = per_alias.entry(rank).or_default();
-        if *taken == 64 {
-            continue;
+    if let Some(alias_ids) = ids(Kind::Alias)? {
+        let mut aliases = rows(
+            db,
+            "SELECT rowid,id,text FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))",
+            [alias_ids],
+        )?
+        .into_iter()
+        .filter(|alias| {
+            let text = alias["text"].as_str().unwrap_or("");
+            in_window(text) && contained(text, request)
+        })
+        .collect::<Vec<_>>();
+        aliases.sort_by_key(|alias| {
+            (
+                std::cmp::Reverse(tokens(alias["text"].as_str().unwrap_or("")).len()),
+                alias["rowid"].as_i64(),
+            )
+        });
+        if !aliases.is_empty() {
+            // Every contained alias resolves in one merge-chain read, seeded by alias rank; the
+            // chain and the node read run in index order (CROSS JOIN fixes the loop order), so the
+            // cost follows the contained aliases, not the table size. Per alias, as before, at most
+            // 64 targets; the first (longest) alias to reach an id labels it.
+            let seeds = serde_json::to_string(
+                &aliases
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, alias)| {
+                        json!({"rank":rank,"source":alias["id"],"text":alias["text"]})
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            let canonical = format!(
+                "WITH RECURSIVE seed(rank,source,alias) AS (SELECT json_extract(value,'$.rank'),json_extract(value,'$.source'),json_extract(value,'$.text') FROM json_each(?1)), \
+                canonical(rank,alias,target,depth) AS (SELECT s.rank,s.alias,m.target,0 FROM seed s CROSS JOIN entity_merges m ON m.source=s.source \
+                UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
+                SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target WHERE {visible} ORDER BY a.rank,n.id"
+            );
+            let mut per_alias = std::collections::HashMap::<i64, usize>::new();
+            for mut row in rows(db, &canonical, params![seeds, scope])? {
+                // `rank` is the last column, so removing it keeps the row's key order.
+                let rank = row
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("rank")
+                    .and_then(|r| r.as_i64())
+                    .unwrap_or(0);
+                let taken = per_alias.entry(rank).or_default();
+                if *taken == 64 {
+                    continue;
+                }
+                *taken += 1;
+                let id = row["id"].as_str().unwrap().to_owned();
+                if let Some(map) = named_aliases.as_deref_mut() {
+                    if let Some(alias_text) = row["alias"].as_str() {
+                        map.entry(id.clone()).or_default().push(alias_text.to_owned());
+                    }
+                }
+                found.entry(id).or_insert(row);
+            }
         }
-        *taken += 1;
-        let id = row["id"].as_str().unwrap().to_owned();
-        found.entry(id).or_insert(row);
     }
-    let candidates = format!(
-        "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY c.id"
-    );
-    for row in rows(db, &candidates, params![ids(Kind::Candidate)?, scope])? {
-        let id = row["id"].as_str().unwrap().to_owned();
-        if contained(row["text"].as_str().unwrap_or(""), request) {
-            found.entry(id).or_insert(row);
+    if let Some(cand_ids) = ids(Kind::Candidate)? {
+        let candidates = format!(
+            "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY c.id"
+        );
+        for row in rows(db, &candidates, params![cand_ids, scope])? {
+            let id = row["id"].as_str().unwrap().to_owned();
+            let text = row["text"].as_str().unwrap_or("");
+            if in_window(text) && contained(text, request) {
+                found.entry(id).or_insert(row);
+            }
         }
     }
     Ok(found)
@@ -1285,7 +1375,7 @@ fn durable(
 /// Bounded: twelve keyed adjacency rows, each with one behavior lookup.
 fn lessons(db: &Connection, id: &str, scope: Option<&str>) -> Result<Vec<Value>> {
     let sql = format!(
-        "SELECT n.id,n.version,n.type,substr(n.text,1,160) AS one_line,a.rel AS relation,a.direction,a.id AS edge_id FROM (SELECT e.id,e.dst AS target,e.rel,'out' AS direction FROM edge_versions e WHERE e.src=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id) UNION ALL SELECT e.id,e.src AS target,e.rel,'in' AS direction FROM edge_versions e WHERE e.dst=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id)) a JOIN node_versions n ON n.id=a.target WHERE n.type='experience' AND n.id<>?2 AND n.state='active' AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) ORDER BY coalesce((SELECT importance FROM node_stats WHERE node_id=n.id),0.5) DESC,n.id,a.id LIMIT 12",
+        "SELECT n.id,n.version,n.type,substr(n.text,1,160) AS one_line,a.rel AS relation,a.direction,a.id AS edge_id FROM (SELECT e.id,e.dst AS target,e.rel,'out' AS direction FROM edge_versions e WHERE e.src=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id) UNION ALL SELECT e.id,e.src AS target,e.rel,'in' AS direction FROM edge_versions e WHERE e.dst=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id)) a CROSS JOIN node_versions n ON n.id=a.target WHERE n.type='experience' AND n.id<>?2 AND n.state='active' AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) ORDER BY coalesce((SELECT importance FROM node_stats WHERE node_id=n.id),0.5) DESC,n.id,a.id LIMIT 12",
         visible_sql("n.id")
     );
     let mut result: Vec<Value> = Vec::new();

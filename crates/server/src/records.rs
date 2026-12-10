@@ -359,7 +359,7 @@ pub fn related(db: &Connection, id: &str, hops: usize, scope: Option<&str>) -> R
         e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id) \
         UNION ALL SELECT e.id,e.src AS target,e.rel,'in' AS direction FROM edge_versions e WHERE \
         e.dst=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v \
-        WHERE v.id=e.id)) a JOIN node_versions n ON n.id=a.target WHERE n.state='active' AND \
+        WHERE v.id=e.id)) a CROSS JOIN node_versions n ON n.id=a.target WHERE n.state='active' AND \
         n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=n.id) AND NOT \
         EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?1 IS NULL OR \
         EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) ORDER BY a.id LIMIT 8",

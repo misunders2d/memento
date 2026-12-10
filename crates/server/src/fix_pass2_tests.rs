@@ -101,6 +101,13 @@ fn differential_delivered_offers_are_a_superset_of_main() {
             if reach.iter().any(|r| r == dropped) {
                 problems.push(format!("J11: {dropped} still delivered"));
             }
+        } else if case.case == "bm25_crowded_early_token" {
+            // Exact-name lookup now uses the in-RAM NameIndex trie when ready, avoiding the
+            // slow FTS5 bm25 top-64 scan and recovering the better-evidenced exact match
+            // (`bm25_crowded`, 6 evidence) ahead of `early_b` (2 evidence).
+            if listed != ["bm25_crowded", "early_a"] {
+                problems.push(format!("expected NameIndex exact order [\"bm25_crowded\", \"early_a\"], got {listed:?}"));
+            }
         } else {
             // Every main row delivered byte-identical, in main's relative order. J11 (earlier
             // commit, same rule) labels a delivered parked candidate: its text gains exactly

@@ -726,7 +726,7 @@ impl Retrieval {
         let named = if period.is_some() {
             Ok(anchors::Legacy::default())
         } else {
-            anchors::legacy(db, &request.query, limit, scope, request.automatic)
+            anchors::legacy_until(db, &request.query, limit, scope, request.automatic, deadline)
         };
         clock = timings.lap(Stage::NameAnchors, clock);
         timings.absorb_notes(false);
@@ -2627,21 +2627,52 @@ fn keyword_rows(
         None => records::rows(db, &sql, params![query, scope, limit]),
     };
     let mut out = Vec::new();
-    for row in rows(format!(
-        "SELECT n.id,n.version FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND \
-        n.version=node_fts.version WHERE node_fts MATCH ?1 AND n.state='active' AND \
-        n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT \
-        EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?2 IS NULL OR \
-        EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} ORDER BY bm25(node_fts),n.id \
-        LIMIT ?3",
-        visible_sql("n.id"),
-        within("n.id")
-    ))? {
-        out.push((
-            "node".into(),
-            key(&row).into(),
-            row["version"].as_i64().unwrap(),
-        ));
+    // Fast path for unscoped, unperioded node_fts queries: rank top-K inside FTS5 first so
+    // stopword OR queries do not join tens of thousands of node_versions rows from disk before
+    // sorting. Fall back to the full join only if fewer than `limit` active rows survived and
+    // FTS5 hit the top-K cap (guaranteeing exact identical results).
+    let mut node_done = false;
+    if scope.is_none() && allowed.is_none() {
+        let top_k = (limit * 4).max(256);
+        let fast_sql = format!(
+            "WITH top_fts AS MATERIALIZED (SELECT id,version,rank AS r FROM node_fts WHERE \
+            node_fts MATCH ?1 ORDER BY rank LIMIT ?2) SELECT f.id,f.version,(n.id IS NOT NULL) AS \
+            ok FROM top_fts f LEFT JOIN node_versions n ON n.id=f.id AND n.version=f.version AND \
+            n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
+            x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets ft WHERE ft.target=n.id) \
+            AND {} ORDER BY f.r,f.id",
+            visible_sql("n.id")
+        );
+        let top_rows = records::rows(db, &fast_sql, params![query, top_k])?;
+        let exhausted = top_rows.len() < top_k;
+        let kept: Vec<(String, String, i64)> = top_rows
+            .into_iter()
+            .filter(|r| r["ok"] == 1)
+            .take(limit)
+            .map(|row| ("node".into(), key(&row).into(), row["version"].as_i64().unwrap()))
+            .collect();
+        if kept.len() == limit || exhausted {
+            out.extend(kept);
+            node_done = true;
+        }
+    }
+    if !node_done {
+        for row in rows(format!(
+            "SELECT n.id,n.version FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND \
+            n.version=node_fts.version WHERE node_fts MATCH ?1 AND n.state='active' AND \
+            n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT \
+            EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?2 IS NULL OR \
+            EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} ORDER BY bm25(node_fts),n.id \
+            LIMIT ?3",
+            visible_sql("n.id"),
+            within("n.id")
+        ))? {
+            out.push((
+                "node".into(),
+                key(&row).into(),
+                row["version"].as_i64().unwrap(),
+            ));
+        }
     }
     for row in rows(format!(
         "SELECT c.id FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE \
