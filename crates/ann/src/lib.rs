@@ -3,13 +3,13 @@ pub mod discovery;
 pub mod eligibility;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
-    BoolIndexParams, CreateIndex, DEFAULT_VECTOR_NAME, Distance, EdgeConfig, EdgeConfigBuilder,
-    EdgeOptimizersConfig, EdgeShard, EdgeVectorParamsBuilder, FieldIndexOperations, Filter,
-    HnswIndexConfig, KeywordIndexParams, Memory, NamedQuery, Payload, PayloadFieldSchema,
-    PayloadSchemaParams, PayloadSchemaType, PointId, PointInsertOperations, PointOperations,
-    PointStructPersisted, QueryEnum, QueryRequestBuilder, ResourceBudget, ScoringQuery,
-    SearchParams, UpdateOperation, VectorInternal, VectorStorageDatatype, VectorStructPersisted,
-    WalOptions,
+    AcornSearchParams, BoolIndexParams, CreateIndex, DEFAULT_VECTOR_NAME, Distance, EdgeConfig,
+    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, EdgeVectorParamsBuilder,
+    FieldIndexOperations, Filter, HnswIndexConfig, KeywordIndexParams, Memory, NamedQuery, Payload,
+    PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType, PointId, PointInsertOperations,
+    PointOperations, PointStructPersisted, QueryEnum, QueryRequestBuilder, ResourceBudget,
+    ScoringQuery, SearchParams, UpdateOperation, VectorInternal, VectorStorageDatatype,
+    VectorStructPersisted, WalOptions,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -21,15 +21,15 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 const BATCH: usize = 256;
 const FOREGROUND_EVENTS: usize = 512;
-// Disposable profile fence: older caches retain uncapped appendable/Pinned indexes.
-const PROJECTION_FORMAT: u32 = 3;
+// Disposable profile fence: v4 enables HNSW (m=16, ACORN filtered search) and tier-aware memory placement.
+const PROJECTION_FORMAT: u32 = 4;
 fn unavailable() -> Error {
     Error::Unavailable("Semantic search is not ready")
 }
@@ -40,43 +40,85 @@ pub const DEADLINE: &str = "Semantic search deadline expired";
 fn edge<T, E>(value: std::result::Result<T, E>) -> Result<T> {
     value.map_err(|_| unavailable())
 }
-fn config() -> EdgeConfig {
+fn parse_memory(value: Option<String>, default: Memory) -> Memory {
+    match value.as_deref() {
+        Some("pinned") => Memory::Pinned,
+        Some("cached") => Memory::Cached,
+        Some("cold") => Memory::Cold,
+        _ => default,
+    }
+}
+fn memory_for(tier: Tier) -> Memory {
+    match tier {
+        Tier::Hot => parse_memory(std::env::var("MEMENTO_SEARCH_HOT_MEMORY").ok(), Memory::Cached),
+        Tier::Cold => parse_memory(std::env::var("MEMENTO_SEARCH_COLD_MEMORY").ok(), Memory::Cold),
+    }
+}
+fn search_threads() -> usize {
+    std::env::var("MEMENTO_SEARCH_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(1)
+}
+fn index_threads() -> usize {
+    std::env::var("MEMENTO_INDEX_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(1)
+}
+fn hnsw_ef() -> usize {
+    std::env::var("MEMENTO_HNSW_EF")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(64, 2048))
+        .unwrap_or(128)
+}
+fn config_for(tier: Tier) -> EdgeConfig {
+    let mem = memory_for(tier);
+    let indexing_threshold = match tier {
+        Tier::Hot => 4_000,
+        Tier::Cold => 10_000,
+    };
     EdgeConfigBuilder::new()
         .vector(
             DEFAULT_VECTOR_NAME,
             EdgeVectorParamsBuilder::new(768, Distance::Cosine)
-                .memory(Memory::Cold)
+                .memory(mem)
                 .datatype(VectorStorageDatatype::Float32)
                 .build(),
         )
-        .payload_memory(Memory::Cold)
-        .id_tracker_memory(Memory::Cold)
+        .payload_memory(mem)
+        .id_tracker_memory(mem)
         .hnsw_config(HnswIndexConfig {
-            // SearchView always requests exact FP32 search; neither graph is used.
-            m: 0,
+            m: 16,
             payload_m: Some(0),
-            ef_construct: 200,
-            full_scan_threshold: 10000,
-            max_indexing_threads: 1,
-            memory: Some(Memory::Cold),
+            ef_construct: 128,
+            full_scan_threshold: 4_000,
+            max_indexing_threads: index_threads(),
+            memory: Some(mem),
             ..Default::default()
         })
         .optimizers(EdgeOptimizersConfig {
-            // Vendor units are KiB of vectors, not point counts. Positive indexing
-            // converts Cold storage to nonappendable mmap even with both graphs off.
-            indexing_threshold: Some(10_000),
+            // Vendor units are KiB of vectors, not point counts.
+            indexing_threshold: Some(indexing_threshold),
             max_segment_size: Some(256_000),
             default_segment_number: Some(2),
             prevent_unoptimized: Some(false),
             ..Default::default()
         })
-        .max_search_threads(1)
+        .max_search_threads(search_threads())
         .wal_enabled(true)
         .wal_options(WalOptions {
             segment_capacity: 1024 * 1024,
             ..Default::default()
         })
         .build()
+}
+#[cfg(test)]
+fn config() -> EdgeConfig {
+    config_for(Tier::Hot)
 }
 #[derive(Clone, Debug)]
 pub struct ProjectionRow {
@@ -107,9 +149,68 @@ struct Shard {
     // Background-only ownership of the absolute Edge path through optimization
     // and rebuild publication. Foreground reads never acquire this permit.
     maintenance: Mutex<()>,
-    state: Mutex<State>,
+    state: RwLock<State>,
+    wait: Mutex<()>,
+    wake: Condvar,
     ready: AtomicBool,
     path: PathBuf,
+}
+impl Shard {
+    fn notify(&self) {
+        if let Ok(_g) = self.wait.lock() {
+            self.wake.notify_all();
+        }
+    }
+    fn read_until(&self, deadline: Instant, check_ready: bool) -> Result<RwLockReadGuard<'_, State>> {
+        loop {
+            match self.state.try_read() {
+                Ok(g) => return Ok(g),
+                Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+                Err(TryLockError::WouldBlock) => {
+                    if check_ready && !self.ready.load(Ordering::Acquire) {
+                        return Err(unavailable());
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Error::Unavailable(DEADLINE));
+                    }
+                    let wait = self.wait.lock().map_err(|_| unavailable())?;
+                    if let Ok(g) = self.state.try_read() {
+                        return Ok(g);
+                    }
+                    if check_ready && !self.ready.load(Ordering::Acquire) {
+                        return Err(unavailable());
+                    }
+                    let _ = self.wake.wait_timeout(wait, left.min(Duration::from_millis(20)));
+                }
+            }
+        }
+    }
+    fn write_until(&self, deadline: Instant, check_ready: bool) -> Result<RwLockWriteGuard<'_, State>> {
+        loop {
+            match self.state.try_write() {
+                Ok(g) => return Ok(g),
+                Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
+                Err(TryLockError::WouldBlock) => {
+                    if check_ready && !self.ready.load(Ordering::Acquire) {
+                        return Err(unavailable());
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Error::Unavailable(DEADLINE));
+                    }
+                    let wait = self.wait.lock().map_err(|_| unavailable())?;
+                    if let Ok(g) = self.state.try_write() {
+                        return Ok(g);
+                    }
+                    if check_ready && !self.ready.load(Ordering::Acquire) {
+                        return Err(unavailable());
+                    }
+                    let _ = self.wake.wait_timeout(wait, left.min(Duration::from_millis(20)));
+                }
+            }
+        }
+    }
 }
 pub struct Projection {
     store: Arc<Store>,
@@ -170,12 +271,21 @@ pub struct SnapshotTiming {
     pub behind: bool,
 }
 /// Single-use Cold query from the same pinned authority cut as owned Hot hits.
-/// The guard is released before the owned result reaches hydration/scoring.
+/// Uses a shared read guard so concurrent explicit/deep recalls do not serialize on Cold.
 pub struct ColdQuery<'a> {
-    guard: Option<MutexGuard<'a, State>>,
+    guard: Option<RwLockReadGuard<'a, State>>,
+    shard: Option<&'a Shard>,
     deadline: Instant,
     /// Set when the query itself fails, so the snapshot attributes the error to Cold.
     failed: Arc<AtomicBool>,
+}
+impl Drop for ColdQuery<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Some(shard) = self.shard {
+            shard.notify();
+        }
+    }
 }
 impl ColdQuery<'_> {
     pub fn search(
@@ -209,18 +319,6 @@ fn check(deadline: Option<Instant>) -> Result<()> {
         Ok(())
     }
 }
-fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Result<MutexGuard<'_, T>> {
-    loop {
-        match mutex.try_lock() {
-            Ok(g) => return Ok(g),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(unavailable()),
-            Err(_) => {
-                check(Some(deadline))?;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
-}
 /// OD2: a foreground sync refused only for lag is accepted as "search as last synchronized"
 /// when the caller allows it (nothing was mutated before the refusal).
 fn behind(synced: Result<()>, allowed: bool, timing: &mut SnapshotTiming) -> Result<()> {
@@ -230,25 +328,6 @@ fn behind(synced: Result<()>, allowed: bool, timing: &mut SnapshotTiming) -> Res
             Ok(())
         }
         other => other,
-    }
-}
-fn lock_ready_until(shard: &Shard, deadline: Instant) -> Result<MutexGuard<'_, State>> {
-    loop {
-        match shard.state.try_lock() {
-            // A free loaded cache may validate/catch up on its first foreground
-            // read before background readiness is set; preserve that contract.
-            Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(unavailable()),
-            Err(_) => {
-                // Rebuild owns State while publishing no usable Cold view. Do
-                // not wait its entire build/request deadline before reporting it.
-                if !shard.ready.load(Ordering::Acquire) {
-                    return Err(unavailable());
-                }
-                check(Some(deadline))?;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
     }
 }
 fn load_checkpoint(path: &Path) -> Result<Option<Checkpoint>> {
@@ -284,10 +363,12 @@ fn shard(path: PathBuf) -> Result<Shard> {
     };
     Ok(Shard {
         maintenance: Mutex::new(()),
-        state: Mutex::new(State {
+        state: RwLock::new(State {
             shard: loaded,
             checkpoint,
         }),
+        wait: Mutex::new(()),
+        wake: Condvar::new(),
         ready: AtomicBool::new(false),
         path,
     })
@@ -431,7 +512,7 @@ fn indices(shard: &EdgeShard) -> Result<()> {
     Ok(())
 }
 fn optimize(shard: &EdgeShard) -> Result<()> {
-    if edge(shard.optimize_with_budget(ResourceBudget::new(1, 1)))? {
+    if edge(shard.optimize_with_budget(ResourceBudget::new(index_threads(), 1)))? {
         edge(shard.flush())?;
     }
     Ok(())
@@ -563,6 +644,33 @@ impl Projection {
                 }
             })
     }
+    fn caught_up(&self, tx: &ReadTxn<'_>, tier: Tier, state: &State) -> Result<bool> {
+        if state.shard.is_none() {
+            return Ok(false);
+        }
+        let Some(checkpoint) = state.checkpoint.as_ref() else {
+            return Ok(false);
+        };
+        if !self.valid(tx, tier, checkpoint)? {
+            return Ok(false);
+        }
+        let cut = tx.fence(tier)?;
+        if checkpoint.cursor != cut || checkpoint.pending.is_some() {
+            return Ok(false);
+        }
+        let acknowledged = tx.sql().query_row(
+            "SELECT id,nonce,generation FROM projection_ack WHERE tier=?",
+            [tier.as_str()],
+            |r| {
+                Ok(EventFence {
+                    id: r.get(0)?,
+                    nonce: r.get(1)?,
+                    generation: r.get(2)?,
+                })
+            },
+        )?;
+        Ok(acknowledged == cut)
+    }
     fn sync(
         &self,
         tx: &ReadTxn<'_>,
@@ -671,11 +779,14 @@ impl Projection {
         let shard = self.tier(tier);
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
         let (result, native) = {
-            let mut state = shard.state.lock().map_err(|_| unavailable())?;
+            let mut state = shard.state.write().map_err(|_| unavailable())?;
             let result = self
                 .store
                 .read(|tx| self.sync(tx, tier, &mut state, &shard.path, None, false, true));
-            (result, state.shard.clone())
+            let native = state.shard.clone();
+            drop(state);
+            shard.notify();
+            (result, native)
         };
         // Same-tier foreground reads/updates may use the native Arc during vendor
         // optimization. No SQL snapshot or State guard survives this boundary.
@@ -694,8 +805,9 @@ impl Projection {
     pub fn rebuild(&self, tier: Tier, stop: &AtomicBool) -> Result<()> {
         let target = self.tier(tier);
         let _maintenance = target.maintenance.lock().map_err(|_| unavailable())?;
-        let mut state = target.state.lock().map_err(|_| unavailable())?;
+        let mut state = target.state.write().map_err(|_| unavailable())?;
         target.ready.store(false, Ordering::Release);
+        target.notify();
         let staging = target.path.with_file_name(format!(
             "{}.building-{}",
             tier.as_str(),
@@ -706,7 +818,7 @@ impl Projection {
             let (source, fence) = self
                 .store
                 .read(|tx| Ok((tx.source_cut().clone(), tx.fence(tier)?)))?;
-            let shard = Arc::new(edge(EdgeShard::new(&staging.join("edge"), config()))?);
+            let shard = Arc::new(edge(EdgeShard::new(&staging.join("edge"), config_for(tier)))?);
             indices(&shard)?;
             let mut checkpoint = Checkpoint {
                 format: PROJECTION_FORMAT,
@@ -791,6 +903,8 @@ impl Projection {
         if result.is_err() && staging.exists() {
             std::fs::remove_dir_all(&staging)?;
         }
+        drop(state);
+        target.notify();
         result
     }
     fn sync_snapshot(
@@ -845,9 +959,10 @@ impl Projection {
     ) -> Result<T> {
         check(Some(deadline))?;
         // Preserve cold->hot order; waiting for a Cold build never holds Hot.
+        // Fast path acquires shared read guards so concurrent recall requests search in parallel.
         let at = Instant::now();
         let cold_guard = cold
-            .then(|| lock_ready_until(&self.cold, deadline))
+            .then(|| self.cold.read_until(deadline, true))
             .transpose();
         timing.cold_lock = at.elapsed();
         if cold_guard.is_err() {
@@ -855,7 +970,7 @@ impl Projection {
         }
         let mut cold_guard = cold_guard?;
         let at = Instant::now();
-        let hot_guard = lock_until(&self.hot.state, deadline);
+        let hot_guard = self.hot.read_until(deadline, false);
         timing.hot_lock = at.elapsed();
         if hot_guard.is_err() {
             timing.failed_tier = Some(Tier::Hot);
@@ -868,24 +983,92 @@ impl Projection {
         // SQL inside the cut is interrupted at the request deadline as well.
         self.store.read_until(deadline, |tx| {
             timing.open = at.elapsed();
-            if let Some(state) = cold_guard.as_mut() {
-                let (at, before) = (Instant::now(), cursor(state));
-                let synced = behind(self.sync_snapshot(tx, Tier::Cold, state, deadline), behind_ok, timing);
-                timing.cold_sync = at.elapsed();
-                timing.caught_up |= cursor(state) != before;
-                if synced.is_err() {
-                    timing.failed_tier = Some(Tier::Cold);
+            if let Some(state) = cold_guard.as_ref() {
+                let at = Instant::now();
+                if !self.caught_up(tx, Tier::Cold, state)? {
+                    // Drop hot before cold to preserve cold->hot lock ordering on write upgrade.
+                    drop(hot_guard);
+                    self.hot.notify();
+                    drop(cold_guard);
+                    self.cold.notify();
+                    let mut cold_w = match self.cold.write_until(deadline, true) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            timing.failed_tier = Some(Tier::Cold);
+                            return Err(e);
+                        }
+                    };
+                    let before = cursor(&cold_w);
+                    let synced = behind(
+                        self.sync_snapshot(tx, Tier::Cold, &mut cold_w, deadline),
+                        behind_ok,
+                        timing,
+                    );
+                    timing.cold_sync = at.elapsed();
+                    timing.caught_up |= cursor(&cold_w) != before;
+                    drop(cold_w);
+                    self.cold.notify();
+                    if synced.is_err() {
+                        timing.failed_tier = Some(Tier::Cold);
+                    }
+                    synced?;
+                    cold_guard = Some(match self.cold.read_until(deadline, true) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            timing.failed_tier = Some(Tier::Cold);
+                            return Err(e);
+                        }
+                    });
+                    hot_guard = match self.hot.read_until(deadline, false) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            timing.failed_tier = Some(Tier::Hot);
+                            return Err(e);
+                        }
+                    };
+                } else {
+                    self.cold.ready.store(true, Ordering::Release);
+                    timing.cold_sync = at.elapsed();
                 }
-                synced?;
             }
-            let (at, before) = (Instant::now(), cursor(&hot_guard));
-            let synced = behind(self.sync_snapshot(tx, Tier::Hot, &mut hot_guard, deadline), behind_ok, timing);
-            timing.hot_sync = at.elapsed();
-            timing.caught_up |= cursor(&hot_guard) != before;
-            if synced.is_err() {
-                timing.failed_tier = Some(Tier::Hot);
+            {
+                let at = Instant::now();
+                if !self.caught_up(tx, Tier::Hot, &hot_guard)? {
+                    drop(hot_guard);
+                    self.hot.notify();
+                    let mut hot_w = match self.hot.write_until(deadline, false) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            timing.failed_tier = Some(Tier::Hot);
+                            return Err(e);
+                        }
+                    };
+                    let before = cursor(&hot_w);
+                    let synced = behind(
+                        self.sync_snapshot(tx, Tier::Hot, &mut hot_w, deadline),
+                        behind_ok,
+                        timing,
+                    );
+                    timing.hot_sync = at.elapsed();
+                    timing.caught_up |= cursor(&hot_w) != before;
+                    drop(hot_w);
+                    self.hot.notify();
+                    if synced.is_err() {
+                        timing.failed_tier = Some(Tier::Hot);
+                    }
+                    synced?;
+                    hot_guard = match self.hot.read_until(deadline, false) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            timing.failed_tier = Some(Tier::Hot);
+                            return Err(e);
+                        }
+                    };
+                } else {
+                    self.hot.ready.store(true, Ordering::Release);
+                    timing.hot_sync = at.elapsed();
+                }
             }
-            synced?;
             let owned_hot = {
                 let hot_view = SearchView {
                     hot: hot_guard.shard.as_deref(),
@@ -896,12 +1079,14 @@ impl Projection {
             };
             // The borrowed view is gone; no Hot handle escapes in the owned hits.
             drop(hot_guard);
+            self.hot.notify();
             let cold_failed = Arc::new(AtomicBool::new(false));
             let value = finish(
                 tx,
                 owned_hot,
                 ColdQuery {
                     guard: cold_guard,
+                    shard: cold.then_some(&self.cold),
                     deadline,
                     failed: cold_failed.clone(),
                 },
@@ -935,21 +1120,49 @@ impl Projection {
         check(Some(deadline))?;
         // Fixed cold->hot ordering. A cold build never monopolizes the hot lock.
         let mut cold_guard = if cold {
-            Some(lock_ready_until(&self.cold, deadline)?)
+            Some(self.cold.read_until(deadline, true)?)
         } else {
             None
         };
         let mut hot_guard = if hot {
-            Some(lock_until(&self.hot.state, deadline)?)
+            Some(self.hot.read_until(deadline, false)?)
         } else {
             None
         };
-        self.store.read_until(deadline, |tx| {
-            if let Some(state) = cold_guard.as_mut() {
-                self.sync_snapshot(tx, Tier::Cold, state, deadline)?;
+        let result = self.store.read_until(deadline, |tx| {
+            if let Some(state) = cold_guard.as_ref() {
+                if !self.caught_up(tx, Tier::Cold, state)? {
+                    if hot_guard.take().is_some() {
+                        self.hot.notify();
+                    }
+                    cold_guard.take();
+                    self.cold.notify();
+                    let mut cold_w = self.cold.write_until(deadline, true)?;
+                    let synced = self.sync_snapshot(tx, Tier::Cold, &mut cold_w, deadline);
+                    drop(cold_w);
+                    self.cold.notify();
+                    synced?;
+                    cold_guard = Some(self.cold.read_until(deadline, true)?);
+                    if hot {
+                        hot_guard = Some(self.hot.read_until(deadline, false)?);
+                    }
+                } else {
+                    self.cold.ready.store(true, Ordering::Release);
+                }
             }
-            if let Some(state) = hot_guard.as_mut() {
-                self.sync_snapshot(tx, Tier::Hot, state, deadline)?;
+            if let Some(state) = hot_guard.as_ref() {
+                if !self.caught_up(tx, Tier::Hot, state)? {
+                    hot_guard.take();
+                    self.hot.notify();
+                    let mut hot_w = self.hot.write_until(deadline, false)?;
+                    let synced = self.sync_snapshot(tx, Tier::Hot, &mut hot_w, deadline);
+                    drop(hot_w);
+                    self.hot.notify();
+                    synced?;
+                    hot_guard = Some(self.hot.read_until(deadline, false)?);
+                } else {
+                    self.hot.ready.store(true, Ordering::Release);
+                }
             }
             let view = SearchView {
                 hot: hot_guard.as_ref().and_then(|s| s.shard.as_deref()),
@@ -959,7 +1172,14 @@ impl Projection {
             let value = apply(tx, &view)?;
             check(Some(deadline))?;
             Ok(value)
-        })
+        });
+        if hot_guard.take().is_some() {
+            self.hot.notify();
+        }
+        if cold_guard.take().is_some() {
+            self.cold.notify();
+        }
+        result
     }
 }
 impl Projection {
@@ -1027,8 +1247,12 @@ impl SearchView<'_> {
         let request = QueryRequestBuilder::new(limit)
             .filter(filter)
             .params(SearchParams {
-                hnsw_ef: Some(2048),
-                exact: true,
+                hnsw_ef: Some(hnsw_ef()),
+                exact: false,
+                acorn: Some(AcornSearchParams {
+                    enable: true,
+                    max_selectivity: Some(0.8.into()),
+                }),
                 ..Default::default()
             })
             .with_payload(true.into())
@@ -1115,7 +1339,7 @@ mod recovery_tests {
         })
     }
     fn accepted_but_unpublished(index: &Projection) {
-        let mut state = index.hot.state.lock().unwrap();
+        let mut state = index.hot.state.write().unwrap();
         index
             .store
             .read(|tx| {
@@ -1185,7 +1409,7 @@ mod recovery_tests {
         index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
         add(&store, "new", 2, 0.9);
         {
-            let mut state = index.hot.state.lock().unwrap();
+            let mut state = index.hot.state.write().unwrap();
             store
                 .read(|tx| {
                     assert!(index.sync(
@@ -1243,12 +1467,15 @@ mod recovery_tests {
         persist(&index.hot.path, &legacy).unwrap();
         drop(index);
         let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
-        assert!(index.hot.state.lock().unwrap().shard.is_none());
+        assert!(index.hot.state.read().unwrap().shard.is_none());
         assert!(!index.ready(Tier::Hot));
         assert!(top(&index).is_err(), "legacy cache was falsely ready");
         index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
         assert_eq!(top(&index).unwrap(), "old");
-        assert_eq!(load_checkpoint(&index.hot.path).unwrap().unwrap().format, 3);
+        assert_eq!(
+            load_checkpoint(&index.hot.path).unwrap().unwrap().format,
+            PROJECTION_FORMAT
+        );
         let after = store
             .read(|tx| {
                 Ok((
@@ -1275,7 +1502,7 @@ mod recovery_tests {
         let (_dir, store, index) = fixture();
         add(&store, "old", 1, 0.7);
         index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
-        let native = index.hot.state.lock().unwrap().shard.clone().unwrap();
+        let native = index.hot.state.read().unwrap().shard.clone().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let background = {
@@ -1291,7 +1518,7 @@ mod recovery_tests {
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(index.hot.maintenance.try_lock().is_err());
         assert!(
-            index.hot.state.try_lock().is_ok(),
+            index.hot.state.try_write().is_ok(),
             "State held during native maintenance"
         );
         assert!(
@@ -1322,14 +1549,14 @@ mod recovery_tests {
             "rebuild reused path during old-Arc maintenance"
         );
         assert!(Arc::ptr_eq(
-            index.hot.state.lock().unwrap().shard.as_ref().unwrap(),
+            index.hot.state.read().unwrap().shard.as_ref().unwrap(),
             &native
         ));
         release_tx.send(()).unwrap();
         assert!(background.join().unwrap().unwrap());
         rebuilding.join().unwrap().unwrap();
         assert!(!Arc::ptr_eq(
-            index.hot.state.lock().unwrap().shard.as_ref().unwrap(),
+            index.hot.state.read().unwrap().shard.as_ref().unwrap(),
             &native
         ));
         assert_eq!(top(&index).unwrap(), "new");
@@ -1424,7 +1651,7 @@ mod recovery_tests {
         }
         // Pause the exact Cold rebuild ownership boundary; no Hot lock is held.
         let maintenance = index.cold.maintenance.lock().unwrap();
-        let cold = index.cold.state.lock().unwrap();
+        let cold = index.cold.state.write().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
         let callbacks = Arc::new(AtomicBool::new(false));

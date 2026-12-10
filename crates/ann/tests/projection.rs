@@ -218,17 +218,16 @@ fn exact_filtered_updates_flush_and_reopen_without_building_hnsw() {
         assert!(vector.quantization_config.is_none());
         if !state.config.is_appendable() {
             cold_segments += 1;
-            assert_eq!(actual["storage_type"], "Mmap");
+            assert_eq!(actual["storage_type"], "InRamMmap");
             assert_eq!(actual["index"]["type"], "hnsw");
-            assert_eq!(actual["index"]["options"]["m"], 0);
+            assert_eq!(actual["index"]["options"]["m"], 16);
             assert_eq!(actual["index"]["options"]["payload_m"], 0);
             let graph: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(path.join("vector_index/hnsw_config.json")).unwrap(),
             )
             .unwrap();
-            for key in ["m", "m0", "payload_m", "payload_m0"] {
-                assert_eq!(graph[key], 0, "built graph parameter {key}");
-            }
+            assert_eq!(graph["m"], 16, "built graph parameter m");
+            assert_eq!(graph["payload_m"], 0, "built graph parameter payload_m");
         }
     }
     assert_eq!(live_segments, info.segments_count);

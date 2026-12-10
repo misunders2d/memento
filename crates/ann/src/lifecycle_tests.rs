@@ -78,7 +78,23 @@ fn point(id: u64, updated: bool) -> PointStructPersisted {
     };
     let mut vector = vec![0.; 768];
     vector[0] = cosine;
-    vector[1] = (1. - cosine * cosine).sqrt();
+    // Spread the orthogonal norm across multiple dimensions so the synthetic points
+    // do not collapse onto a 1D arc where HNSW diversity pruning reduces degree to 2.
+    let rem = (1. - cosine * cosine).sqrt();
+    let mut state = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let mut norm_sq = 0.0f32;
+    for slot in &mut vector[1..17] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let val = ((state >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+        *slot = val;
+        norm_sq += val * val;
+    }
+    let scale = rem / norm_sq.sqrt();
+    for slot in &mut vector[1..17] {
+        *slot *= scale;
+    }
     let payload = json!({"target":format!("fixture-{id}"),"version":if updated {2}else{1},
         "kind":if id%8==3 {"candidate"}else{"node"},"type":"knowledge",
         "current":id%8!=0 && !(updated && id==POINTS-2),
@@ -220,16 +236,15 @@ fn storage_evidence(path: &Path, shard: &EdgeShard, candidate: bool) -> usize {
                 "actual Cold single-file conversion missing"
             );
             assert_eq!(value["index"]["type"], "hnsw");
-            assert_eq!(value["index"]["options"]["m"], 0);
+            assert_eq!(value["index"]["options"]["m"], 16);
             assert_eq!(value["index"]["options"]["payload_m"], 0);
             // Read the built index's persisted graph parameters, not just requested config.
             let graph: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(path.join("vector_index/hnsw_config.json")).unwrap(),
             )
             .unwrap();
-            for field in ["m", "m0", "payload_m", "payload_m0"] {
-                assert_eq!(graph[field], 0, "graph condition {field}");
-            }
+            assert_eq!(graph["m"], 16, "graph condition m");
+            assert_eq!(graph["payload_m"], 0, "graph condition payload_m");
             let actual = serde_json::to_value(&fields).unwrap();
             // Pinned vendor Bool uses RoaringFlags<MmapFile> but ignores requested
             // Cold placement: persisted Heap layout resolves to Pinned. Assert that
@@ -275,7 +290,7 @@ fn exact_m0_vendor_cold_conversion_preserves_filtered_updates_and_reopen() {
     let control_path = dir.path().join("control");
     let candidate_path = dir.path().join("candidate");
     let control = EdgeShard::new(&control_path, legacy_config()).unwrap();
-    let candidate_config = config();
+    let candidate_config = config_for(Tier::Cold);
     let optimizers = candidate_config.optimizers.as_ref().unwrap();
     assert_eq!(optimizers.indexing_threshold, Some(10_000));
     assert_eq!(optimizers.max_segment_size, Some(256_000));
