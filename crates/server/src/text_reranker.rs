@@ -9,7 +9,7 @@ use ort::{
 };
 use std::{
     path::Path,
-    sync::{Mutex, TryLockError, atomic::AtomicBool},
+    sync::{Condvar, Mutex, TryLockError, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use tokenizers::{
@@ -95,20 +95,57 @@ fn validate(query: &str, documents: &[&str], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
-fn logits(shape: &[i64], values: &[f32]) -> Result<f32> {
-    if shape != [1, 1] || values.len() != 1 || !values[0].is_finite() {
+fn batch_logits(shape: &[i64], values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+    if shape != [batch_size as i64, 1]
+        || values.len() != batch_size
+        || values.iter().any(|v| !v.is_finite())
+    {
         Err(unavailable())
     } else {
         // Publisher config specifies Identity, not sigmoid/probability.
-        Ok(values[0])
+        Ok(values.to_vec())
     }
+}
+
+/// Groups tokenized passages into length-similar micro-batches so short passages
+/// are not inflated by an outlier long passage while still amortizing model weight
+/// reads across each batch. Returns batches of original document indices.
+fn partition_batches(lengths: &[usize]) -> Vec<Vec<usize>> {
+    if lengths.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| (lengths[i], i));
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current = Vec::new();
+    let mut min_len = 0usize;
+    for idx in order {
+        let len = lengths[idx];
+        if current.is_empty() {
+            min_len = len;
+            current.push(idx);
+        } else if len <= min_len.saturating_mul(2) || len.saturating_sub(min_len) <= 32 {
+            current.push(idx);
+        } else {
+            batches.push(std::mem::take(&mut current));
+            min_len = len;
+            current.push(idx);
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// One CPU session (1..=8 intra-op threads, default 1); scores serialize
 /// independently of EmbeddingGemma lanes.
 pub struct TextReranker {
     tokenizer: Tokenizer,
+    pad_token_id: i64,
     session: Mutex<Session>,
+    wait: Mutex<()>,
+    wake: Condvar,
 }
 impl TextReranker {
     /// Load only pinned local FP32 assets. Performs no network/authority access.
@@ -140,6 +177,8 @@ impl TextReranker {
         if tokenizer.get_post_processor().map(|p| p.added_tokens(true)) != Some(4) {
             return Err(unavailable());
         }
+        // XLM-RoBERTa / mmarco-mMiniLMv2 pad token is `<pad>` (id 1); attention_mask=0 masks pad positions.
+        let pad_token_id = i64::from(tokenizer.token_to_id("<pad>").unwrap_or(1));
         let session = Session::builder()
             .map_err(|_| unavailable())?
             .with_intra_threads(threads)
@@ -166,7 +205,10 @@ impl TextReranker {
         }
         Ok(Self {
             tokenizer,
+            pad_token_id,
             session: Mutex::new(session),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
         })
     }
 
@@ -186,44 +228,94 @@ impl TextReranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
+        // Tokenize outside the session lock so concurrent callers do not hold ORT idle.
+        let mut encoded = Vec::with_capacity(documents.len());
+        for document in documents {
+            check(deadline)?;
+            // Publisher Transformers example: unmodified query/document pair,
+            // add_special_tokens=true, longest_first truncation.
+            encoded.push(
+                self.tokenizer
+                    .encode((query, *document), true)
+                    .map_err(|_| unavailable())?,
+            );
+        }
+        check(deadline)?;
+        let lengths: Vec<usize> = encoded.iter().map(|e| e.len()).collect();
+        let batches = partition_batches(&lengths);
+
         let waiting = Instant::now();
-        let mut session = loop {
+        let session = loop {
             // Kept current so an expiry while waiting still reports the wait.
             *lock_wait = waiting.elapsed();
             check(deadline)?;
             match self.session.try_lock() {
                 Ok(session) => break session,
                 Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(1)),
-                ),
+                Err(TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        *lock_wait = waiting.elapsed();
+                        return check(deadline).map(|()| unreachable!());
+                    }
+                    let guard = self.wait.lock().map_err(|_| unavailable())?;
+                    if let Ok(session) = self.session.try_lock() {
+                        break session;
+                    }
+                    let _ = self
+                        .wake
+                        .wait_timeout(guard, left.min(Duration::from_millis(20)));
+                }
             }
         };
+        *lock_wait = waiting.elapsed();
+        struct SessionGuard<'a> {
+            session: Option<std::sync::MutexGuard<'a, Session>>,
+            wait: &'a Mutex<()>,
+            wake: &'a Condvar,
+        }
+        impl Drop for SessionGuard<'_> {
+            fn drop(&mut self) {
+                self.session.take();
+                if let Ok(_g) = self.wait.lock() {
+                    self.wake.notify_one();
+                }
+            }
+        }
+        let mut guard = SessionGuard {
+            session: Some(session),
+            wait: &self.wait,
+            wake: &self.wake,
+        };
+        let session = guard.session.as_mut().unwrap();
+
         let result = memento_embedding::run_until(Some(deadline), |options| {
-            let mut scores = Vec::with_capacity(documents.len());
-            for document in documents {
+            let mut scores = vec![0.0f32; documents.len()];
+            for batch in &batches {
                 check(deadline)?;
-                // Publisher Transformers example: unmodified query/document pair,
-                // add_special_tokens=true, longest_first truncation, batch size one.
-                let encoded = self
-                    .tokenizer
-                    .encode((query, *document), true)
-                    .map_err(|_| unavailable())?;
-                check(deadline)?;
-                let n = encoded.len();
-                let ids: Vec<i64> = encoded.get_ids().iter().map(|v| i64::from(*v)).collect();
-                let mask: Vec<i64> = encoded
-                    .get_attention_mask()
+                let b = batch.len();
+                let max_len = batch
                     .iter()
-                    .map(|v| i64::from(*v))
-                    .collect();
+                    .map(|&idx| encoded[idx].len())
+                    .max()
+                    .unwrap_or(0);
+                let mut ids = vec![self.pad_token_id; b * max_len];
+                let mut mask = vec![0i64; b * max_len];
+                for (row, &idx) in batch.iter().enumerate() {
+                    let item = &encoded[idx];
+                    let offset = row * max_len;
+                    for (col, &id) in item.get_ids().iter().enumerate() {
+                        ids[offset + col] = i64::from(id);
+                    }
+                    for (col, &m) in item.get_attention_mask().iter().enumerate() {
+                        mask[offset + col] = i64::from(m);
+                    }
+                }
                 let outputs = session
                     .run_with_options(
                         ort::inputs![
-                            "input_ids" => Tensor::from_array(([1, n], ids)).map_err(|_| unavailable())?,
-                            "attention_mask" => Tensor::from_array(([1, n], mask)).map_err(|_| unavailable())?
+                            "input_ids" => Tensor::from_array(([b, max_len], ids)).map_err(|_| unavailable())?,
+                            "attention_mask" => Tensor::from_array(([b, max_len], mask)).map_err(|_| unavailable())?
                         ],
                         options,
                     )
@@ -231,12 +323,16 @@ impl TextReranker {
                 let (shape, values) = outputs["logits"]
                     .try_extract_tensor::<f32>()
                     .map_err(|_| unavailable())?;
-                scores.push(logits(shape.as_ref(), values)?);
+                let out = batch_logits(shape.as_ref(), values, b)?;
+                for (&idx, logit) in batch.iter().zip(out) {
+                    scores[idx] = logit;
+                }
             }
             check(deadline)?;
             Ok(scores)
         })
         .map_err(|_| unavailable())?;
+        drop(guard);
         check(deadline)?;
         result
     }
@@ -256,12 +352,23 @@ mod tests {
     }
     #[test]
     fn preserves_identity_logits_and_rejects_wrong_shape_or_nonfinite_output() {
-        assert_eq!(logits(&[1, 1], &[-6.4651623]).unwrap(), -6.4651623);
-        assert_eq!(logits(&[1, 1], &[5.21]).unwrap(), 5.21);
-        assert!(logits(&[1], &[1.]).is_err());
-        assert!(logits(&[1, 1], &[f32::NAN]).is_err());
-        assert!(logits(&[1, 1], &[f32::INFINITY]).is_err());
-        assert!(logits(&[1, 1], &[]).is_err());
+        assert_eq!(batch_logits(&[1, 1], &[-6.4651623], 1).unwrap(), vec![-6.4651623]);
+        assert_eq!(batch_logits(&[2, 1], &[-6.4651623, 5.21], 2).unwrap(), vec![-6.4651623, 5.21]);
+        assert!(batch_logits(&[1], &[1.], 1).is_err());
+        assert!(batch_logits(&[2, 1], &[1.], 2).is_err());
+        assert!(batch_logits(&[1, 1], &[f32::NAN], 1).is_err());
+        assert!(batch_logits(&[1, 1], &[f32::INFINITY], 1).is_err());
+        assert!(batch_logits(&[1, 1], &[], 1).is_err());
+    }
+    #[test]
+    fn partitions_passages_into_length_similar_micro_batches() {
+        // Similar lengths stay in one batch; outlier long passage splits cleanly.
+        assert_eq!(partition_batches(&[40, 52, 48, 45]), vec![vec![0, 3, 2, 1]]);
+        assert_eq!(
+            partition_batches(&[30, 420, 45, 50, 390]),
+            vec![vec![0, 2, 3], vec![4, 1]]
+        );
+        assert!(partition_batches(&[]).is_empty());
     }
     #[test]
     fn incomplete_explicit_cache_fails_without_preparing_or_writing_assets() {

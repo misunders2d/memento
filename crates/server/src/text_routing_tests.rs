@@ -289,7 +289,7 @@ fn semantic_text_rejection_precedes_raw_fallback_without_changing_literal_or_sco
             })
             .unwrap();
         assert!(first.0.is_empty());
-        assert!(first.1);
+        assert_eq!(first.1, !automatic);
         let rows = f
             .projection
             .snapshot_until(true, true, deadline, |tx, view| {
@@ -297,11 +297,15 @@ fn semantic_text_rejection_precedes_raw_fallback_without_changing_literal_or_sco
             })
             .unwrap()
             .0;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], raw.chunk);
-        assert_eq!(rows[0]["episode_id"], raw.episode);
-        assert!((number(&rows[0], "cosine", 0.) - 0.9).abs() < 1e-6);
-        assert!(rows.iter().all(|r| r["id"] != curated));
+        if automatic {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], raw.chunk);
+            assert_eq!(rows[0]["episode_id"], raw.episode);
+            assert!((number(&rows[0], "cosine", 0.) - 0.9).abs() < 1e-6);
+            assert!(rows.iter().all(|r| r["id"] != curated));
+        }
         request.scope = Some("personal".into());
         let scoped = f
             .projection
