@@ -41,22 +41,37 @@ pub fn automatic_content(text: &str) -> bool {
         && !REL.is_match(text)
 }
 pub fn legacy_only(db: &Connection, id: &str, version: i64) -> Result<bool> {
-    let mut query = db.prepare(
-        "SELECT e.source,e.kind,e.text,e.metadata FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=? AND g.version=?",
+    // Fast-path: legacy_native_context only matches native:*:codex with kind in ('user','developer'),
+    // and for 'user' only when text begins with one of two fixed Codex instruction prefixes.
+    // Checking those prefixes in SQL avoids reading multi-KB episode text overflow pages or parsing
+    // metadata JSON for >99.9% of evidence rows.
+    let mut query = db.prepare_cached(
+        "SELECT e.source,e.kind,\
+        CASE WHEN e.kind='user' AND e.source LIKE 'native:%:codex' AND (\
+          substr(e.text,1,24)='# AGENTS.md instructions' OR \
+          substr(e.text,1,38)='<codex_internal_context source=\"goal\">'\
+        ) THEN e.text ELSE NULL END,\
+        CASE WHEN e.kind='user' AND e.source LIKE 'native:%:codex' AND (\
+          substr(e.text,1,24)='# AGENTS.md instructions' OR \
+          substr(e.text,1,38)='<codex_internal_context source=\"goal\">'\
+        ) THEN e.metadata ELSE NULL END \
+        FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=? AND g.version=?",
     )?;
-    let rows = query.query_map(params![id, version], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
+    let mut rows = query.query(params![id, version])?;
     let mut found = false;
-    for row in rows {
-        let (source, kind, text, metadata) = row?;
-        let metadata: Value = serde_json::from_str(&metadata)?;
-        if !legacy_native_context(&source, &kind, text.as_deref(), Some(&metadata)) {
+    while let Some(row) = rows.next()? {
+        let source = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+        let kind = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        let text = row.get_ref(2)?.as_str_or_null().map_err(rusqlite::Error::from)?;
+        let metadata_raw = row.get_ref(3)?.as_str_or_null().map_err(rusqlite::Error::from)?;
+        if kind != "developer" && text.is_none() {
+            return Ok(false);
+        }
+        let metadata: Option<Value> = match metadata_raw {
+            Some(raw) => Some(serde_json::from_str(raw)?),
+            None => None,
+        };
+        if !legacy_native_context(source, kind, text, metadata.as_ref()) {
             return Ok(false);
         }
         found = true;

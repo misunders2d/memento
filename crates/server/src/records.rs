@@ -1,7 +1,7 @@
 //! Snapshot-bound recall hydration. Source authority stays in original SQLite rows.
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, visible_sql};
 use memento_core::{CharSpan, Error, ReadTxn, Result, raw};
-use memento_domain::{behavior, loops};
+use memento_domain::{behavior_at, loops};
 use rusqlite::{Connection, Params, params, types::ValueRef};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +13,14 @@ pub const NODE_SUMMARY: &str = "n.id,n.version,n.type,substr(n.text,1,240) AS \
     node_id=n.id),1) AS decay,coalesce((SELECT archived FROM node_stats WHERE node_id=n.id),0) \
     AS archived,coalesce((SELECT access_count FROM node_stats WHERE node_id=n.id),0) AS \
     access_count,(SELECT last_cited_at FROM node_stats WHERE node_id=n.id) AS last_cited_at";
+pub const NODE_SUMMARY_STATS: &str = "n.id,n.version,n.type,substr(n.text,1,240) AS \
+    text,n.state,n.valid_from,n.valid_to,n.pinned,n.superseded_by,n.commit_id,n.scope,(SELECT \
+    c.recorded_at FROM node_versions v JOIN graph_commits c ON c.id=v.commit_id WHERE v.id=n.id \
+    ORDER BY v.version LIMIT 1) AS created_at,coalesce(ns.importance,0.5) AS importance,\
+    coalesce(ns.decay,1) AS decay,coalesce(ns.archived,0) AS archived,\
+    coalesce(ns.access_count,0) AS access_count,ns.last_cited_at AS last_cited_at";
 pub fn rows<P: Params>(db: &Connection, sql: &str, params: P) -> Result<Vec<Value>> {
-    let mut statement = db.prepare(sql)?;
+    let mut statement = db.prepare_cached(sql)?;
     let names = statement
         .column_names()
         .into_iter()
@@ -67,9 +73,10 @@ pub fn node(db: &Connection, id: &str, version: i64) -> Result<Option<Value>> {
     one(
         db,
         &format!(
-            "SELECT {NODE_SUMMARY} FROM node_versions n WHERE n.id=? AND n.version=? AND \
-            n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) \
-            AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {}",
+            "SELECT {NODE_SUMMARY_STATS} FROM node_versions n LEFT JOIN node_stats ns ON \
+            ns.node_id=n.id WHERE n.id=? AND n.version=? AND n.state='active' AND \
+            n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT \
+            EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {}",
             visible_sql("n.id")
         ),
         params![id, version],
@@ -80,13 +87,13 @@ pub fn candidate(db: &Connection, id: &str) -> Result<Option<Value>> {
         db,
         &format!(
             "SELECT c.id,c.type,substr(c.text,1,240) AS text,c.kind AS \
-        candidate_kind,c.src,c.dst,c.confidence,c.valid_from,c.valid_to,c.scope,coalesce((SELECT \
-        importance FROM node_stats WHERE node_id=c.id),0.5) AS importance,coalesce((SELECT decay \
-        FROM node_stats WHERE node_id=c.id),1) AS decay,coalesce((SELECT archived FROM node_stats \
-        WHERE node_id=c.id),0) AS archived,substr(c.why,1,240) AS why,r.episode_id,r.recorded_at AS \
+        candidate_kind,c.src,c.dst,c.confidence,c.valid_from,c.valid_to,c.scope,\
+        coalesce(ns.importance,0.5) AS importance,coalesce(ns.decay,1) AS decay,\
+        coalesce(ns.archived,0) AS archived,ns.last_cited_at AS last_cited_at,\
+        substr(c.why,1,240) AS why,r.episode_id,r.recorded_at AS \
         created_at,EXISTS(SELECT 1 FROM historical_parked_candidates h WHERE h.candidate_id=c.id \
         AND h.released_at IS NULL) AS historical FROM candidates c JOIN extraction_runs r ON \
-        r.id=c.run_id WHERE c.id=? AND {ACTIVE_CANDIDATE}"
+        r.id=c.run_id LEFT JOIN node_stats ns ON ns.node_id=c.id WHERE c.id=? AND {ACTIVE_CANDIDATE}"
         ),
         [id],
     )?;
@@ -103,14 +110,14 @@ pub fn segment(db: &Connection, id: &str) -> Result<Option<Value>> {
     one(
         db,
         &format!(
-            "SELECT {NODE_SUMMARY},s.id AS \
+            "SELECT {NODE_SUMMARY_STATS},s.id AS \
         segment_id,s.modality,s.start_s,s.end_s,s.page,s.char_start,s.char_end,substr(s.text,1,240) \
         AS match_text,'/blobs/'||s.source_sha256 AS source_text_url,'/blobs/'||f.sha256 AS \
         blob_url,'/blobs/'||s.artifact_sha256 AS artifact_url,f.sha256,f.filename,f.kind AS \
         media_kind FROM segments s JOIN media_files f ON f.node_id=s.node_id JOIN node_versions n \
-        ON n.id=s.node_id WHERE s.id=? AND n.state='active' AND n.version=(SELECT max(x.version) \
-        FROM node_versions x WHERE x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f \
-        WHERE f.target=n.id) AND {}",
+        ON n.id=s.node_id LEFT JOIN node_stats ns ON ns.node_id=n.id WHERE s.id=? AND \
+        n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
+        x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {}",
             visible_sql("n.id")
         ),
         [id],
@@ -149,7 +156,7 @@ pub fn candidate_details(db: &Connection, id: &str) -> Result<Value> {
 pub fn details(db: &Connection, id: &str, version: i64) -> Result<Value> {
     let change = one(
         db,
-        "SELECT c.recorded_at,substr(c.actor,1,128) AS actor,substr(c.why,1,240) AS why,(SELECT \
+        "SELECT n.type,c.recorded_at,substr(c.actor,1,128) AS actor,substr(c.why,1,240) AS why,(SELECT \
             count(*) FROM node_versions WHERE id=?1) AS change_count FROM node_versions n JOIN \
             graph_commits c ON c.id=n.commit_id WHERE n.id=?1 AND n.version=?2",
         params![id, version],
@@ -169,10 +176,12 @@ pub fn details(db: &Connection, id: &str, version: i64) -> Result<Value> {
         "last_change": {"recorded_at":change["recorded_at"],"actor":change["actor"],"why":change["why"]},
         "loop":loops::current(db,id)?
     });
-    if let Some(behavior) = behavior(db, id)? {
-        result["authority"] = behavior["authority"].clone();
-        result["behavior"] = behavior;
-        result["category"] = json!("behavioral_suggestion");
+    if change["type"] == "experience" {
+        if let Some(behavior) = behavior_at(db, id, version)? {
+            result["authority"] = behavior["authority"].clone();
+            result["behavior"] = behavior;
+            result["category"] = json!("behavioral_suggestion");
+        }
     }
     Ok(result)
 }

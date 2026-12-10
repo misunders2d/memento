@@ -57,21 +57,41 @@ fn connection_name_matches_inner(
     if aliases.is_none() {
         // Use the same token check before resolving the reviewed merge lineage. FTS token
         // boundaries differ from name tokens, so a MATCH filter could drop valid aliases.
+        // Use the in-memory name index's exact-token alias postings when ready to avoid a
+        // full alias_fts table scan on every cut; fall back to full scan while building/busy.
         let at = Instant::now();
         let read = (|| -> Result<ConnectionAliases> {
             let mut sources = Vec::new();
-            let mut spellings = db.prepare("SELECT id,text FROM alias_fts")?;
-            let mut spellings = spellings.query([])?;
-            while let Some(row) = spellings.next()? {
-                if overlaps(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?) {
-                    sources.push(row.get::<_, String>(0)?);
+            let until = Instant::now() + std::time::Duration::from_millis(250);
+            match crate::name_index::alias_candidates(db, &request, until)? {
+                Some(rowids) if rowids.is_empty() => return Ok(ConnectionAliases::new()),
+                Some(rowids) => {
+                    let ids_json = json!(rowids).to_string();
+                    let mut spellings = db.prepare_cached(
+                        "SELECT id,text FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))",
+                    )?;
+                    let mut spellings = spellings.query([ids_json])?;
+                    while let Some(row) = spellings.next()? {
+                        if overlaps(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?) {
+                            sources.push(row.get::<_, String>(0)?);
+                        }
+                    }
+                }
+                None => {
+                    let mut spellings = db.prepare_cached("SELECT id,text FROM alias_fts")?;
+                    let mut spellings = spellings.query([])?;
+                    while let Some(row) = spellings.next()? {
+                        if overlaps(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?) {
+                            sources.push(row.get::<_, String>(0)?);
+                        }
+                    }
                 }
             }
             if sources.is_empty() {
                 return Ok(ConnectionAliases::new());
             }
             let sources = json!(sources).to_string();
-            let mut lineage = db.prepare(
+            let mut lineage = db.prepare_cached(
                 "WITH RECURSIVE canonical(target,depth) AS (
                     SELECT target,0 FROM entity_merges
                     WHERE source IN (SELECT value FROM json_each(?1))

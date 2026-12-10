@@ -92,9 +92,28 @@ fn recall_population_ready(db: &Connection) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+const READER_POOL_MAX: usize = 8;
+
+fn reader_cache_kb() -> i64 {
+    std::env::var("MEMENTO_SQLITE_CACHE_KB")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|kb| kb.clamp(2_048, 524_288))
+        .unwrap_or(32_768)
+}
+
+fn reader_mmap_bytes() -> i64 {
+    std::env::var("MEMENTO_SQLITE_MMAP_MB")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|mb| mb.clamp(0, 4_096) * 1024 * 1024)
+        .unwrap_or(256 * 1024 * 1024)
+}
+
 pub struct Store {
     directory: PathBuf,
     writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
     pub(crate) raw_cursor: Mutex<i64>,
     _lease: File,
     permits: raw::FramePermits,
@@ -282,6 +301,7 @@ impl Store {
             blobs,
             directory,
             writer: Mutex::new(db),
+            readers: Mutex::new(Vec::new()),
             raw_cursor: Mutex::new(0),
             _lease: lease,
             permits,
@@ -316,11 +336,17 @@ impl Store {
     ) -> Result<T> {
         self.read_with(Some(deadline), apply)
     }
-    fn read_with<T>(
-        &self,
-        deadline: Option<std::time::Instant>,
-        apply: impl FnOnce(&ReadTxn<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub(crate) fn clear_readers(&self) {
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.clear();
+        }
+    }
+    fn open_reader(&self) -> Result<Connection> {
+        if let Ok(mut pool) = self.readers.lock() {
+            if let Some(db) = pool.pop() {
+                return Ok(db);
+            }
+        }
         let db = Connection::open_with_flags(
             self.directory.join("memory.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -329,9 +355,50 @@ impl Store {
         // Each lock wait lasts at most 2 s and never past the time left on this thread's
         // wait deadline, read at that wait (recheck2-B 7f), not once per connection.
         db.busy_handler(Some(busy_wait))?;
-        let outer = wait_deadline(deadline);
+        let cache_kb = reader_cache_kb();
+        let mmap_bytes = reader_mmap_bytes();
+        db.execute_batch(&format!(
+            "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-{cache_kb}; PRAGMA mmap_size={mmap_bytes};"
+        ))?;
+        Ok(db)
+    }
+    fn return_reader(&self, db: Connection) {
+        if !db.is_autocommit() {
+            return;
+        }
+        if let Ok(mut pool) = self.readers.lock() {
+            if pool.len() < READER_POOL_MAX {
+                pool.push(db);
+            }
+        }
+    }
+    fn read_with<T>(
+        &self,
+        deadline: Option<std::time::Instant>,
+        apply: impl FnOnce(&ReadTxn<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(Error::Unavailable(READ_DEADLINE));
+        }
+        struct RestoreDeadline(Option<std::time::Instant>);
+        impl Drop for RestoreDeadline {
+            fn drop(&mut self) {
+                wait_deadline(self.0);
+            }
+        }
+        let _restore = RestoreDeadline(wait_deadline(deadline));
+        let map_busy = |error: Error| match &error {
+            Error::Storage(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && deadline.is_some_and(|d| std::time::Instant::now() >= d) =>
+            {
+                Error::Unavailable(READ_DEADLINE)
+            }
+            _ => error,
+        };
+        let db = self.open_reader().map_err(map_busy)?;
         let result = Self::read_txn(&self.directory, &db, deadline, apply);
-        wait_deadline(outer);
+        self.return_reader(db);
         result
     }
     fn read_txn<T>(
@@ -340,7 +407,7 @@ impl Store {
         deadline: Option<std::time::Instant>,
         apply: impl FnOnce(&ReadTxn<'_>) -> Result<T>,
     ) -> Result<T> {
-        db.execute_batch("PRAGMA query_only=ON; BEGIN;")?;
+        db.execute_batch("BEGIN;")?;
         if let Some(deadline) = deadline {
             db.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
         }
@@ -361,7 +428,7 @@ impl Store {
             _ => error,
         };
         // The first actual SELECT pins this request's WAL cut.
-        let source = db
+        let source = match db
             .query_row(
                 "SELECT db_uuid,generation FROM runtime_state WHERE singleton=1",
                 [],
@@ -372,7 +439,15 @@ impl Store {
                     })
                 },
             )
-            .map_err(|e| interrupted(e.into()))?;
+            .map_err(|e| interrupted(e.into()))
+        {
+            Ok(source) => source,
+            Err(error) => {
+                db.progress_handler(0, None::<fn() -> bool>);
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        };
         let result = apply(&ReadTxn {
             sql: db,
             directory,

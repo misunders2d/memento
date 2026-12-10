@@ -14,8 +14,8 @@ use memento_domain::unicode::{collision_tokens, name_tokens};
 use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex},
-    time::Instant,
+    sync::{Arc, Condvar, LazyLock, Mutex, RwLock, TryLockError},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +57,45 @@ const BUILD_BUDGET_MS: u128 = 3_000;
 const BATCH: i64 = 8192;
 
 #[derive(Default, Debug, PartialEq)]
+struct TrieNode {
+    children: HashMap<String, TrieNode>,
+    rows: Vec<(Kind, i64)>,
+}
+
+impl TrieNode {
+    fn insert(&mut self, tokens: Vec<String>, row: (Kind, i64)) {
+        let mut node = self;
+        for token in tokens {
+            node = node.children.entry(token).or_default();
+        }
+        node.rows.push(row);
+    }
+    fn size(&self) -> (usize, usize) {
+        let mut rows = self.rows.len();
+        let mut bytes = 16 * self.rows.capacity();
+        for (token, child) in &self.children {
+            let (child_rows, child_bytes) = child.size();
+            rows += child_rows;
+            bytes += 64 + token.len() + child_bytes;
+        }
+        (rows, bytes)
+    }
+    #[cfg(test)]
+    fn collect_normalized(&self, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, Vec<(Kind, i64)>)>) {
+        if !self.rows.is_empty() {
+            let mut rows = self.rows.clone();
+            rows.sort();
+            out.push((prefix.clone(), rows));
+        }
+        for (token, child) in &self.children {
+            prefix.push(token.clone());
+            child.collect_normalized(prefix, out);
+            prefix.pop();
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
 pub struct NameIndex {
     // rowid watermarks per source.
     marks: [i64; 3],
@@ -64,11 +103,13 @@ pub struct NameIndex {
     // until the first read. Rows are only ever added under one typing: a cut on another typing
     // never advances this index (see `Ready::sync`).
     typing: Option<i64>,
-    // First token -> (whole token sequence -> source rows that spell it).
-    by_first: HashMap<String, HashMap<Vec<String>, Vec<(Kind, i64)>>>,
+    // Token prefix trie over exact name token sequences -> source rows that spell it.
+    root: TrieNode,
     // Collision token (see `collision_tokens`) -> source rows spelling it anywhere in the name,
     // gloss included. Collision evidence only; no lookup of a name reads it.
     by_token: HashMap<String, Vec<(Kind, i64)>>,
+    // Exact name tokens for alias_fts rows -> alias rowids (speeds up connection_name_matches).
+    alias_by_token: HashMap<String, Vec<i64>>,
     // Set while a build from scratch is incomplete; cleared and logged when it completes.
     building: Option<Instant>,
 }
@@ -111,13 +152,16 @@ impl NameIndex {
                         self.by_token.entry(token).or_default().push((*kind, rowid));
                     }
                     let tokens = name_tokens(&text);
-                    if let Some(first) = tokens.first().cloned() {
-                        self.by_first
-                            .entry(first)
-                            .or_default()
-                            .entry(tokens)
-                            .or_default()
-                            .push((*kind, rowid));
+                    if !tokens.is_empty() {
+                        if *kind == Kind::Alias {
+                            let mut unique = tokens.clone();
+                            unique.sort();
+                            unique.dedup();
+                            for token in unique {
+                                self.alias_by_token.entry(token).or_default().push(rowid);
+                            }
+                        }
+                        self.root.insert(tokens, (*kind, rowid));
                     }
                     self.marks[i] = rowid;
                 }
@@ -142,8 +186,7 @@ impl NameIndex {
     }
     /// Source rows whose whole name appears as a contiguous token window anywhere in
     /// `prompt`; no token cap, no ranking before containment.
-    /// The bound is checked every 1024 compared names and postings (one heavy first-token
-    /// bucket cannot run past it) and again before the final sort (recheck2-B #4).
+    /// Walks the token trie in O(prompt_len * matched_depth) instead of scanning first-token buckets.
     fn lookup(&self, prompt: &[String], until: Instant) -> Result<Vec<(Kind, i64)>> {
         let expired = || {
             (Instant::now() >= until)
@@ -151,23 +194,25 @@ impl NameIndex {
         };
         let mut found = HashSet::new();
         let mut work = 0usize;
-        for (start, token) in prompt.iter().enumerate() {
+        for start in 0..prompt.len() {
             if let Some(error) = expired() {
                 return Err(error);
             }
-            let Some(names) = self.by_first.get(token) else {
-                continue;
-            };
-            for (name, rows) in names {
-                work += 1 + rows.len();
+            let mut node = &self.root;
+            for token in &prompt[start..] {
+                let Some(next) = node.children.get(token) else {
+                    break;
+                };
+                node = next;
+                work += 1 + node.rows.len();
                 if work >= 1024 {
                     work = 0;
                     if let Some(error) = expired() {
                         return Err(error);
                     }
                 }
-                if prompt[start..].starts_with(name) {
-                    found.extend(rows.iter().copied());
+                if !node.rows.is_empty() {
+                    found.extend(node.rows.iter().copied());
                 }
             }
         }
@@ -177,6 +222,18 @@ impl NameIndex {
         let mut found = found.into_iter().collect::<Vec<_>>();
         found.sort();
         Ok(found)
+    }
+    /// Alias rowids carrying at least one exact name token from `tokens`.
+    fn alias_candidates_inner(&self, tokens: &HashSet<String>) -> Vec<i64> {
+        let mut rowids = Vec::new();
+        for token in tokens {
+            if let Some(list) = self.alias_by_token.get(token) {
+                rowids.extend(list.iter().copied());
+            }
+        }
+        rowids.sort_unstable();
+        rowids.dedup();
+        rowids
     }
     /// Source rows spelling `token` anywhere (collision tokens), at most `TOKEN_ROWS` of them;
     /// `None` when there are more. The copy stops one past the cap, so a wide posting list never
@@ -195,16 +252,12 @@ impl NameIndex {
     /// Indexed rows (R) and an estimate of the heap they hold: map entries, token
     /// strings and postings.
     fn size(&self) -> (usize, usize) {
-        let (mut rows, mut bytes) = (0, 0);
-        for (first, names) in &self.by_first {
-            bytes += 64 + first.len();
-            for (name, postings) in names {
-                rows += postings.len();
-                bytes += 80 + name.iter().map(|t| 24 + t.len()).sum::<usize>() + 16 * postings.capacity();
-            }
-        }
+        let (rows, mut bytes) = self.root.size();
         for (token, postings) in &self.by_token {
             bytes += 64 + token.len() + 16 * postings.capacity();
+        }
+        for (token, postings) in &self.alias_by_token {
+            bytes += 64 + token.len() + 8 * postings.capacity();
         }
         (rows, bytes)
     }
@@ -280,14 +333,98 @@ impl Ready {
         Ok(Some(&self.index))
     }
 }
-static INDEXES: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Default::default);
+struct DbSlot {
+    slot: RwLock<Slot>,
+    wait: Mutex<()>,
+    wake: Condvar,
+}
+
+impl DbSlot {
+    fn new(slot: Slot) -> Self {
+        Self {
+            slot: RwLock::new(slot),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+    fn try_read_until(&self, until: Instant) -> Result<Option<std::sync::RwLockReadGuard<'_, Slot>>> {
+        loop {
+            match self.slot.try_read() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(memento_core::Error::Unavailable("Name index requires recovery"));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    let wait = self
+                        .wait
+                        .lock()
+                        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?;
+                    // Re-check after locking `wait` so we never miss a wake notification.
+                    if let Ok(guard) = self.slot.try_read() {
+                        return Ok(Some(guard));
+                    }
+                    let _ = self.wake.wait_timeout(wait, left.min(Duration::from_millis(20)));
+                }
+            }
+        }
+    }
+    fn try_write_until(&self, until: Instant) -> Result<Option<std::sync::RwLockWriteGuard<'_, Slot>>> {
+        loop {
+            match self.slot.try_write() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(memento_core::Error::Unavailable("Name index requires recovery"));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    let wait = self
+                        .wait
+                        .lock()
+                        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?;
+                    if let Ok(guard) = self.slot.try_write() {
+                        return Ok(Some(guard));
+                    }
+                    let _ = self.wake.wait_timeout(wait, left.min(Duration::from_millis(20)));
+                }
+            }
+        }
+    }
+    fn notify(&self) {
+        if let Ok(_guard) = self.wait.lock() {
+            self.wake.notify_all();
+        }
+    }
+}
+
+static INDEXES: LazyLock<RwLock<HashMap<String, Arc<DbSlot>>>> = LazyLock::new(Default::default);
 fn uuid(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT db_uuid FROM runtime_state WHERE singleton=1", [], |r| r.get(0))?)
 }
-fn locked() -> Result<std::sync::MutexGuard<'static, HashMap<String, Slot>>> {
-    INDEXES
-        .lock()
-        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))
+fn get_slot(uuid: &str) -> Result<Option<Arc<DbSlot>>> {
+    Ok(INDEXES
+        .read()
+        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?
+        .get(uuid)
+        .cloned())
+}
+fn get_or_insert_slot(uuid: &str) -> Result<Arc<DbSlot>> {
+    if let Some(slot) = get_slot(uuid)? {
+        return Ok(slot);
+    }
+    let mut map = INDEXES
+        .write()
+        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?;
+    Ok(map
+        .entry(uuid.to_owned())
+        .or_insert_with(|| Arc::new(DbSlot::new(Slot::Building)))
+        .clone())
 }
 /// A request's view of the whole-prompt index. Only `Ready` proposes names; otherwise the
 /// caller keeps main's selection alone and reports reduced coverage.
@@ -327,52 +464,85 @@ pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Look
 pub fn token_rows(db: &Connection, token: &str, until: Instant) -> Result<Option<Vec<(Kind, i64)>>> {
     Ok(with_ready(db, until, |index| Ok(index.token_rows(token)))?.ok().flatten())
 }
+/// Candidate `alias_fts` rowids containing any exact name token from `tokens`; `None` when
+/// the index is not ready or busy (caller falls back to SQL scan).
+pub fn alias_candidates(
+    db: &Connection,
+    tokens: &HashSet<String>,
+    until: Instant,
+) -> Result<Option<Vec<i64>>> {
+    Ok(with_ready(db, until, |index| Ok(index.alias_candidates_inner(tokens)))?.ok())
+}
 // Runs `read` on this database's ready index after catching it up to the caller's cut;
 // `Err(Building | Busy)` when it cannot, never building one itself.
+// Uses a shared read lock whenever the index already covers this cut, falling back to an
+// exclusive write lock only when catch-up or typing replacement is needed.
 fn with_ready<T>(
     db: &Connection,
     until: Instant,
     read: impl FnOnce(&NameIndex) -> Result<T>,
 ) -> Result<std::result::Result<T, Lookup>> {
     let uuid = uuid(db)?;
-    let mut indexes = loop {
-        match INDEXES.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(memento_core::Error::Unavailable("Name index requires recovery"));
+    let Some(db_slot) = get_slot(&uuid)? else {
+        return Ok(Err(Lookup::Building));
+    };
+    // Fast path: shared read lock when index already covers the current cut.
+    {
+        let Some(guard) = db_slot.try_read_until(until)? else {
+            return Ok(Err(Lookup::Busy));
+        };
+        match &*guard {
+            Slot::Building => return Ok(Err(Lookup::Building)),
+            Slot::Ready(ready) => {
+                let typing: i64 =
+                    db.query_row("SELECT coalesce(max(rowid),0) FROM memory_types", [], |r| r.get(0))?;
+                let held = ready.index.typing.unwrap_or(0);
+                if typing <= held && ready.index.covers(db)? {
+                    let result = read(&ready.index)?;
+                    drop(guard);
+                    db_slot.notify();
+                    return Ok(Ok(result));
+                }
             }
-            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(Err(Lookup::Busy)),
         }
+    }
+    // Slow path: acquire exclusive lock to catch up or advance typing replacement.
+    let Some(mut guard) = db_slot.try_write_until(until)? else {
+        return Ok(Err(Lookup::Busy));
     };
-    let Some(Slot::Ready(ready)) = indexes.get_mut(&uuid) else {
-        return Ok(Err(Lookup::Building));
+    let result = match &mut *guard {
+        Slot::Building => Ok(Err(Lookup::Building)),
+        Slot::Ready(ready) => match ready.sync(db, until)? {
+            None => Ok(Err(Lookup::Building)),
+            Some(index) => Ok(Ok(read(index)?)),
+        },
     };
-    let Some(index) = ready.sync(db, until)? else {
-        return Ok(Err(Lookup::Building));
-    };
-    Ok(Ok(read(index)?))
+    drop(guard);
+    db_slot.notify();
+    result
 }
 /// Registers this database's index as building. Called synchronously at service start,
 /// before any request is served, so a request never finds an unregistered slot to build.
 pub fn register(store: &Store) -> Result<String> {
     let uuid = store.read(|tx| uuid(tx.sql()))?;
-    let mut indexes = locked()?;
-    if !matches!(indexes.get(&uuid), Some(Slot::Ready(_))) {
-        indexes.insert(uuid.clone(), Slot::Building);
-    }
+    let _ = get_or_insert_slot(&uuid)?;
     Ok(uuid)
 }
 // One full build on its own read; on success the slot becomes ready.
 fn build(store: &Store, uuid: &str) -> Result<()> {
     let mut index = NameIndex::default();
     store.read(|tx| index.catch_up(tx.sql(), None))?;
-    let mut indexes = locked()?;
-    if matches!(indexes.get(uuid), Some(Slot::Building)) {
-        indexes.insert(uuid.to_owned(), Slot::Ready(Box::new(Ready { index, next: None })));
+    let db_slot = get_or_insert_slot(uuid)?;
+    {
+        let mut guard = db_slot
+            .slot
+            .write()
+            .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?;
+        if matches!(&*guard, Slot::Building) {
+            *guard = Slot::Ready(Box::new(Ready { index, next: None }));
+        }
     }
+    db_slot.notify();
     Ok(())
 }
 /// Builds a registered database's index on its own thread and read; requests meanwhile
@@ -425,23 +595,23 @@ pub fn incremental(db: &Connection, index: &mut NameIndex) -> Result<()> {
 #[cfg(test)]
 pub fn state(db: &Connection) -> Result<(Option<i64>, Option<(Option<i64>, [i64; 3])>)> {
     let uuid = uuid(db)?;
-    let indexes = locked()?;
-    Ok(match indexes.get(&uuid) {
-        Some(Slot::Ready(ready)) => (ready.index.typing, ready.next.as_ref().map(|next| (next.typing, next.marks))),
-        _ => (None, None),
+    let Some(db_slot) = get_slot(&uuid)? else {
+        return Ok((None, None));
+    };
+    let guard = db_slot
+        .slot
+        .read()
+        .map_err(|_| memento_core::Error::Unavailable("Name index requires recovery"))?;
+    Ok(match &*guard {
+        Slot::Ready(ready) => (ready.index.typing, ready.next.as_ref().map(|next| (next.typing, next.marks))),
+        Slot::Building => (None, None),
     })
 }
 #[cfg(test)]
 pub fn normalized(index: &NameIndex) -> Vec<(Vec<String>, Vec<(Kind, i64)>)> {
-    let mut out = index
-        .by_first
-        .values()
-        .flat_map(|names| names.iter().map(|(name, rows)| {
-            let mut rows = rows.clone();
-            rows.sort();
-            (name.clone(), rows)
-        }))
-        .collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    index.root.collect_normalized(&mut prefix, &mut out);
     out.sort();
     out
 }
@@ -458,11 +628,13 @@ mod admission_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).unwrap();
         build_now(&store);
+        let db_uuid = store.read(|tx| uuid(tx.sql())).unwrap();
+        let db_slot = get_slot(&db_uuid).unwrap().unwrap();
         let prompt: Vec<String> = (0..5000).map(|i| format!("token{i}")).collect();
         let (held, release) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let _guard = INDEXES.lock().unwrap();
+                let _guard = db_slot.slot.write().unwrap();
                 held.wait();
                 release.wait();
             });
@@ -664,7 +836,7 @@ mod typing_tests {
         // Resumed to the end: nothing indexed, every span passed.
         store.read(|tx| index.catch_up(tx.sql(), None)).unwrap();
         assert_eq!(index.marks[0], store.read(|tx| Ok(tx.sql().query_row("SELECT max(rowid) FROM node_versions", [], |r| r.get::<_, i64>(0))?)).unwrap());
-        assert!(index.by_first.is_empty() && index.by_token.is_empty());
+        assert!(index.root.children.is_empty() && index.by_token.is_empty());
         // A stop between spans ends the read without an error; a later read resumes.
         let mut stopped = NameIndex::default();
         assert!(!store.read(|tx| stopped.catch_up(tx.sql(), Some(Instant::now()))).unwrap());

@@ -27,6 +27,7 @@ fn sizes(database: &Path) -> Result<Value> {
 impl Store {
     pub fn compact_with_helper(&self, executable: &Path) -> Result<Value> {
         self.with_writer_exclusive(|| {
+            self.clear_readers();
             let scratch = Scratch(self.data_dir().join(format!(
                 ".memento-compact-{}",
                 uuid::Uuid::new_v4().simple()

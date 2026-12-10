@@ -154,7 +154,7 @@ pub fn row_value(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(Value::Object(value))
 }
 pub fn rows<P: Params>(db: &Connection, sql: &str, parameters: P) -> Result<Vec<Value>> {
-    let mut statement = db.prepare(sql)?;
+    let mut statement = db.prepare_cached(sql)?;
     let values = statement
         .query_map(parameters, row_value)?
         .collect::<std::result::Result<Vec<_>, _>>()?;

@@ -724,13 +724,20 @@ pub fn behavior_at(db: &Connection, target: &str, version: i64) -> Result<Option
         .unwrap_or(1);
     let record = one(
         db,
-        "SELECT g.request,g.result FROM node_versions n JOIN graph_commits g ON g.id=n.commit_id \
+        "SELECT n.type,g.request,g.result FROM node_versions n JOIN graph_commits g ON g.id=n.commit_id \
         WHERE n.id=? AND n.version=?",
         params![target, version],
     )?;
     let Some(record) = record else {
         return Ok(None);
     };
+    if record["type"] != "experience" {
+        return Ok(None);
+    }
+    let request_raw = get_str(&record, "request")?;
+    if !request_raw.contains("\"consolidate\"") {
+        return Ok(None);
+    }
     // Version 1 comes from a remember (or a legacy replacement); later content
     // versions come from a same-ID supersede of exactly this version.
     let produced = |outcome: &Value, operation: &str| {
@@ -740,7 +747,7 @@ pub fn behavior_at(db: &Connection, target: &str, version: i64) -> Result<Option
             operation == "supersede" && outcome["id"] == target && outcome["version"] == version
         }
     };
-    let request = decode_json(get_str(&record, "request")?)?;
+    let request = decode_json(request_raw)?;
     let result = decode_json(get_str(&record, "result")?)?;
     let command = &request["command"];
     if command["op"] != "consolidate" {
