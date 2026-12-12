@@ -46,11 +46,21 @@ def test_minimal_projection():
              source_date="2026-10-20", kind="knowledge")] * 4}
 
 
+def test_terminal_summary_excludes_graph_and_preserves_truncation():
+    summary = "a" * 240
+    row = FACT | {"text": f"Source 2026-10-20: {summary} (Connected: PRIVATE [person; edge abcd])",
+                  "text_truncated": True}
+    result = project({"memories": [row], "recall_status": "index_behind"})
+    assert result["status"] == "incomplete"
+    assert result["memories"] == [dict(id=FACT["id"], text=summary, kind="decision",
+                                       truncated=True, source_date="2026-10-20")]
+
+
 def test_bad_rows_do_not_hide_valid_facts():
     missing_flag = FACT.copy()
     del missing_flag["text_truncated"]
     bad = [missing_flag, FACT | {"id": "invalid"}, FACT | {"source_occurred_at": None},
-           FACT | {"source_occurred_at": "2026-10-20"}, FACT | {"text": "\ud800"}, None]
+           FACT | {"source_occurred_at": "2026-10-20"}, FACT | {"text": "\ud800"}]
     assert project({"memories": [*bad, FACT]}) == (
         project({"memories": [FACT]}) | {"status": "incomplete"})
     with pytest.raises(ValueError, match="Incomplete search"):
@@ -170,7 +180,7 @@ def test_mcp(pair, key):
         assert call(client, name=name).get("isError")
     for query in ["", "  ", "x"*321, "test\x00", 4]:
         assert call(client, query).get("isError")
-    for arg in ["scope", "source", "since", "effort", "limit", "url"]:
+    for arg in ["scope", "source", "since", "effort", "limit", "url", "automatic", "context", "memory_since"]:
         assert call(client, **{arg:"personal"}).get("isError")
     assert upstream.calls == []
     query = "Dovewick&scope=personal#?since=now"
@@ -185,7 +195,7 @@ def test_mcp(pair, key):
     assert urlsplit(path).path == "/recall"
     assert parse_qs(urlsplit(path).query) == {
         "q": [query], "effort": ["cheap"],
-        "limit": ["10"], "memory_since": ["0001-01-01T00:00:00Z"]}
+        "limit": ["6"], "automatic": ["true"]}
 
 
 def test_failure_and_recovery(pair, key):

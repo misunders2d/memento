@@ -22,7 +22,7 @@ from fastmcp.server.auth import AccessToken, RemoteAuthProvider, TokenVerifier
 from pydantic import AnyHttpUrl, Field
 
 READ = "memento:read"
-LIMIT = 10
+LIMIT = 6
 MAX_BYTES = 256 * 1024
 INSTRUCTIONS = """For requests about prior decisions, facts, preferences or ongoing projects,
 including drafting and revision, recall the relevant subject before answering. Use a short
@@ -94,15 +94,21 @@ def project(body: dict) -> dict:
             continue
         try:
             source = datetime.fromisoformat(row["source_occurred_at"])
+            # Terminal recall frames the summary with a date and optional graph
+            # provenance. Strip both before checking the stored summary limit.
+            text = row["text"]
+            if not isinstance(text, str):
+                raise ValueError("Invalid summary")
+            text = text.removeprefix(f"Source {source.date().isoformat()}: ")
+            text = text.partition(" (Connected: ")[0]
             if (source.tzinfo is None or not re.fullmatch(r"[0-9a-f]{12}", row["id"])
-                    or not isinstance(row["text"], str) or not row["text"].strip()
-                    or len(row["text"]) > 240 or type(row["text_truncated"]) is not bool):
+                    or not text.strip() or len(text) > 240 or type(row["text_truncated"]) is not bool):
                 raise ValueError("Invalid fact")
-            row["text"].encode("utf-8")
+            text.encode("utf-8")
         except (KeyError, TypeError, ValueError, OverflowError):
             partial = True
             continue
-        results.append({"id": row["id"], "kind": row["type"], "text": row["text"],
+        results.append({"id": row["id"], "kind": row["type"], "text": text,
                         "truncated": row["text_truncated"], "source_date": source.date().isoformat()})
         if len(results) == 4:
             break
@@ -113,9 +119,8 @@ def project(body: dict) -> dict:
 
 
 async def search(port: int, query: str) -> dict:
-    # Period recall excludes raw fallback and bypasses duplicate-repair scheduling.
-    params = {"q": query, "limit": LIMIT, "effort": "cheap",
-              "memory_since": "0001-01-01T00:00:00Z"}
+    # Same full automatic pass as the terminal bridge, without conversation context.
+    params = {"q": query, "limit": LIMIT, "effort": "cheap", "automatic": "true"}
     async with asyncio.timeout(32), httpx.AsyncClient(
         trust_env=False, follow_redirects=False, timeout=31, headers={"Accept-Encoding": "identity"}
     ) as client:

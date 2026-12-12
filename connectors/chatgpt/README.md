@@ -8,7 +8,7 @@ changes are required. The gateway has no unauthenticated mode.
 ## What ChatGPT sees
 
 One tool, `recall(query)`, searches across personal, professional and mixed scopes.
-The query can contain up to 320 characters. A lookup asks for ten ranked results
+The query can contain up to 320 characters. A lookup asks for six ranked results
 and returns up to four confirmed, active knowledge or decision summaries, each
 with its ID, type, source date and truncation flag. Each summary is at most 240
 characters. Raw transcripts, quotes, candidates, files, relations, other tools
@@ -16,11 +16,11 @@ and write operations are unavailable. This does **not** redact sensitive facts
 inside summaries. A manipulated model can request an unrelated topic. Review
 tool calls and avoid sharing responses with untrusted apps.
 
-The gateway calls only loopback `GET /recall` with cheap effort and a fixed
-all-dates period. This uses the stored-memory path, which skips raw fallback
-and duplicate-repair scheduling. The period filter excludes undated records.
-Ranking can differ from terminal recall. Period searches can be expensive on
-large stores. One process permits one concurrent lookup and ten starts per
+The gateway calls only loopback `GET /recall` using the terminal bridge's
+automatic lookup with cheap effort. It sends the topic alone, without prior
+conversation context or a date filter. Memento may queue its normal duplicate
+checks. The gateway strips graph details from terminal summaries and excludes
+undated results. One process permits one concurrent lookup and ten starts per
 rolling minute. It stops waiting after 32 seconds and rejects responses above
 256 KiB. The gateway logs outcomes without queries or memory contents. Keep
 upstream URL logs and tunnel diagnostics private.
