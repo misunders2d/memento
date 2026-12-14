@@ -610,7 +610,7 @@ impl Retrieval {
             ("segment", Stage::SearchSegment),
         ] {
             let started = Instant::now();
-            curated.extend(view.search_within(
+            let hits = view.search_within(
                 Tier::Hot,
                 vector,
                 n,
@@ -619,8 +619,9 @@ impl Retrieval {
                 request.scope.as_deref(),
                 None,
                 points,
-            )?);
+            );
             timings.lap(stage, started);
+            curated.extend(hits?);
         }
         timings.count(Count::AnnHits, curated.len());
         let started = Instant::now();

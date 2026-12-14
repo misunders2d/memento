@@ -255,11 +255,12 @@ impl SessionSet {
         Ok(Session::builder()?
             .with_intra_threads(threads)?
             .with_inter_threads(1)?
+            // Variable-length inputs should not pin peak scratch space in every session.
             .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(true)
+                .with_arena_allocator(false)
                 .build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_memory_pattern(true)?
+            .with_memory_pattern(false)?
             .with_prepacking(prepack)?
             .with_config_entry(
                 "session.use_external_initializer_file_buffers_directly",

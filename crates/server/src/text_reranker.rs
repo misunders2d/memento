@@ -186,11 +186,11 @@ impl TextReranker {
             .map_err(|_| unavailable())?
             .with_inter_threads(1)
             .map_err(|_| unavailable())?
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(true).build()])
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
             .map_err(|_| unavailable())?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|_| unavailable())?
-            .with_memory_pattern(true)
+            .with_memory_pattern(false)
             .map_err(|_| unavailable())?
             .with_prepacking(prepack)
             .map_err(|_| unavailable())?

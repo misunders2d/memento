@@ -779,15 +779,22 @@ impl Projection {
         let shard = self.tier(tier);
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
         let (result, native) = {
-            let mut state = shard.state.write().map_err(|_| unavailable())?;
-            let result = self
-                .store
-                .read(|tx| self.sync(tx, tier, &mut state, &shard.path, None, false, true));
-            let native = state.shard.clone();
-            drop(state);
-            shard.notify();
-            (result, native)
+            // An idle poll must not queue a writer behind a long-running search.
+            let state = shard.state.read().map_err(|_| unavailable())?;
+            match self.store.read(|tx| self.caught_up(tx, tier, &state)) {
+                Ok(false) => {
+                    // A foreground sync can win the upgrade. Recheck on a fresh cut.
+                    drop(state);
+                    let mut state = shard.state.write().map_err(|_| unavailable())?;
+                    let result = self.store.read(|tx| {
+                        self.sync(tx, tier, &mut state, &shard.path, None, false, true)
+                    });
+                    (result, state.shard.clone())
+                }
+                result => (result, state.shard.clone()),
+            }
         };
+        shard.notify();
         // Same-tier foreground reads/updates may use the native Arc during vendor
         // optimization. No SQL snapshot or State guard survives this boundary.
         // The maintenance permit prevents rebuild from reusing its absolute path.
