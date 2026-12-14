@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
 const {chromium} = require('playwright-core');
+const explorerSource = require('node:fs').readFileSync(path.join(__dirname, '../src/memento/ui/explore.js'), 'utf8');
 
 test('memory browsing, delayed search, scope changes and spatial navigation', async t => {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium'});
@@ -92,6 +93,11 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
   const files = nodes.map((node,i) => ({...node,type:'media',label:String(i).padStart(64,'a')+'.png',at:'2026-11-03T08:30:00Z'}));
   await page.route('**/*', route => {
     const {pathname,searchParams:q} = new URL(route.request().url());
+    if (pathname === '/ui/static/explore.js') {
+      const body = explorerSource.replace('return {update, reset, zoom, setFlight, destroy};',
+        'window.mapProbe = () => ({hover, labels:labelHits.map(({i,x,y,w,h}) => [i,x,y,w,h])}); $&');
+      return route.fulfill({contentType:'text/javascript', body});
+    }
     if (pathname === '/ui/' || pathname.startsWith('/ui/static/')) {
       const file = pathname === '/ui/' ? 'index.html' : pathname.slice('/ui/static/'.length);
       return route.fulfill({path:path.join(__dirname,'../src/memento/ui',file)});
@@ -114,6 +120,15 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
   await page.waitForFunction(() => !!explorer && state.data.edges.length === 59);
   const canvas = page.locator('#canvas canvas');
   const frame = () => canvas.evaluate(c => c.toDataURL());
+  await page.waitForFunction(() => window.mapProbe?.().labels.length);
+  const labels = await page.evaluate(() => mapProbe().labels);
+  const [target,x,y,w,h] = labels[0];
+  const box = await canvas.boundingBox();
+  await page.mouse.move(box.x+x+w/2, box.y+y+h/2);
+  await page.waitForFunction(i => mapProbe().hover === i, target);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.mouse.move(box.x+x+w/2+1, box.y+y+h/2);
+  assert.deepEqual(await page.evaluate(() => mapProbe()), {hover:target, labels}, 'hover must keep hit targets fixed');
   await page.click('[data-flight=fly]');
   assert(await page.locator('#flight-hint').isVisible());
   assert(await canvas.evaluate(c => c === document.activeElement));
@@ -144,24 +159,40 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
   assert.deepEqual(errors, []);
 });
 
-test('a hub has stable neighbors throughout its volume', () => {
+function loadLayout() {
   // Exercise the actual layout without exposing private coordinates in the viewer API.
-  const source = require('node:fs').readFileSync(path.join(__dirname, '../src/memento/ui/explore.js'), 'utf8');
   const sandbox = {window:{}};
-  require('node:vm').runInNewContext(source.replace('window.createExplorer =', 'window.layout = layout; window.createExplorer ='), sandbox);
+  require('node:vm').runInNewContext(explorerSource.replace('window.createExplorer =', 'window.layout = layout; window.createExplorer ='), sandbox);
+  return sandbox.window.layout;
+}
+
+test('disconnected pairs occupy the interior of the 3D map', () => {
+  const nodes = Array.from({length:200}, (_, i) => ({id:'test'+i}));
+  const adj = nodes.map((_, i) => [i ^ 1]);
+  loadLayout()(nodes, nodes.map((_, i) => i), adj, new Map(), 1);
+  const center = [0,1,2].map(k => nodes.reduce((sum,n) => sum+n.to[k],0)/nodes.length);
+  const radii = nodes.map(n => Math.hypot(...n.to.map((x,k) => x-center[k])));
+  const radius = Math.max(...radii);
+  assert(Number.isFinite(radius) && radius > 0);
+  assert(radii.filter(r => r < radius/2).length >= 15);
+  assert(radii.filter(r => r < radius/3).length >= 5);
+});
+
+test('a hub has stable neighbors throughout its volume', () => {
+  const layout = loadLayout();
   for (const count of [30, 100, 200]) {
     const nodes = Array.from({length:count+1}, (_, i) => ({id:'test'+i}));
     const pairs = [], adj = nodes.map(() => []), memo = new Map();
     for (let i=1; i<=count; i++) {
       adj[0].push(i); adj[i].push(0); pairs.push(0,i);
     }
-    sandbox.window.layout(nodes, pairs, adj, memo, 1);
+    layout(nodes, pairs, adj, memo, 1);
     const coords = nodes.map(n => [...n.to]);
     const radii = coords.slice(1).map(p => Math.hypot(...p.map((x,k) => x-coords[0][k]))).sort((a,b) => a-b);
     assert(radii[Math.floor(count * 0.1)] < radii.at(-1) * 0.65, 'missing inner neighbors');
     assert(radii[Math.floor(count * 0.8)] > radii.at(-1) * 0.8, 'missing outer neighbors');
     assert(coords.some(p => p[2] > coords[0][2]) && coords.some(p => p[2] < coords[0][2]));
-    sandbox.window.layout(nodes, pairs, adj, memo, 1.6);
+    layout(nodes, pairs, adj, memo, 1.6);
     assert.deepEqual(nodes.map(n => [...n.to]), coords);
   }
 });

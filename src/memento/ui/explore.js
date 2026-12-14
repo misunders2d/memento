@@ -78,7 +78,7 @@
     }
   }
 
-  // Fruchterman-Reingold in 3D, seeded from ids. Known nodes stay pinned; new ones start beside a placed neighbour and relax.
+  // 3D force layout seeded from ids. Known nodes stay pinned; new ones start beside a placed neighbour and relax.
   // Better-connected nodes repel harder, so a hub keeps clear space around its neighbours.
   function layout(list, pairs, adj, memo, aspect) {
     const n = list.length, P = new Float64Array(n * 3), F = new Float64Array(n * 3), placed = new Uint8Array(n);
@@ -114,7 +114,10 @@
         const ix = i * 3;
         for (let j = i + 1; j < n; j++) {
           const jx = j * 3, dx = P[ix] - P[jx], dy = P[ix + 1] - P[jx + 1], dz = P[ix + 2] - P[jx + 2];
-          const f = K2 * mass[i] * mass[j] / Math.max(dx * dx + dy * dy + dz * dz, 0.01);
+          // In 3D the old 1/r force made disconnected groups repel each
+          // other all the way to the rim. Keep repulsion local (1/r³).
+          const ratio = K2 / Math.max(dx * dx + dy * dy + dz * dz, 0.01);
+          const f = ratio * ratio * mass[i] * mass[j];
           F[ix] += dx * f; F[ix + 1] += dy * f; F[ix + 2] += dz * f;
           F[jx] -= dx * f; F[jx + 1] -= dy * f; F[jx + 2] -= dz * f;
         }
@@ -128,9 +131,8 @@
       }
       for (let i = 0; i < n; i++) {
         const ix = i * 3;
-        // Gravity grows past the cloud's natural radius, so small separate clusters stay in view instead of drifting off.
-        const reach = (P[ix] * P[ix] + P[ix + 1] * P[ix + 1] + P[ix + 2] * P[ix + 2]) / (spread * spread);
-        for (let d = 0; d < 3; d++) F[ix + d] -= P[ix + d] * 0.04 * mass[i] * Math.max(1, reach);
+        // Linear gravity lets separate clusters settle throughout the interior.
+        for (let d = 0; d < 3; d++) F[ix + d] -= P[ix + d] * 0.04 * mass[i];
         if (placed[i] === 1) continue;
         const len = Math.hypot(F[ix], F[ix + 1], F[ix + 2]) || 1, step = Math.min(len, t) / len;
         for (let d = 0; d < 3; d++) P[ix + d] += F[ix + d] * step;
@@ -140,23 +142,6 @@
     if (!known) orient(P, n, aspect);
     list.forEach((node, i) => { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; memo.set(node.id, p); node.to = p; });
   }
-  // Memories without a link in view sit in a quiet belt around the linked cloud: present, clearly apart, never inside it.
-  // Each place comes from the memory's id (angle, ring, height), so it does not depend on which memories arrive with it;
-  // the belt has real depth and widens with the number of unlinked memories instead of crowding one flat ring.
-  function orbit(list, memo) {
-    const lone = list.filter(node => !node.adj.length && !memo.has(node.id)), linked = list.filter(node => node.adj.length);
-    if (!lone.length) return;
-    let ex = K, ey = K, ez = K, zc = 0;
-    for (const node of linked) zc += node.to[2] / linked.length;
-    for (const node of linked) { ex = Math.max(ex, Math.abs(node.to[0])); ey = Math.max(ey, Math.abs(node.to[1])); ez = Math.max(ez, Math.abs(node.to[2] - zc)); }
-    const rings = Math.max(1, Math.ceil((list.length - linked.length) * K * 1.6 / (Math.PI * (ex + ey + 2 * K))));
-    for (const node of lone) {
-      const rnd = seeded(hash(node.id) ^ 0x5bd1e995), a = rnd() * 2 * Math.PI, grow = 1.12 + 0.12 * rings * rnd();
-      node.to = [Math.cos(a) * (ex * grow + K), Math.sin(a) * (ey * grow + K), zc + (rnd() * 2 - 1) * (ez * 0.7 + K)];
-      memo.set(node.id, node.to);
-    }
-  }
-
   window.createExplorer = function createExplorer(container, options = {}) {
     const onSelect = options.onSelect || (() => {}), colorOf = options.color || (() => '#888888');
     const reduced = !!options.reducedMotion;
@@ -329,7 +314,7 @@
       const target = anchor.p;
       Object.assign(cam, eyeAt([cam.x, cam.y, cam.z], cam.d));
       moved();
-      hover = cursor = -1;
+      cancelHover(); cursor = -1;
       canvas.setAttribute('aria-label', 'Fly through memories. Drag to look, scroll or use WASD to move. Escape returns to orbit.');
       canvas.focus({preventScroll:true});
       options.onFlight?.(true);
@@ -344,7 +329,7 @@
     }
     function travel(right, up, forward) {
       camAnim = null;
-      hover = cursor = -1;
+      cancelHover(); cursor = -1;
       const delta = toWorld(right, up, -forward);
       cam.x += delta[0]; cam.y += delta[1]; cam.z += delta[2];
     }
@@ -420,10 +405,10 @@
         s.r = clamp(node.size * f / s.depth, 1.5, maxR);
         near = Math.min(near, s.depth); far = Math.max(far, s.depth);
       }
-      const span = Math.max(far - near, 1), lit = hover >= 0 ? hover : focus;
+      const span = Math.max(far - near, 1), lit = focus;
       const ring = lit >= 0 ? new Set(nodes[lit].adj).add(lit) : null;
-      // Hovering isolates a memory's neighbourhood strongly; the selected memory only softens the rest, so a path stays readable.
-      const dim = ring ? (hover >= 0 ? 0.35 : 0.18) : 0;
+      // Only selection changes the scene. Hover must never move its own hit target.
+      const dim = ring ? 0.18 : 0;
       for (const node of nodes) node.fog = node.s.ok ? (flat ? 0.25 : 0.6) * (node.s.depth - near) / span + (ring && !ring.has(node.i) ? dim : 0) : 1;
 
       // Links: a faint wide glow and a fine bright core, additive on midnight so crossings read as light, not mud.
@@ -440,7 +425,7 @@
       for (const pass of [0, 1]) {
         for (const edge of cool) {
           const A = nodes[edge.a], B = nodes[edge.b], a = A.s, b = B.s;
-          const near01 = 1 - clamp((A.fog + B.fog) / 2, 0, 1), dim = ring ? (hover >= 0 ? 0.35 : 0.6) : 1;
+          const near01 = 1 - clamp((A.fog + B.fog) / 2, 0, 1), dim = ring ? 0.6 : 1;
           const alpha = (t.dark ? (pass ? 0.16 + 0.5 * near01 : 0.05 + 0.08 * near01) : (pass ? 0.18 + 0.45 * near01 : 0.04 + 0.05 * near01)) * strength * dim;
           ctx.strokeStyle = rgba(t.link, alpha);
           ctx.lineWidth = pass ? 0.7 + 0.8 * near01 : 3 + 3 * near01;
@@ -465,7 +450,7 @@
       for (const edge of hot) arrow(nodes[edge.a].s, nodes[edge.b].s, 9);
 
       // Nodes back to front, shaded as spheres and fogged toward the background with depth.
-      // The focus, cursor and hovered node draw last so nothing nearer can hide the subject; hit testing uses the same order.
+      // Draw focus and keyboard cursor last. Hit testing uses the same order.
       const order = nodes.filter(node => node.s.ok).sort((a, b) => lift(a) - lift(b) || b.s.depth - a.s.depth);
       const shade = t.dark ? [4, 5, 18] : [30, 36, 60];
       for (const node of order) {
@@ -579,8 +564,8 @@
       };
       const counted = node => node.count !== undefined;
 
-      // The selected, hovered and keyboard-cursor memories first, as a plate with a coral (focus) or quiet border.
-      for (const i of new Set([focus, hover, cursor])) {
+      // Reserve the selected and keyboard-cursor labels first.
+      for (const i of new Set([focus, cursor])) {
         if (i < 0 || !nodes[i].s.ok) continue;
         const node = nodes[i], max = Math.min(W * 0.5, 520);
         const item = textLabel(node, F.focus, max, t.text, 'pill');
@@ -596,13 +581,13 @@
       for (const edge of hot.slice(0, 16)) {
         if (!edge.rel) continue;
         // Set 60% of the way out from the lit memory, so relation names fan out instead of piling up at its centre.
-        const litS = (hover >= 0 ? nodes[hover] : nodes[focus]).s, a = nodes[edge.a].s, b = nodes[edge.b].s;
+        const litS = nodes[focus].s, a = nodes[edge.a].s, b = nodes[edge.b].s;
         const far = a === litS ? b : a, text = clip(edge.rel, 28), w = width(text, F.rel) + 12, h = 18;
         const mx = litS.x + (far.x - litS.x) * 0.6, my = litS.y + (far.y - litS.y) * 0.6;
         place({kind: 'rel', i: -1, w, h, lines: [{text, font: F.rel, color: mix(t.coral, t.text, t.dark ? 0.3 : 0.15)}]},
           [[mx - w / 2, my - h / 2], [mx - w / 2, my - h - 4], [mx - w / 2, my + 4]], false);
       }
-      const taken = new Set([focus, hover, cursor]);
+      const taken = new Set([focus, cursor]);
       if (flat) {
         // Group captions: name over count, centred under the orb. The grid reserved room for them, so all are drawn.
         const maxW = Math.max(80, cellW - 14);
@@ -640,6 +625,13 @@
         if (hub) for (const k of [1, -1, 2, -2]) for (const [x, y] of spots.slice(0, 2)) spots.push([x, y + k * (item.h + 3)]);
         place(item, spots, false);
       }
+      // A pointer preview is drawn last and never enters the hit map.
+      // It can use a free slot, but cannot displace a name or a relationship.
+      if (hover >= 0 && nodes[hover].s.ok && !labelHits.some(l => l.i === hover)) {
+        const node = nodes[hover], item = textLabel(node, F.focus, Math.min(W * 0.5, 360), t.text, 'pill');
+        item.i = -1;
+        place(item, around(node.s, item.w, item.h, false), true);
+      }
       draw(out);
     }
     function budget() { return Math.max(12, Math.round(W * H / 24000)); }
@@ -672,7 +664,7 @@
       ctx.textAlign = 'left';
     }
 
-    const lift = node => node.i === hover ? 3 : node.i === cursor ? 2 : node.i === focus ? 1 : 0;
+    const lift = node => node.i === cursor ? 2 : node.i === focus ? 1 : 0;
     function hit(x, y, slop) {
       let best = null;
       for (const node of nodes) {
@@ -752,7 +744,7 @@
       else if (e.key === '+' || e.key === '=') zoom(1.4);
       else if (e.key === '-' || e.key === '_') zoom(1 / 1.4);
       else if (e.key === '0' || e.key === 'Home') reset();
-      else if (e.key === 'Escape' && (cursor >= 0 || hover >= 0)) { cursor = hover = -1; render(); }
+      else if (e.key === 'Escape' && (cursor >= 0 || hover >= 0 || pendingHover >= 0)) { cursor = -1; cancelHover(); render(); }
       else return;
       e.preventDefault();
     }
@@ -772,6 +764,7 @@
     function onDown(e) {
       if (e.pointerType === 'mouse' && e.button > 2) return;
       canvas.focus({preventScroll: true});
+      cancelHover();
       canvas.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, pos(e));
       spin = tilt = 0; camAnim = null;
@@ -781,15 +774,27 @@
         canvas.style.cursor = 'grabbing';
       } else if (gesture) { gesture.moved = true; gesture.pinch = pinch(); }
     }
+    let hoverTimer = 0, pendingHover = -1;
+    function cancelHover() {
+      clearTimeout(hoverTimer);
+      pendingHover = -1;
+      hover = -1;
+    }
     function onMove(e) {
       const p = pos(e);
       if (!pointers.has(e.pointerId)) {
         if (e.pointerType === 'touch') return;
         const h = hit(p[0], p[1], 3);
+        if (h === pendingHover) return;
+        clearTimeout(hoverTimer);
+        pendingHover = h;
+        canvas.style.cursor = h >= 0 ? 'pointer' : 'grab';
         if (h !== hover) {
-          hover = h; canvas.style.cursor = h >= 0 ? 'pointer' : 'grab';
-          if (h >= 0) announce(h);
-          render();
+          hoverTimer = setTimeout(() => {
+            hover = h;
+            if (h >= 0) announce(h);
+            schedule();
+          }, h < 0 ? 40 : 90);
         }
         return;
       }
@@ -836,9 +841,15 @@
       if (flying || reduced || g.pan || e.timeStamp - g.last > 80) spin = tilt = 0;
       if (spin || tilt) schedule();
     }
-    function onLeave() { if (hover >= 0 && !gesture) { hover = -1; canvas.style.cursor = 'grab'; render(); } }
+    function onLeave() {
+      if (gesture) return;
+      if (hover >= 0) schedule();
+      cancelHover();
+      canvas.style.cursor = 'grab';
+    }
     function onWheel(e) {
       e.preventDefault();
+      cancelHover();
       camAnim = null; spin = tilt = 0; moved();
       const delta = e.deltaY * (e.deltaMode === 1 ? 0.04 : e.deltaMode === 2 ? 0.8 : 0.0015);
       if (flying) travel(0, 0, -clamp(delta, -0.5, 0.5) * fitD * 0.32);
@@ -988,22 +999,7 @@
       if (memo.size > 4000) for (const id of [...memo.keys()]) if (!byId.has(id)) memo.delete(id);
       const room = margins(), aspect = W > 2 && H > 2 ? Math.max(1, W - room.l - room.r) / Math.max(1, H - room.t - room.b) : 1.6;
       if (flat) arrange();
-      else if (!edges.length) {
-        // With no links there is no central cluster to reserve space for.
-        const spread = K * Math.cbrt(nodes.length);
-        for (const node of nodes) {
-          const rnd = seeded(hash(node.id));
-          node.to = memo.get(node.id) || Array.from({length:3}, () => (rnd() * 2 - 1) * spread);
-          memo.set(node.id, node.to);
-        }
-      } else {
-        // Group cards use a separate layout. Individual memories occupy the volume.
-        const linked = nodes.filter(node => node.adj.length || memo.has(node.id)), at = new Map(linked.map((node, k) => [node.i, k]));
-        const sub = [];
-        for (let p = 0; p < pairs.length; p++) sub.push(at.get(pairs[p]));
-        layout(linked, sub, linked.map(node => node.adj.map(j => at.get(j)).filter(j => j !== undefined)), memo, aspect);
-        orbit(nodes, memo);
-      }
+      else layout(nodes, pairs, nodes.map(n => n.adj), memo, aspect);
       const morph = !first && !reduced && wasFlat === flat;
       for (const node of nodes) {
         const old = previous.get(node.id) || previous.get((nodes[node.adj.find(j => previous.has(nodes[j].id))] || {}).id);
@@ -1016,7 +1012,7 @@
       const key = focusId == null ? undefined : byId.get(String(focusId));
       focus = key === undefined ? -1 : key;
       cursor = cursorId !== null && byId.has(cursorId) ? byId.get(cursorId) : -1;
-      hover = -1;
+      cancelHover();
       // A fresh view frames everything (the focus is always inside that frame); travelling within a view aims at the new focus.
       const fresh = first || wasFlat !== flat;
       if (fresh) Object.assign(cam, home, {d: fitD * 1.25}, pose);
@@ -1043,7 +1039,7 @@
     function reset() {
       if (dead) return;
       stopFlight();
-      hover = cursor = -1;
+      cancelHover(); cursor = -1;
       fitted = true; aim = -1;
       flyTo(Object.assign({}, home, {d: fitD}, pose), 700);
     }
@@ -1060,6 +1056,7 @@
     }
     function destroy() {
       if (dead) return;
+      cancelHover();
       dead = true;
       if (raf) cancelAnimationFrame(raf);
       raf = 0;
