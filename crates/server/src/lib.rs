@@ -596,6 +596,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui", get(query_api::redirect))
         .route("/ui/", get(query_api::index))
         .route("/ui/api/graph", get(query_api::graph))
+        .route("/ui/api/discover", get(query_api::discover))
         .route("/ui/api/node/{id}", get(query_api::node))
         .route("/ui/api/search", get(query_api::search))
         .route("/ui/api/conversations", get(query_api::conversations))

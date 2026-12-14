@@ -207,6 +207,11 @@ fn graph_scope_views_loop_counts_xss_and_forgotten_boundaries() {
             let around = graph(tx.sql(), &parse(json!({"view":"around","id":f.a})), NOW)?;
             assert_eq!(around["nodes"].as_array().unwrap().len(), 2);
             assert_eq!(node(tx.sql(), &f.a, NOW)?["links"][0]["outgoing"], true);
+            assert_eq!(scoped_node(tx.sql(), &f.a, NOW, Some("personal"))?["links"], json!([]));
+            assert!(scoped_node(tx.sql(), &f.a, NOW, Some("professional")).is_err());
+            let page = discover(tx.sql(), &parse(json!({"kind":"recent","links":true})))?;
+            assert_eq!(page["nodes"].as_array().unwrap().len(), 3);
+            assert_eq!(page["edges"].as_array().unwrap().len(), 1);
             Ok(())
         })
         .unwrap();
@@ -1360,6 +1365,101 @@ fn viewer_scale_timings() {
                 })?;
                 time(&format!("new    {query}"), &|| graph(db, &q, NOW))?;
             }
+            Ok(())
+        })
+        .unwrap();
+}
+/// Node fields lite leaves empty, nulled on the full response for comparison.
+fn without_annotations(mut value: Value) -> Value {
+    for key in ["nodes", "edges"] {
+        for item in value[key].as_array_mut().unwrap() {
+            item["loop"] = Value::Null;
+            if key == "nodes" {
+                item["behavior"] = Value::Null;
+            }
+        }
+    }
+    value
+}
+#[test]
+fn lite_graph_selects_the_same_nodes_and_neighborhood_without_annotations() {
+    let f = F::new();
+    let anchors = synthetic(&f, 600);
+    f.store
+        .read(|tx| {
+            let db = tx.sql();
+            let (mut compared, mut shown) = (0, 0);
+            for cap in [MAX_NODES, 120, 3] {
+                for scope in [None, Some("personal"), Some("professional")] {
+                    let mut views = vec![json!({}), json!({"all":true})];
+                    views.extend(anchors.iter().map(|id| json!({"view":"around","id":id})));
+                    for view in views {
+                        let mut query = view.clone();
+                        if let Some(scope) = scope {
+                            query["scope"] = json!(scope);
+                        }
+                        let full = graph_capped(db, &parse(query.clone()), NOW, cap);
+                        query["lite"] = json!(true);
+                        let lite = graph_capped(db, &parse(query.clone()), NOW, cap);
+                        let (full, lite) = match (full, lite) {
+                            (Ok(full), Ok(lite)) => (without_annotations(full), lite),
+                            (Err(full), Err(lite)) => {
+                                assert_eq!(lite.to_string(), full.to_string(), "{query}");
+                                compared += 1;
+                                continue;
+                            }
+                            (full, lite) => panic!(
+                                "{query} cap={cap}: full {:?} lite {:?}",
+                                full.map(|_| ()),
+                                lite.map(|_| ())
+                            ),
+                        };
+                        assert_eq!(lite["lite"], true);
+                        assert_eq!(lite["too_large"], full["too_large"], "{query} cap={cap}");
+                        assert_eq!(lite["nodes"], full["nodes"], "{query} cap={cap}");
+                        assert_eq!(lite["loops"]["candidates"]["total"], 0);
+                        if query["view"] == "around" {
+                            assert_eq!(lite["edges"], full["edges"], "{query} cap={cap}");
+                            if lite["too_large"] == false {
+                                assert_eq!(lite["total_nodes"], json!(lite["nodes"].as_array().unwrap().len()));
+                                assert_eq!(lite["total_edges"], json!(lite["edges"].as_array().unwrap().len()));
+                            }
+                        } else {
+                            assert_eq!(lite["total_nodes"], full["total_nodes"], "{query}");
+                            assert_eq!(lite["edges"], json!([]));
+                            assert_eq!(lite["total_edges"], Value::Null);
+                        }
+                        if lite["too_large"] == false {
+                            shown += 1;
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+            // Real coverage: selections above the default cap, refusals and neighborhoods with edges.
+            let memories = graph(db, &parse(json!({"lite":true})), NOW)?;
+            assert!(memories["nodes"].as_array().unwrap().len() > 200);
+            let refused = graph_capped(db, &parse(json!({"lite":true,"all":true})), NOW, 120)?;
+            assert_eq!(refused["too_large"], true);
+            assert!(refused["total_nodes"].as_u64().unwrap() > 120);
+            // Every pairing compared; refusals and errors do not count as shown coverage.
+            assert_eq!(compared, 3 * 3 * (2 + anchors.len()));
+            assert!(shown >= 15, "{shown}");
+            // Other views ignore lite.
+            for view in ["behaviors", "loops"] {
+                assert_eq!(
+                    graph(db, &parse(json!({"view":view,"lite":true})), NOW)?,
+                    graph(db, &parse(json!({"view":view})), NOW)?
+                );
+            }
+            // The recency order reads recorded_at from the covering index, never commit payloads.
+            let plan = rows(db, &format!("EXPLAIN QUERY PLAN {}", memory_rows_sql()), [None::<&str>])?;
+            assert!(
+                plan.iter().any(|r| r["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("COVERING INDEX graph_commits_viewer_recorded_v1"))),
+                "{plan:?}"
+            );
             Ok(())
         })
         .unwrap();

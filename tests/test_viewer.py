@@ -184,7 +184,7 @@ def test_host_check_headers_and_static_allowlist(seeded):
     assert page.status_code == 200 and "default-src 'self'" in page.headers['content-security-policy']
     assert page.headers['x-content-type-options'] == 'nosniff'
     assert client.get('/ui', follow_redirects=False).headers['location'] == '/ui/'
-    for name in ('app.js', 'app.css', 'layout-worker.js', 'vendor/sigma.min.js'):
+    for name in ('app.js', 'explore.js', 'app.css', 'layout-worker.js', 'vendor/sigma.min.js'):
         response = client.get(f'/ui/static/{name}')
         assert response.status_code == 200 and 'content-security-policy' in response.headers
     assert client.get('/ui/static/../viewer.py').status_code == 404

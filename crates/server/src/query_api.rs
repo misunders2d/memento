@@ -154,6 +154,26 @@ async fn admitted_blocking<T: Send + 'static>(
     })
     .await
 }
+/// One budget for a viewer request: admission wait and SQL together, under the
+/// browser's 45 s request timeout.
+pub(crate) const VIEWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// `admitted_blocking` for viewer reads: the permit wait and the read share
+/// `deadline`; SQL still running then is interrupted through `read_until`.
+pub(crate) async fn viewer_blocking<T: Send + 'static>(
+    admission: Arc<Semaphore>,
+    deadline: std::time::Instant,
+    apply: impl FnOnce(std::time::Instant) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    let permit = tokio::time::timeout_at(deadline.into(), admission.acquire_owned())
+        .await
+        .map_err(|_| ApiError(Error::Unavailable(memento_core::store::READ_DEADLINE)))?
+        .map_err(|_| ApiError(Error::Unavailable("Service worker is unavailable")))?;
+    blocking(move || {
+        let _permit = permit;
+        apply(deadline)
+    })
+    .await
+}
 pub async fn status(
     State(state): State<AppState>,
     query: std::result::Result<
@@ -258,8 +278,11 @@ macro_rules! query {
                 }
             };
             let admission = state.viewer_admission.clone();
-            let value = admitted_blocking(admission, move || {
-                state.store.read(|tx| viewer::$method(tx.sql(), &query))
+            let deadline = std::time::Instant::now() + VIEWER_DEADLINE;
+            let value = viewer_blocking(admission, deadline, move |deadline| {
+                state
+                    .store
+                    .read_until(deadline, |tx| viewer::$method(tx.sql(), &query))
             })
             .await;
             result(value, &headers)
@@ -308,6 +331,7 @@ pub async fn processing(State(state): State<AppState>, headers: HeaderMap) -> Re
         &headers,
     )
 }
+query!(discover, viewer::DiscoveryQuery, discover);
 query!(search, viewer::SearchQuery, search);
 query!(conversations, viewer::PageQuery, conversations);
 query!(candidates, viewer::CandidatesQuery, candidates);
@@ -329,11 +353,12 @@ pub async fn graph(
         }
     };
     let admission = state.viewer_admission.clone();
+    let deadline = std::time::Instant::now() + VIEWER_DEADLINE;
     result(
-        admitted_blocking(admission, move || {
-            state
-                .store
-                .read(|tx| viewer::graph(tx.sql(), &query, &memento_core::now_utc()))
+        viewer_blocking(admission, deadline, move |deadline| {
+            state.store.read_until(deadline, |tx| {
+                viewer::graph(tx.sql(), &query, &memento_core::now_utc())
+            })
         })
         .await,
         &headers,
@@ -343,16 +368,18 @@ pub async fn node(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<viewer::NodeQuery>,
 ) -> Response {
     if host(&state, &headers).is_err() {
         return denied();
     }
     let admission = state.viewer_admission.clone();
+    let deadline = std::time::Instant::now() + VIEWER_DEADLINE;
     result(
-        admitted_blocking(admission, move || {
-            state
-                .store
-                .read(|tx| viewer::node(tx.sql(), &id, &memento_core::now_utc()))
+        viewer_blocking(admission, deadline, move |deadline| {
+            state.store.read_until(deadline, |tx| {
+                viewer::scoped_node(tx.sql(), &id, &memento_core::now_utc(), query.scope.as_deref())
+            })
         })
         .await,
         &headers,

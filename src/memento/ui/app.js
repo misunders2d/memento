@@ -3,13 +3,21 @@
 
 const TYPES = ['experience', 'knowledge', 'decision', 'media', 'person', 'organization', 'project', 'concept', 'place', 'tool'];
 const TYPE_COLORS = ['#9b59d0', '#2f6fde', '#d64545', '#7a8c99', '#2e9e6a', '#0f8b8d', '#d9822b', '#c2a400', '#8d6e63', '#e05297'];
-const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const colors = new Map();
+function css(name) {
+  if (!colors.has(name)) colors.set(name, getComputedStyle(document.documentElement).getPropertyValue(name).trim());
+  return colors.get(name);
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  colors.clear();
+  if (state.data && state.mode !== 'list') renderData();
+});
 const $ = id => document.getElementById(id);
 
 const state = {view: 'memories', mode: 'list', scope: '', responsibility: '', all: false, data: null, graph: null, renderer: null,
   selected: null, matches: new Set(), focus: new Set(), moved: new Set(), dragging: null, dragged: false,
   conv: 0, cand: 0, candQuery: '', searchQuery: '', searchResults: null, allCandidates: false, totals: {}, sideCollapsed: false, returnFocus: null};
-const worker = new Worker('static/layout-worker.js');
+let worker = null;
 let layoutRun = 0;
 let graphFetch = null;
 const GRAPH_TIMEOUT_MS = 45000;
@@ -43,13 +51,17 @@ function row(onActivate, ...children) {
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const motion = duration => reducedMotion.matches ? 0 : duration;
 
-async function api(path, params, signal) {
+async function api(path, params, signal = AbortSignal.timeout(GRAPH_TIMEOUT_MS)) {
   const url = new URL(path, location.href);
   for (const [key, value] of Object.entries(params || {})) {
     if (value !== '' && value !== null && value !== undefined && value !== false) url.searchParams.set(key, value);
   }
   const response = await fetch(url, {headers: {Accept: 'application/json'}, signal});
-  if (!response.ok) throw new Error(`${response.status} ${(await response.json().catch(() => ({}))).detail || response.statusText}`);
+  if (!response.ok) {
+    const error = new Error((await response.json().catch(() => ({}))).detail || response.statusText);
+    error.code = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -87,7 +99,9 @@ function buildGraph(data) {
   const graph = new graphology.Graph({multi: true, type: 'directed'});
   const radius = 10 * Math.sqrt(data.nodes.length + 1);
   for (const node of data.nodes) {
-    const angle = Math.random() * 2 * Math.PI, distance = radius * Math.sqrt(Math.random());
+    let seed = 2166136261;
+    for (const c of node.id) seed = Math.imul(seed ^ c.charCodeAt(0), 16777619);
+    const angle = (seed & 65535) * Math.PI / 32768, distance = radius * Math.sqrt((seed >>> 16) / 65536);
     addNode(graph, node, distance * Math.cos(angle), distance * Math.sin(angle));
   }
   for (const edge of data.edges) addEdge(graph, edge);
@@ -114,7 +128,7 @@ function layout(graph) {
       graph.mergeNodeAttributes(node, {x: data.positions[2 * n], y: data.positions[2 * n + 1]}));
     if (data.done && state.renderer && !state.selected) state.matches.size ? fitMatches() : state.renderer.getCamera().animatedReset({duration: motion(300)});
   };
-  worker.postMessage({x: nodes.map(node => graph.getNodeAttribute(node, 'x')),
+  worker.postMessage({run, x: nodes.map(node => graph.getNodeAttribute(node, 'x')),
     y: nodes.map(node => graph.getNodeAttribute(node, 'y')), edges});
 }
 
@@ -153,7 +167,7 @@ function render(graph) {
   renderer.on('downNode', ({node}) => {
     state.dragging = node; state.dragged = false;
     // Grabbing a node settles the layout, so the frame stays still while dragging.
-    worker.postMessage({stop: true}); layoutRun++;
+    worker?.postMessage({stop: true, run: ++layoutRun});
     if (!renderer.getCustomBBox()) renderer.setCustomBBox(renderer.getBBox());
   });
   renderer.getMouseCaptor().on('mousemovebody', event => {
@@ -219,13 +233,17 @@ function fitMatches() {
 
 function status(text) {
   $('status').textContent = text;
-  for (const id of ['zoom-in', 'zoom-out', 'zoom-fit']) $(id).disabled = !state.renderer;
+  for (const id of ['zoom-in', 'zoom-out', 'zoom-fit']) $(id).disabled = !state.renderer && !explorer;
 }
 
 const count = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 const ROLE_FILTER = {'': 'assigned', owner: 'for owner', other: 'for other people', unknown: 'unresolved (no assignee)'};
 
 function summary(data) {
+  if (data.page || data.path || data.near) {
+    const hint = state.mode === 'explore' ? 'Drag to orbit · select to travel' : '';
+    return [describe(data),hint].filter(Boolean).join(' · ');
+  }
   const loops = data.loops;
   if (state.view === 'loops') {
     return [`${count(loops.open, 'open loop', 'open loops')} ${ROLE_FILTER[state.responsibility]}`,
@@ -234,14 +252,14 @@ function summary(data) {
       `${count(loops.candidates.total, 'unconfirmed candidate', 'unconfirmed candidates')}`].filter(Boolean).join(' · ');
   }
   const loaded = data.nodes.filter(node => state.view !== 'behaviors' || node.behavior).length;
-  const shown = state.graph ? state.graph.order : Math.min(loaded, LIST_LIMIT);
+  const shown = state.graph ? (state.view === 'behaviors' ? loaded : state.graph.order) : Math.min(loaded, LIST_LIMIT);
   const noun = state.view === 'behaviors' ? 'behaviors' : 'memories';
   return `${shown.toLocaleString()} ${noun} shown of ${data.total_nodes.toLocaleString()} memories` +
     (state.view === 'memories' && !state.all ? ' (most important and most recent)' : '');
 }
 
 // "Show all" memories and "All candidates" for loops are separate choices sharing one checkbox.
-const showAll = () => state.view === 'loops' ? state.allCandidates : state.all;
+const showAll = () => state.view === 'loops' ? state.allCandidates : (!isMemory() || state.legacy) && state.all;
 
 // A newer view or filter replaces any graph request still in flight.
 function abortGraph() {
@@ -250,7 +268,8 @@ function abortGraph() {
 }
 
 function dropRenderer() {
-  worker.postMessage({stop: true}); layoutRun++;
+  explorer?.destroy(); explorer = null;
+  worker?.postMessage({stop: true, run: ++layoutRun});
   if (state.renderer) state.renderer.kill();
   state.renderer = state.graph = null;
 }
@@ -259,35 +278,198 @@ function dropRenderer() {
 function showState(text, retry) {
   const box = $('state');
   box.hidden = !text;
-  box.replaceChildren(...(text ? [el('p', {}, text), retry ? el('button', {type: 'button', onclick: loadGraph}, 'Retry') : null] : []));
+  box.replaceChildren(...(text ? [el('p', {}, text), retry ? el('button', {type: 'button', onclick: loadGraph}, 'Retry') : null].filter(Boolean) : []));
 }
 
+// Browse one bounded page or a real neighborhood. Never retain memory text across reloads.
+const browse = {kind: 'recent', cursors: [], anchor: null, trail: [], picking: false, start: null, end: null};
+const scripts = new Map();
+let explorer = null;
+function script(name) {
+  if (!scripts.has(name)) scripts.set(name, new Promise((resolve, reject) => {
+    const tag = el('script', {src: 'static/' + name});
+    tag.onload = resolve;
+    tag.onerror = () => { scripts.delete(name); tag.remove(); reject(new Error('Unable to load the graph renderer')); };
+    document.head.append(tag);
+  }));
+  return scripts.get(name);
+}
+async function prepareMode(mode) {
+  if (mode === 'explore') await script('explore.js');
+  if (mode === 'graph') {
+    await script('vendor/graphology.umd.min.js');
+    await script('vendor/sigma.min.js');
+    worker ??= new Worker('static/layout-worker.js');
+  }
+}
+const isMemory = () => state.view === 'memories';
+function clearJourney() {
+  browse.trail = []; browse.anchor = null; browse.start = browse.end = null; browse.picking = false;
+}
+function toolsForView() {
+  $('browse').hidden = !isMemory() || state.legacy;
+  $('mode').hidden = !graphView();
+  document.querySelector('[data-mode="explore"]').hidden = !isMemory();
+  $('graph-view').classList.toggle('spatial', state.mode === 'explore');
+  $('graph-view').classList.toggle('listing', state.mode === 'list');
+  $('all-control').hidden = isMemory() && !state.legacy;
+  $('collection').value = browse.kind;
+  $('dates').hidden = browse.kind !== 'timeline';
+  $('surprise').hidden = browse.kind !== 'revisit' || !state.data?.nodes.length;
+  $('back').hidden = !browse.trail.length && !browse.anchor && !browse.end;
+  $('older').hidden = !state.data?.next;
+  $('newer').hidden = !browse.cursors.length || !!browse.trail.length || !!browse.end;
+  $('path').textContent = browse.picking ? 'Cancel connection' : 'Find connection';
+  $('path').setAttribute('aria-pressed', String(browse.picking));
+  const crumbs = browse.trail.map(item => item.label);
+  $('trail').textContent = browse.picking ? (browse.start ? 'Choose destination from search or the list' : 'Choose a starting memory')
+    : crumbs.length ? crumbs.slice(-3).join('  ›  ') : browse.end ? 'Shortest connection'
+    : browse.anchor ? 'Linked to ' + browse.anchor.label : '';
+  $('trail').title = browse.picking && browse.start ? browse.start.label : crumbs.join(' › ');
+}
+function pathClick(item) {
+  if (!browse.start) {
+    browse.start = item;
+    clearSearch();
+    toolsForView();
+    $('q').focus();
+  } else if (browse.start.id !== item.id) {
+    browse.trail = [];
+    browse.end = item;
+    browse.picking = false;
+    clearSearch();
+    loadGraph();
+  } else status('Choose a different memory.');
+}
+
+function browseItem(id) {
+  return state.searchResults?.find(n => n.id === id) || state.data?.nodes.find(n => n.id === id) || {id, label: 'Memory'};
+}
+function visit(id) {
+  const item = browseItem(id);
+  if (browse.picking) return pathClick(item);
+  if (state.legacy || !isMemory()) return select(id);
+  if (graphFetch && state.mode === 'explore' && explorer) return;
+  if (browse.trail.at(-1)?.id === id) return select(id);
+  browse.trail.push(item);
+  clearSearch();
+  loadGraph();
+}
+
+function resetBrowse() {
+  clearJourney();
+  browse.cursors = [];
+}
+function followFrom(item, action) {
+  clearSearch();
+  resetBrowse();
+  if (!isMemory()) {
+    state.view = 'memories';
+    switchTabs();
+  }
+  if (action === 'path') {
+    browse.start = item; browse.picking = true;
+    closePanel(); toolsForView(); $('q').focus();
+    if (!state.data || (state.data.view && state.data.view !== 'memories') || state.data.path || state.data.near) loadGraph();
+  } else if (action === 'revisit') {
+    browse.kind = 'revisit'; browse.anchor = item;
+    setMode('list', true);
+  } else {
+    browse.trail.push(item);
+    setMode('explore', true);
+  }
+}
+function describe(data) {
+  if (data.path) return data.path.length ? count(data.edges.length, 'link', 'links') + ' · arrows show the recorded direction' : 'No connection in this scope.';
+  if (data.near) return count(data.nodes.length - 1, 'neighbor', 'neighbors') + (data.clipped ? ' shown · refine with search' : '');
+  return ({
+    decisions: 'Open a decision to see revisions, reasons and quotes.',
+    timeline: 'Current versions recorded through ' + $('day').value + ' UTC',
+    conflicts: 'Explicit disagreements · open a relation for its evidence.',
+    revisit: 'Recorded at least 30 days ago, with no citation in the last 30 days.',
+    recent: 'Newest entries first'
+  })[browse.kind];
+}
+function resultHint(data) {
+  if (data.path) return 'No recorded path in this scope.';
+  if (data.page) return ({
+    revisit:'No older, uncited memories here.', conflicts:'No explicit contradictions found in this scope.',
+    decisions:'No decisions in this scope.', timeline:'No current memories recorded by this date.'
+  })[browse.kind] || 'No memories in this scope yet.';
+  return emptyText(data);
+}
+async function fetchView(signal) {
+  const scope = state.scope, links = state.mode !== 'list';
+  if (isMemory() && !state.legacy) {
+    if (browse.end && !browse.trail.length) {
+      return api('api/discover', {kind:'path', scope, from:browse.start.id, to:browse.end.id}, signal);
+    }
+    const focus = browse.trail.at(-1);
+    if (focus) {
+      const data = await api('api/graph', {view:'around', scope, id:focus.id, lite:true}, signal);
+      if (data.too_large) throw new Error('Too many connections to display at once.');
+      return {...data, near:focus.id};
+    }
+    if (browse.kind !== 'highlights') {
+      try {
+        const data = await api('api/discover', {kind:browse.kind, scope, links, cursor:browse.cursors.at(-1),
+          before:browse.kind === 'timeline' ? $('day').value : '', from:browse.anchor?.id}, signal);
+        return {...data, page:true};
+      } catch (error) {
+        if (error.code !== 404 || browse.kind !== 'recent' || signal.aborted) throw error;
+        state.legacy = true; // The Python comparison server predates the discovery endpoint.
+      }
+    }
+  }
+  return api('api/graph', {view:state.view, scope, all:showAll(), lite:isMemory() && !links && !state.legacy,
+    responsibility:state.view === 'loops' ? state.responsibility : ''}, signal);
+}
+
+function sliceMap(data) {
+  if (state.mode !== 'explore' || data.nodes.length <= 300) return data;
+  if (data.path) throw new Error('This path is too long to draw in 3D. Switch to List to see every step.');
+  const nodes = data.nodes.filter(n => n.id === data.near).concat(data.nodes.filter(n => n.id !== data.near).slice(0,299));
+  const ids = new Set(nodes.map(n => n.id));
+  return {...data, clipped:true, nodes, edges:data.edges.filter(e => ids.has(e.src) && ids.has(e.dst))};
+}
 async function loadGraph() {
   abortGraph();
+  state.emptyMessage = null;
   const request = graphFetch = new AbortController();
   let timedOut = false;
   const deadline = setTimeout(() => { timedOut = true; request.abort(); }, GRAPH_TIMEOUT_MS);
   select(null);
-  // Clear the previous view first: old counts and lists must not sit beside a new request.
-  dropRenderer();
+  const flying = state.mode === 'explore' && explorer && (browse.trail.length || state.data?.near) && state.data?.scopeKey === state.scope;
+  if (!flying) dropRenderer();
+  $('list-view').scrollTop = 0;
   state.data = null;
   $('list-view').replaceChildren();
   $('list-view').hidden = true;
-  $('legend').hidden = true;
-  $('graph-tools').hidden = true;
+  $('legend').hidden = $('graph-tools').hidden = true;
+  toolsForView();
   sidelist();
   status('');
-  showState('Loading…');
+  showState(flying ? null : 'Loading memories…');
+  if (flying) status('Opening connections…');
+  if (state.mode === 'list' && state.searchResults) updateSearchView();
   try {
-    const data = await api('api/graph', {view: state.view, scope: state.scope, all: showAll(),
-      responsibility: state.view === 'loops' ? state.responsibility : ''}, request.signal);
+    const [result] = await Promise.all([fetchView(request.signal), prepareMode(state.mode)]);
     if (graphFetch !== request) return;
-    state.data = data;
+    const data = state.data = sliceMap({...result, scopeKey:state.scope, hasLinks:state.mode !== 'list' || !!result.near || !!result.path});
+    if (data.near) {
+      const focus = data.nodes.find(node => node.id === data.near);
+      if (focus) browse.trail[browse.trail.length - 1] = focus;
+    }
+    toolsForView();
     showState(null);
     renderData();
+    if (data.near && !narrow.matches && state.mode === 'explore') select(data.near);
   } catch (error) {
     if (graphFetch !== request || (request.signal.aborted && !timedOut)) return;
-    showState(timedOut ? `The server did not answer within ${GRAPH_TIMEOUT_MS / 1000} seconds.` : `Could not load: ${error.message}`, true);
+    const message = timedOut ? 'The viewer timed out. Try a narrower scope.' : 'Could not load: ' + error.message;
+    state.emptyMessage = message;
+    if (state.mode === 'list' && state.searchResults) status(message);
+    else showState(message, true);
   } finally {
     clearTimeout(deadline);
     if (graphFetch === request) graphFetch = null;
@@ -309,16 +491,16 @@ function tooLargeText(data) {
     : `${data.total_nodes.toLocaleString()} memories is more than this page can draw at once. Turn off "Show all" or narrow the scope.`;
 }
 
-// Draw the loaded data as a list or as a graph; switching modes reuses it without a new request.
+// Each view only needs its own renderer.
 function renderData() {
   const data = state.data;
   if (!data) return;
-  dropRenderer();
-  const graphMode = state.mode === 'graph';
+  if (!explorer || state.mode !== 'explore') dropRenderer();
+  const graphMode = state.mode !== 'list';
   $('list-view').hidden = graphMode;
   $('legend').hidden = !graphMode;
   $('graph-tools').hidden = !graphMode;
-  legend();
+  if (graphMode) legend();
   sidelist();
   if (data.too_large) {
     // The loop list does not depend on drawing the graph, so it still shows the assigned loops.
@@ -327,11 +509,15 @@ function renderData() {
       status(tooLargeText(data));
     } else {
       $('list-view').replaceChildren();
-      showState(tooLargeText(data));
+      state.emptyMessage = tooLargeText(data);
+      showState(state.emptyMessage);
     }
     return;
   }
-  if (graphMode) {
+  if (state.mode === 'explore') {
+    explorer ??= window.createExplorer($('canvas'), {onSelect:visit, color:nodeColor, reducedMotion:reducedMotion.matches});
+    explorer.update(data, data.near || data.path?.[0] || null);
+  } else if (graphMode) {
     state.graph = buildGraph(data);
     state.moved = new Set();
     updateFocus();
@@ -342,8 +528,10 @@ function renderData() {
   }
   const empty = state.view === 'loops' ? !(data.loops.items || []).length && !data.loops.candidates.total
     : !data.nodes.some(node => state.view !== 'behaviors' || node.behavior);
-  showState(empty ? emptyText(data) : null);
-  status(summary(data));
+  state.emptyMessage = empty ? resultHint(data) : null;
+  const searching = !graphMode && state.searchResults;
+  showState(searching ? null : state.emptyMessage);
+  status(searching || empty ? '' : summary(data));
 }
 
 function statusBadge(loop) {
@@ -363,9 +551,63 @@ function loopHeader() {
   return el('li', {class: 'head', 'aria-hidden': 'true'}, ['What', 'Who', 'Due', 'Status'].map(text => el('span', {class: 'cell'}, text)));
 }
 
+function memoryRow(item, action) {
+  const dot = el('span', {class:'dot'});
+  dot.style.backgroundColor = typeColor(item.type);
+  return row(action, el('span', {class:'memory-type'}, dot, item.type),
+    el('span', {class:'memory-label'}, item.label),
+    el('span', {class:'meta'}, [...(item.scope || []), when(item.at)].filter(Boolean).join(' · ')));
+}
+function connectionRows(data) {
+  const nodes = new Map(data.nodes.map(n => [n.id, n]));
+  const open = id => memoryRow(nodes.get(id), () => select(id));
+  const parts = [];
+  for (const [i, edge] of data.edges.entries()) {
+    const from = data.path?.[i] || edge.src;
+    const to = from === edge.src ? edge.dst : edge.src;
+    if (!data.path || !i) parts.push(open(from));
+    const name = edge.rel.replaceAll('_',' ');
+    parts.push(row(() => linkEvidence(edge, nodes), el('span', {class:'predicate'},
+      from === edge.src ? '↓ ' + name : '↑ ' + name), el('span', {class:'meta'}, 'View evidence')));
+    parts.push(open(to));
+  }
+  return parts;
+}
+async function linkEvidence(edge, nodes) {
+  const current = claim('panel');
+  const title = el('h3', {}, nodes.get(edge.src).label, ' → ', edge.rel.replaceAll('_', ' '), ' → ', nodes.get(edge.dst).label);
+  openPanel([title, el('p', {}, 'Loading evidence…')]);
+  try {
+    const history = await api('../history/' + encodeURIComponent(edge.id));
+    if (current()) openPanel([title, historyPanel(history.versions)]);
+  } catch (error) {
+    if (current()) openPanel([title, error.message]);
+  }
+}
+function discoveryList(data) {
+  if (data.path || (data.page && browse.kind === 'conflicts')) return connectionRows(data);
+  const items = [];
+  let day;
+  for (const node of data.nodes) {
+    if (browse.kind === 'timeline' && data.page && day !== node.at.slice(0,10)) {
+      day = node.at.slice(0,10);
+      items.push(el('li', {class:'day'}, day));
+    }
+    items.push(memoryRow(node, () => select(node.id)));
+  }
+  return items;
+}
+
 function renderList(data) {
   const box = $('list-view'), parts = searchParts('h2');
-  if (state.view === 'loops') {
+  if (state.searchResults) {
+    box.replaceChildren(el('div', {class: 'list-inner'}, parts));
+    return;
+  }
+  if (!data) return;
+  if (data.page || data.path || data.near) {
+    parts.push(el('ol', {class:'rows memories'}, discoveryList(data)));
+  } else if (state.view === 'loops') {
     const items = data.loops.items || [], candidates = data.loops.candidates;
     if (items.length) {
       parts.push(el('h2', {}, `Open loops ${ROLE_FILTER[state.responsibility]} (${items.length.toLocaleString()})`),
@@ -432,6 +674,10 @@ function sidelist() {
   // List mode shows search results at the top of the list instead of beside it.
   if (state.mode === 'list') { box.hidden = true; box.replaceChildren(); return; }
   const parts = searchParts('h3');
+  const data = state.data;
+  if (data && !state.searchResults && (data.path || (data.page && browse.kind === 'conflicts')) && data.edges.length) {
+    parts.push(el('h3', {}, data.path ? 'Recorded path' : 'Contradictions'), el('ol', {class:'rows'}, connectionRows(data)));
+  }
   // In graph mode loop candidates are not drawn, so they stay listed beside the graph.
   if (state.view === 'loops' && state.mode === 'graph' && state.data && state.data.loops.candidates.total) {
     const {candidates} = state.data.loops;
@@ -451,28 +697,42 @@ function sidelist() {
 }
 
 async function select(node) {
+  if (node && browse.picking) return pathClick(browseItem(node));
   state.selected = node;
   state.renderer && state.renderer.refresh();
   if (!node) return closePanel();
   const current = claim('panel');
-  if ($('panel').hidden) openPanel([el('p', {class: 'loading'}, 'Loading…')]);
+  openPanel([el('p', {class: 'loading'}, 'Loading…')]);
+  $('panel').scrollTop = 0;
   try {
-    const [detail, history] = await Promise.all([api(`api/node/${encodeURIComponent(node)}`),
-      api(`../history/${encodeURIComponent(node)}`).catch(error => ({versions: [], error: error.message}))]);
+    const detail = await api(`api/node/${encodeURIComponent(node)}`, {scope:state.legacy ? '' : state.scope});
     if (!current()) return;
     // Links and search can point outside the chosen scope; keep that memory's text out of this view.
     if (state.scope && !detail.scope.includes(state.scope)) {
       return openPanel([el('p', {class: 'meta'}, `This memory is outside the ${state.scope} scope. Change the scope filter to view it.`)]);
     }
-    openPanel(nodePanel(detail, history.versions, history.error));
+    const history = el('div', {class:'history'}, 'Loading evidence…');
+    openPanel(nodePanel(detail, history));
+    try {
+      const {versions} = await api(`../history/${encodeURIComponent(node)}`);
+      if (current()) history.replaceChildren(...historyPanel(versions).flat(Infinity));
+    } catch (error) {
+      if (current()) history.textContent = 'Could not load evidence: ' + error.message;
+    }
   } catch (error) {
     if (current()) openPanel([el('p', {}, `Could not load details: ${error.message}`)]);
   }
 }
 
-function nodePanel(detail, versions, historyError) {
+function nodePanel(detail, history) {
   const parts = [el('div', {class: 'meta'}, el('span', {class: 'badge'}, detail.type), detail.scope.join(' + ')),
     el('div', {class: 'text'}, detail.text)];
+  if (!state.legacy) {
+    const item = {id:detail.id, label:detail.text.slice(0,70)};
+    parts.push(el('div', {class:'actions'}, [['explore','Explore 3D'], ['path','Connect to…'], ['revisit','Rediscover related']].map(
+      ([key, text]) => el('button', {type:'button', onclick:() => followFrom(item,key)}, text))));
+  }
+  if (detail.type === 'decision') parts.push(history);
   if (detail.loop) parts.push(el('p', {}, el('span', {class: detail.loop.overdue ? 'badge overdue' : 'badge loop'}, 'loop'), loopText(detail.loop)));
   if (detail.behavior) {
     const b = detail.behavior;
@@ -486,26 +746,33 @@ function nodePanel(detail, versions, historyError) {
       row(() => reveal(link.id), el('span', {class: 'meta'}, link.outgoing ? `${link.rel} → ` : `← ${link.rel} `),
         el('span', {class: 'badge'}, link.type), link.label))));
   }
-  parts.push(historyError ? el('p', {class: 'meta'}, `Could not load history: ${historyError}`) : historyPanel(versions));
+  if (detail.type !== 'decision') parts.push(history);
   return parts;
 }
 
 function historyPanel(versions) {
-  if (!versions.length) return el('p', {class: 'meta'}, 'No history recorded.');
+  const visible = versions.filter(v => !v.forgotten && (!graphView() || !state.scope || !v.scope || v.scope.includes(state.scope)));
+  const complete = visible.length === versions.length;
+  versions = visible;
+  if (!versions.length) return [el('p', {class: 'meta'}, 'No history recorded.')];
   return [el('h3', {}, 'History and evidence'), versions.map(version => el('div', {class: 'version'},
     el('div', {class: 'meta'}, `v${version.version} · ${version.state} · ${when(version.recorded_at)}${version.actor ? ` · ${version.actor}` : ''}`),
     version.why ? el('div', {}, version.why) : null,
+    complete && version.version > 1 && version.diff?.length ? el('details', {}, el('summary', {}, 'What changed'),
+      version.diff.map(change => el('p', {}, change.old && el('del', {}, change.old), ' ', change.new && el('ins', {}, change.new)))) : null,
     version.text && versions.length > 1 ? el('div', {class: 'text'}, version.text) : null,
     (version.evidence || []).map(item => el('blockquote', {}, item.quote)))) ];
 }
 
 async function reveal(id) {
+  if (browse.picking) return pathClick(browseItem(id));
+  if (state.mode === 'explore') return visit(id);
   const graph = state.graph;
   if (!graph) return select(id);
   if (!graph.hasNode(id)) {
     const current = claim('panel');
     try {
-      const data = await api('api/graph', {view: 'around', id, scope: state.scope}, AbortSignal.timeout(GRAPH_TIMEOUT_MS));
+      const data = await api('api/graph', {view: 'around', id, scope: state.scope, lite: !state.legacy}, AbortSignal.timeout(GRAPH_TIMEOUT_MS));
       if (!current() || state.graph !== graph) return;
       const anchor = data.nodes.map(node => node.id).find(node => graph.hasNode(node));
       const base = anchor ? graph.getNodeAttributes(anchor) : {x: 0, y: 0};
@@ -559,35 +826,65 @@ function search(event) {
   runSearch($('q').value.trim());
 }
 
-// Every new query, a cleared box or a scope change supersedes any search still in flight.
-async function runSearch(q) {
-  const current = claim('search');
-  state.searchQuery = q;
-  state.sideCollapsed = false;
-  if (!q) {
-    state.matches = new Set(); state.searchResults = null;
-  } else {
-    if (state.view === 'unprocessed' || state.view === 'processing') setView('memories');
-    try {
-      const {results} = await api('api/search', {q, scope: state.scope, limit: SEARCH_LIMIT});
-      if (!current()) return;
-      state.searchResults = results;
-      state.matches = new Set(results.map(item => item.id));
-    } catch (error) {
-      if (current()) status(`Search failed: ${error.message}`);
-      return;
-    }
-  }
+let searchFetch = null;
+function clearSearch() {
+  searchFetch?.abort(); searchFetch = null;
+  state.matches.clear(); state.searchResults = null; state.searchQuery = '';
+  $('q').value = '';
+  $('feedback').hidden = true;
+  $('feedback').textContent = '';
+  updateSearchView();
+}
+function updateSearchView() {
+  if (!graphView()) return;
   updateFocus();
   if (state.renderer) {
     state.renderer.refresh();
     if (state.matches.size) fitMatches();
     else state.renderer.getCamera().animatedReset({duration: motion(300)});
   }
-  if (state.mode === 'list' && state.data) renderList(state.data);
-  if (state.graph && state.matches.size && !state.focus.size) status('No matches in this graph; pick a result to reveal it.');
-  else if (state.data && state.graph) status(summary(state.data));
+  if (state.mode === 'list') {
+    if (state.searchResults) {
+      $('list-view').hidden = false;
+      renderList(state.data);
+      showState(null);
+      status('');
+    } else if (state.data) {
+      renderList(state.data);
+      showState(state.emptyMessage);
+      status(summary(state.data));
+    } else {
+      $('list-view').replaceChildren();
+      if (graphFetch) showState('Loading memories…');
+      else if (state.emptyMessage) showState(state.emptyMessage, true);
+    }
+  }
   sidelist();
+}
+async function runSearch(q) {
+  if (!q) return clearSearch();
+  if (!graphView()) { setView('memories'); $('q').value = q; }
+  searchFetch?.abort();
+  const request = searchFetch = new AbortController();
+  state.searchQuery = q; state.sideCollapsed = false;
+  state.searchResults = null; state.matches.clear();
+  updateSearchView();
+  $('feedback').hidden = false;
+  $('feedback').textContent = 'Searching…';
+  try {
+    const data = await api('api/search', {q, scope:state.scope, limit:SEARCH_LIMIT},
+      AbortSignal.any([request.signal, AbortSignal.timeout(GRAPH_TIMEOUT_MS)]));
+    if (request !== searchFetch) return;
+    state.searchResults = data.results;
+    state.matches = new Set(data.results.map(item => item.id));
+    $('feedback').hidden = true;
+    updateSearchView();
+    $('list-view').scrollTop = 0;
+  } catch (error) {
+    if (request === searchFetch) $('feedback').textContent = 'Search failed: ' + error.message;
+  } finally {
+    if (request === searchFetch) searchFetch = null;
+  }
 }
 
 // Activity in the last 30 minutes keeps a conversation waiting unless it was compacted; this
@@ -702,7 +999,21 @@ function centerActiveTab() {
 }
 
 function setView(view) {
+  const query = $('q').value;
+  clearSearch();
+  resetBrowse();
   state.view = view;
+  if (!isMemory() && state.mode === 'explore') state.mode = 'list';
+  switchTabs();
+  if (graphView()) loadGraph();
+  if (query && !graphView()) $('q').value = query;
+}
+function switchTabs() {
+  const view = state.view;
+  syncMode();
+  toolsForView();
+  document.querySelector('header').classList.remove('filters-open');
+  $('filters-toggle').setAttribute('aria-expanded', 'false');
   for (const button of document.querySelectorAll('#tabs button')) button.setAttribute('aria-pressed', String(button.dataset.view === view));
   centerActiveTab();
   const unprocessed = view === 'unprocessed', processing = view === 'processing', graphless = unprocessed || processing;
@@ -728,8 +1039,6 @@ function setView(view) {
   } else if (unprocessed) {
     loadConversations();
     loadCandidates();
-  } else {
-    loadGraph();
   }
 }
 
@@ -884,7 +1193,11 @@ async function loadProcessing() {
   try {
     const response = await fetch(new URL('api/processing', location.href), {headers: {Accept: 'application/json'}, signal: request.signal});
     if (response.status === 404) throw new Error('not available on this service');
-    if (!response.ok) throw new Error(`${response.status} ${(await response.json().catch(() => ({}))).detail || response.statusText}`);
+    if (!response.ok) {
+    const error = new Error((await response.json().catch(() => ({}))).detail || response.statusText);
+    error.code = response.status;
+    throw error;
+  }
     proc.data = await response.json();
     proc.at = new Date();
     proc.error = null;
@@ -919,18 +1232,85 @@ window.addEventListener('resize', centerActiveTab);
 $('search').addEventListener('submit', search);
 $('q').addEventListener('input', event => { if (!event.target.value && state.searchQuery) runSearch(''); });
 const graphView = () => state.view !== 'unprocessed' && state.view !== 'processing';
-$('scope').addEventListener('change', event => {
-  state.scope = event.target.value; markFilters();
-  if (graphView()) loadGraph();
-  if (state.searchQuery) runSearch(state.searchQuery);
-});
-function setMode(mode) {
-  state.mode = mode;
-  for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
-  try { localStorage.setItem('memento-viewer-mode', mode); } catch { /* storage unavailable: keep the choice for this page only */ }
-  select(null);
-  renderData();
+function syncMode() {
+  for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
 }
+function setMode(mode, reload = false) {
+  if (mode === state.mode && !reload) return;
+  state.mode = mode;
+  syncMode();
+  try { localStorage.setItem('memento-viewer-mode', mode); } catch { /* private storage unavailable */ }
+  // Reuse the same snapshot when it contains all the data for the new mode.
+  if (!reload && state.data && !graphFetch && !state.data.clipped &&
+      (mode === 'list' || state.data.hasLinks) && (mode !== 'explore' || state.data.nodes.length <= 300)) {
+    const snapshot = state.data;
+    select(null);
+    dropRenderer();
+    toolsForView();
+    prepareMode(mode).then(() => {
+      if (state.mode === mode && state.data === snapshot) renderData();
+    }).catch(error => {
+      if (state.mode === mode && state.data === snapshot) showState(error.message, true);
+    });
+  } else loadGraph();
+}
+$('scope').addEventListener('change', event => {
+  const q = state.searchQuery;
+  resetBrowse();
+  clearSearch();
+  state.scope = event.target.value;
+  markFilters();
+  if (graphView()) loadGraph();
+  if (q) { $('q').value = q; runSearch(q); }
+});
+function resetCollection() {
+  clearSearch();
+  resetBrowse();
+  browse.kind = $('collection').value;
+  loadGraph();
+}
+$('collection').addEventListener('change', resetCollection);
+const DAY = 86400000;
+const today = Math.floor(Date.now() / DAY);
+const dayString = day => new Date(day * DAY).toISOString().slice(0,10);
+$('day').max = $('day').value = dayString(today);
+$('time').max = $('time').value = String(today);
+$('time').min = String(today - 365);
+$('day').addEventListener('change', () => {
+  if (!$('day').value || !$('day').validity.valid) return;
+  const chosen = Math.floor($('day').valueAsNumber / DAY);
+  $('time').min = String(Math.min(today - 365, chosen));
+  $('time').value = String(chosen);
+  resetCollection();
+});
+$('time').addEventListener('input', () => { $('day').value = dayString(+$('time').value); });
+$('time').addEventListener('change', resetCollection);
+$('older').addEventListener('click', () => {
+  if (!state.data?.next) return;
+  browse.cursors.push(state.data.next); clearSearch(); loadGraph();
+});
+$('newer').addEventListener('click', () => { browse.cursors.pop(); clearSearch(); loadGraph(); });
+$('surprise').addEventListener('click', () => {
+  const nodes = state.data.nodes.filter(n => n.id !== state.selected);
+  const item = nodes[Math.floor(Math.random()*nodes.length)] || state.data.nodes[0];
+  if (item) select(item.id);
+});
+$('path').addEventListener('click', () => {
+  const picking = browse.picking;
+  if (!picking && state.selected) return followFrom(browseItem(state.selected), 'path');
+  closePanel();
+  browse.picking = !picking;
+  browse.start = browse.end = null;
+  toolsForView();
+  if (!picking) $('q').focus();
+});
+$('back').addEventListener('click', () => {
+  if (browse.trail.length) browse.trail.pop();
+  else if (browse.end) { browse.start = browse.end = null; }
+  else { browse.anchor = null; browse.cursors = []; }
+  clearSearch(); loadGraph();
+});
+
 document.querySelectorAll('#mode button').forEach(button => button.addEventListener('click', () => setMode(button.dataset.mode)));
 $('responsibility').addEventListener('change', event => { state.responsibility = event.target.value; markFilters(); loadGraph(); });
 $('all').addEventListener('change', event => {
@@ -947,9 +1327,9 @@ $('legend-toggle').addEventListener('click', () => {
   const open = $('legend').classList.toggle('open');
   $('legend-toggle').setAttribute('aria-expanded', String(open));
 });
-$('zoom-in').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedZoom({duration: motion(200)}));
-$('zoom-out').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedUnzoom({duration: motion(200)}));
-$('zoom-fit').addEventListener('click', () => state.renderer && state.renderer.getCamera().animatedReset({duration: motion(300)}));
+$('zoom-in').addEventListener('click', () => explorer ? explorer.zoom(1.5) : state.renderer && state.renderer.getCamera().animatedZoom({duration: motion(200)}));
+$('zoom-out').addEventListener('click', () => explorer ? explorer.zoom(1/1.5) : state.renderer && state.renderer.getCamera().animatedUnzoom({duration: motion(200)}));
+$('zoom-fit').addEventListener('click', () => explorer ? explorer.reset() : state.renderer && state.renderer.getCamera().animatedReset({duration: motion(300)}));
 $('conv-prev').addEventListener('click', () => loadConversations(Math.max(0, state.conv - PAGE)));
 $('conv-next').addEventListener('click', () => loadConversations(state.conv + PAGE));
 $('cand-prev').addEventListener('click', () => loadCandidates(Math.max(0, state.cand - PAGE)));
@@ -957,7 +1337,7 @@ $('cand-next').addEventListener('click', () => loadCandidates(state.cand + PAGE)
 $('cand-search').addEventListener('submit', event => { event.preventDefault(); state.candQuery = $('cand-q').value.trim(); loadCandidates(0); });
 try {
   const saved = localStorage.getItem('memento-viewer-mode');
-  if (saved === 'list' || saved === 'graph') state.mode = saved;
+  if (saved === 'list' || saved === 'graph' || saved === 'explore') state.mode = saved;
 } catch { /* storage unavailable: use the default list mode */ }
 for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
 setView('memories');

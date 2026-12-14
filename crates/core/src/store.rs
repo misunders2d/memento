@@ -287,6 +287,17 @@ impl Store {
             tx.execute_batch(include_str!("loop_responsibility_indexes.sql"))?;
             tx.commit()?;
         }
+        let viewer_index: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND \
+            name='graph_commits_viewer_recorded_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !viewer_index {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("viewer_indexes.sql"))?;
+            tx.commit()?;
+        }
         let candidate_fts_triggers: i64 = db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN \
             ('candidate_fts_prune_v1','candidate_fts_forget_v1')",

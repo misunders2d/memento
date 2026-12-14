@@ -369,3 +369,29 @@ fn cold_worker_fault_alone_never_fails_serving_health() {
         assert_eq!(request(state.clone(), "/recall?q=fixture").await.0, StatusCode::OK);
     });
 }
+
+#[tokio::test]
+async fn viewer_deadline_bounds_the_admission_wait_and_keeps_permits() {
+    let admission = Arc::new(Semaphore::new(1));
+    let held = admission.clone().acquire_owned().await.unwrap();
+    let started = Instant::now();
+    let waited = viewer_blocking(
+        admission.clone(),
+        started + Duration::from_millis(100),
+        |_| Ok(1),
+    )
+    .await;
+    assert!(matches!(
+        waited,
+        Err(ApiError(Error::Unavailable(m))) if m == memento_core::store::READ_DEADLINE
+    ));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(held);
+    // The same deadline reaches the read, which refuses to start once it has passed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let seen = viewer_blocking(admission.clone(), deadline, move |d| Ok(d == deadline))
+        .await
+        .unwrap_or_else(|_| panic!("admission must remain usable"));
+    assert!(seen);
+    assert_eq!(admission.available_permits(), 1);
+}

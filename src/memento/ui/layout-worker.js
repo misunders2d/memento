@@ -4,7 +4,7 @@ importScripts('vendor/graphology.umd.min.js', 'vendor/forceatlas2.min.js');
 let current = 0;
 
 onmessage = ({data}) => {
-  const run = ++current;
+  const run = current = data.run;
   if (data.stop) return;
   const graph = new graphology.Graph({type: 'undirected'});
   data.x.forEach((x, i) => graph.addNode(i, {x, y: data.y[i], size: 1}));

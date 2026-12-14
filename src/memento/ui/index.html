@@ -9,7 +9,7 @@
 </head>
 <body>
 <header>
-  <strong class="brand">Memento</strong>
+  <strong class="brand"><span aria-hidden="true" class="mark">✧</span>Memento</strong>
   <nav id="tabs" aria-label="Views">
     <button type="button" data-view="memories" aria-pressed="true">Memories</button>
     <button type="button" data-view="behaviors" aria-pressed="false">Behaviors</button>
@@ -20,6 +20,11 @@
   <form id="search" role="search">
     <input id="q" type="search" placeholder="Search memories" autocomplete="off" aria-label="Search memories" enterkeyhint="search">
   </form>
+  <div id="mode" role="group" aria-label="Display as">
+      <button type="button" data-mode="list" aria-pressed="true">List</button>
+      <button type="button" data-mode="graph" aria-pressed="false">Graph</button>
+      <button type="button" data-mode="explore" aria-pressed="false">Explore 3D</button>
+    </div>
   <button type="button" id="filters-toggle" aria-expanded="false" aria-controls="filters">Filters</button>
   <div id="filters">
     <select id="scope" aria-label="Scope">
@@ -33,16 +38,34 @@
       <option value="other">Other person</option>
       <option value="unknown">Unresolved, no assignee</option>
     </select>
-    <label class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
-    <div id="mode" role="group" aria-label="Display as">
-      <button type="button" data-mode="list" aria-pressed="true">List</button>
-      <button type="button" data-mode="graph" aria-pressed="false">Graph</button>
-    </div>
+    <label id="all-control" class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
+
   </div>
 </header>
+<section id="browse" aria-label="Browse memories">
+  <select id="collection" aria-label="Memory collection">
+    <option value="recent">Recent</option>
+    <option value="highlights">Highlights</option>
+    <option value="timeline">Timeline</option>
+    <option value="decisions">Decisions</option>
+    <option value="revisit">Rediscover</option>
+    <option value="conflicts">Contradictions</option>
+  </select>
+  <div id="dates" hidden>
+    <label>Through <input type="date" id="day"></label>
+    <input id="time" type="range" min="0" max="365" value="365" aria-label="Scrub recording date">
+  </div>
+  <button id="back" type="button" hidden>← Back</button>
+  <button id="newer" type="button" hidden>Newer</button>
+  <button id="older" type="button" hidden>Older</button>
+  <button id="surprise" type="button" hidden>Surprise me</button>
+  <button id="path" type="button" aria-pressed="false">Find connection</button>
+  <span id="trail"></span>
+</section>
 <main>
   <section id="graph-view">
     <div id="canvas"></div>
+    <div id="feedback" role="status" hidden></div>
     <div id="list-view" hidden></div>
     <div id="status" role="status"></div>
     <div id="state" role="status" aria-live="polite" hidden></div>
@@ -83,8 +106,6 @@
     <div id="panel-body"></div>
   </aside>
 </main>
-<script src="static/vendor/graphology.umd.min.js"></script>
-<script src="static/vendor/sigma.min.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

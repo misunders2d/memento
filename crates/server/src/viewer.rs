@@ -1,8 +1,10 @@
 //! Existing read-only viewer DTOs. Caller owns snapshot/HTTP Host/security headers.
+mod discovery;
+pub use discovery::{DiscoveryQuery, discover};
 use crate::query_rows::{self, ACTIVE_CANDIDATE, one, rows};
 use memento_core::{Error, Result};
 use memento_domain::loops;
-use rusqlite::{Connection, functions::FunctionFlags, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -11,6 +13,7 @@ pub const CSP: &str = "default-src 'self'; img-src 'self' data:; object-src 'non
     frame-ancestors 'none'; form-action 'none'";
 pub const STATIC_FILES: &[&str] = &[
     "app.js",
+    "explore.js",
     "app.css",
     "layout-worker.js",
     "vendor/graphology.umd.min.js",
@@ -24,7 +27,10 @@ pub(crate) const CURRENT_EDGE: &str = "e.state='active' AND e.version=(SELECT ma
 pub(crate) const OPEN_LOOP: &str =
     "l.rowid=(SELECT max(x.rowid) FROM loop_events x WHERE x.target=l.target) AND l.state='open'";
 /// The node set the viewer shows: current versions together with their commit.
-const NODES: &str = "node_versions n JOIN graph_commits c ON c.id=n.commit_id";
+/// The covering index keeps `recorded_at` reads off the large commit payloads;
+/// SQLite otherwise prefers the primary key and walks their overflow pages.
+const NODES: &str = "node_versions n JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 \
+    ON c.id=n.commit_id";
 const IN_SCOPE: &str = "(?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1))";
 const IN_IDS: &str = "n.id IN (SELECT value FROM json_each(?2))";
 fn default_view() -> String {
@@ -46,6 +52,10 @@ pub struct GraphQuery {
     pub all: bool,
     pub id: Option<String>,
     pub responsibility: Option<String>,
+    /// Memories and around without loops, behaviors or global edge counts;
+    /// memories also without edges. Node selection is unchanged.
+    #[serde(default)]
+    pub lite: bool,
 }
 impl Default for GraphQuery {
     fn default() -> Self {
@@ -55,6 +65,7 @@ impl Default for GraphQuery {
             all: false,
             id: None,
             responsibility: None,
+            lite: false,
         }
     }
 }
@@ -256,6 +267,37 @@ fn weight(pinned: i64, raw: f64) -> Result<f64> {
         .parse::<f64>()
         .map_err(|_| Error::Unavailable("Invalid viewer weight"))
 }
+/// One pass over the current in-scope nodes: their count and the memories view's
+/// top 200 by returned weight (ties by id) together with the 100 most recently
+/// recorded (ties by rowid), exactly the two ORDER BY ... LIMIT sets.
+pub(crate) fn memory_rows_sql() -> String {
+    format!(
+        "SELECT n.id,n.rowid,n.pinned,coalesce(s.importance,0.5)*coalesce(s.decay,1),c.recorded_at \
+        FROM {NODES} LEFT JOIN node_stats s ON s.node_id=n.id WHERE {CURRENT_NODE} AND {IN_SCOPE}"
+    )
+}
+fn memory_selection(db: &Connection, scope: Option<&str>) -> Result<(usize, Vec<String>)> {
+    let mut stmt = db.prepare_cached(&memory_rows_sql())?;
+    let mut all = Vec::new();
+    let mut found = stmt.query([scope])?;
+    while let Some(r) = found.next()? {
+        let id: String = r.get(0)?;
+        let rowid: i64 = r.get(1)?;
+        let weight = weight(r.get(2)?, r.get(3)?)?;
+        let at: String = r.get(4)?;
+        all.push((id, rowid, weight, at));
+    }
+    let total = all.len();
+    all.sort_unstable_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut chosen = all.iter().take(200).map(|n| n.0.clone()).collect::<HashSet<_>>();
+    all.sort_unstable_by(|a, b| b.3.cmp(&a.3).then(a.1.cmp(&b.1)));
+    chosen.extend(all.into_iter().take(100).map(|n| n.0));
+    Ok((total, chosen.into_iter().collect()))
+}
 fn select_ids<P: rusqlite::Params>(db: &Connection, sql: &str, params: P) -> Result<Vec<String>> {
     Ok(rows(db, sql, params)?
         .into_iter()
@@ -375,7 +417,7 @@ pub fn graph(db: &Connection, q: &GraphQuery, now: &str) -> Result<Value> {
         .collect::<serde_json::Map<_, _>>();
     eprintln!(
         "{}",
-        json!({"event":"viewer_timing","view":q.view,"scoped":q.scope.is_some(),
+        json!({"event":"viewer_timing","view":q.view,"scoped":q.scope.is_some(),"lite":q.lite,
             "ok":result.is_ok(),"total_us":started.elapsed().as_micros() as u64,"stages_us":stages_us})
     );
     result
@@ -390,6 +432,166 @@ pub(crate) fn graph_capped(
     cap: usize,
 ) -> Result<Value> {
     graph_timed(db, q, now, cap, &mut Stages::new())
+}
+fn count_nodes(db: &Connection, scope: Option<&str>) -> Result<usize> {
+    Ok(db.query_row(
+        &format!("SELECT count(*) FROM {NODES} WHERE {CURRENT_NODE} AND {IN_SCOPE}"),
+        [scope],
+        |r| r.get(0),
+    )?)
+}
+/// The focus nodes and their current in-scope neighbors over current edges.
+fn neighborhood(
+    db: &Connection,
+    scope: Option<&str>,
+    focus: &HashSet<String>,
+) -> Result<Vec<String>> {
+    let others = select_ids(
+        db,
+        &format!(
+            "SELECT e.dst AS id FROM edge_versions e WHERE e.src IN (SELECT value FROM json_each(?1)) \
+        AND {CURRENT_EDGE} UNION SELECT e.src FROM edge_versions e WHERE e.dst IN (SELECT value \
+        FROM json_each(?1)) AND {CURRENT_EDGE}"
+        ),
+        [serde_json::to_string(focus)?],
+    )?;
+    let mut chosen = focus.iter().cloned().collect::<Vec<_>>();
+    chosen.extend(
+        current(db, scope, &others)?
+            .into_iter()
+            .filter(|(id, scoped)| *scoped && !focus.contains(id))
+            .map(|(id, _)| id),
+    );
+    Ok(chosen)
+}
+/// Viewer node values, sorted by id, for `chosen` (or every current in-scope node).
+fn node_values(
+    db: &Connection,
+    scope: Option<&str>,
+    chosen: Option<&[String]>,
+) -> Result<Vec<Value>> {
+    let select = format!(
+        "SELECT n.id,n.type,substr(n.text,1,240) AS \
+        text,n.scope,n.pinned,c.recorded_at,coalesce(s.importance,0.5)*coalesce(s.decay,1) AS \
+        weight FROM {NODES} LEFT JOIN node_stats s ON s.node_id=n.id WHERE {CURRENT_NODE} AND \
+        {IN_SCOPE}"
+    );
+    let found = match chosen {
+        None => rows(db, &select, [scope])?,
+        Some(chosen) => rows(
+            db,
+            &format!("{select} AND {IN_IDS}"),
+            params![scope, serde_json::to_string(chosen)?],
+        )?,
+    };
+    let mut nodes = Vec::new();
+    for row in found {
+        let weight = weight(
+            row["pinned"].as_i64().unwrap_or(0),
+            row["weight"]
+                .as_f64()
+                .ok_or(Error::Unavailable("Invalid viewer weight"))?,
+        )?;
+        nodes.push(json!({
+            "id":row["id"],
+            "type":row["type"],
+            "label":label(row["text"].as_str().unwrap()),
+            "scope":query_rows::array(&row["scope"] )?,
+            "weight":weight,
+            "at":row["recorded_at"],
+            "behavior":null,
+            "loop":null
+        }));
+    }
+    nodes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok(nodes)
+}
+/// Current edges with both ends in `returned`, in rowid order. `whole` scans
+/// every current edge instead of probing the endpoint indexes.
+fn edges_among(db: &Connection, returned: &HashSet<String>, whole: bool) -> Result<Vec<Value>> {
+    Ok(if whole {
+        rows(db, &format!("SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE {CURRENT_EDGE} ORDER BY e.rowid"), [])?
+            .into_iter()
+            .filter(|e| {
+                returned.contains(e["src"].as_str().unwrap())
+                    && returned.contains(e["dst"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>()
+    } else {
+        rows(
+            db,
+            &format!("SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE e.src IN (SELECT value FROM \
+                json_each(?1)) AND e.dst IN (SELECT value FROM json_each(?1)) AND {CURRENT_EDGE} ORDER BY \
+                e.rowid"),
+            [serde_json::to_string(returned)?],
+        )?
+    })
+}
+/// `lite=true` for memories and around: the same node selection without loop
+/// markers, behaviors or global edge counts. Memories return no edges and
+/// count every current in-scope node; around counts only its neighborhood and
+/// ignores `all`. Loop counts and node `behavior`/`loop` stay empty.
+fn graph_lite(db: &Connection, q: &GraphQuery, cap: usize, stages: &mut Stages) -> Result<Value> {
+    let inside = q.scope.as_deref();
+    let mut result = json!({
+        "view":q.view,
+        "lite":true,
+        "total_nodes":0,
+        "total_edges":null,
+        "loops":{"open":0,"deferred":0,"unresolved":0,"items":[],
+            "candidates":{"total":0,"items":[]}},
+        "too_large":false,
+        "nodes":[],
+        "edges":[]
+    });
+    let mut focus = HashSet::new();
+    let chosen = if q.view == "around" {
+        let id = q.id.clone().unwrap_or_default();
+        if current(db, inside, std::slice::from_ref(&id))?.get(&id) != Some(&true) {
+            return Err(Error::NotFound("Memory not found in this scope"));
+        }
+        focus.insert(id);
+        let chosen = neighborhood(db, inside, &focus)?;
+        result["total_nodes"] = json!(chosen.len());
+        Some(chosen)
+    } else if q.all {
+        let total = count_nodes(db, inside)?;
+        result["total_nodes"] = json!(total);
+        if total > cap {
+            result["too_large"] = json!(true);
+            return Ok(result);
+        }
+        None
+    } else {
+        let (total, chosen) = memory_selection(db, inside)?;
+        result["total_nodes"] = json!(total);
+        Some(chosen)
+    };
+    if chosen.as_ref().is_some_and(|c| c.len() > cap) {
+        result["too_large"] = json!(true);
+        return Ok(result);
+    }
+    stages.lap("select");
+    let mut nodes = node_values(db, inside, chosen.as_deref())?;
+    for node in &mut nodes {
+        node["focus"] = json!(focus.contains(node["id"].as_str().unwrap()));
+    }
+    stages.lap("nodes");
+    if q.view == "around" {
+        let returned = nodes
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_owned())
+            .collect::<HashSet<_>>();
+        let mut edges = edges_among(db, &returned, false)?;
+        for edge in &mut edges {
+            edge["loop"] = Value::Null;
+        }
+        result["total_edges"] = json!(edges.len());
+        result["edges"] = json!(edges);
+        stages.lap("edges");
+    }
+    result["nodes"] = json!(nodes);
+    Ok(result)
 }
 fn graph_timed(
     db: &Connection,
@@ -409,17 +611,25 @@ fn graph_timed(
         return Err(Error::Validation("Invalid graph view"));
     }
     let inside = q.scope.as_deref();
+    if q.lite && ["memories", "around"].contains(&q.view.as_str()) {
+        return graph_lite(db, q, cap, stages);
+    }
     let wanted = q.responsibility.as_deref();
     // Unfiltered views show assigned loops; unresolved (unknown) ones only on request.
     let keep = |roles: &HashMap<String, Value>, target: &str| match wanted {
         None => role(roles, target) != "unknown",
         Some(w) => w == role(roles, target),
     };
-    let total_nodes: usize = db.query_row(
-        &format!("SELECT count(*) FROM {NODES} WHERE {CURRENT_NODE} AND {IN_SCOPE}"),
-        [inside],
-        |r| r.get(0),
-    )?;
+    // The memories selection counts the same rows, so the scan runs once.
+    let selection = if q.view == "memories" && !q.all {
+        Some(memory_selection(db, inside)?)
+    } else {
+        None
+    };
+    let total_nodes = match &selection {
+        Some((total, _)) => *total,
+        None => count_nodes(db, inside)?,
+    };
     stages.lap("total_nodes");
     // Resolve the current in-scope node set once; checking it per edge with correlated
     // version/scope subqueries took ~16 s on a production-sized graph.
@@ -658,106 +868,23 @@ fn graph_timed(
     }
     let chosen = if all {
         None
-    } else if q.view == "memories" {
-        db.create_scalar_function(
-            "viewer_weight",
-            2,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                weight(ctx.get(0)?, ctx.get(1)?)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
-            },
-        )?;
-        Some(select_ids(
-            db,
-            &format!(
-                "SELECT id FROM (SELECT n.id FROM {NODES} LEFT JOIN node_stats s ON s.node_id=n.id WHERE \
-            {CURRENT_NODE} AND {IN_SCOPE} ORDER BY \
-            viewer_weight(n.pinned,coalesce(s.importance,0.5)*coalesce(s.decay,1)) DESC,n.id LIMIT 200) \
-            UNION SELECT id FROM (SELECT n.id FROM {NODES} WHERE {CURRENT_NODE} AND {IN_SCOPE} ORDER BY \
-            c.recorded_at DESC,n.rowid LIMIT 100)"
-            ),
-            [inside],
-        )?)
+    } else if let Some((_, ids)) = selection {
+        Some(ids)
     } else {
-        let others = select_ids(
-            db,
-            &format!(
-                "SELECT e.dst AS id FROM edge_versions e WHERE e.src IN (SELECT value FROM json_each(?1)) \
-            AND {CURRENT_EDGE} UNION SELECT e.src FROM edge_versions e WHERE e.dst IN (SELECT value \
-            FROM json_each(?1)) AND {CURRENT_EDGE}"
-            ),
-            [serde_json::to_string(&focus)?],
-        )?;
-        let mut chosen = focus.iter().cloned().collect::<Vec<_>>();
-        chosen.extend(
-            current(db, inside, &others)?
-                .into_iter()
-                .filter(|(id, scoped)| *scoped && !focus.contains(id))
-                .map(|(id, _)| id),
-        );
-        Some(chosen)
+        Some(neighborhood(db, inside, &focus)?)
     };
     if chosen.as_ref().is_some_and(|c| c.len() > cap) {
         result["too_large"] = json!(true);
         return Ok(result);
     }
-    let select = format!(
-        "SELECT n.id,n.type,substr(n.text,1,240) AS \
-        text,n.scope,n.pinned,c.recorded_at,coalesce(s.importance,0.5)*coalesce(s.decay,1) AS \
-        weight FROM {NODES} LEFT JOIN node_stats s ON s.node_id=n.id WHERE {CURRENT_NODE} AND \
-        {IN_SCOPE}"
-    );
     stages.lap("select");
-    let found = match &chosen {
-        None => rows(db, &select, [inside])?,
-        Some(chosen) => rows(
-            db,
-            &format!("{select} AND {IN_IDS}"),
-            params![inside, serde_json::to_string(chosen)?],
-        )?,
-    };
-    let mut nodes = Vec::new();
-    for row in found {
-        let weight = weight(
-            row["pinned"].as_i64().unwrap_or(0),
-            row["weight"]
-                .as_f64()
-                .ok_or(Error::Unavailable("Invalid viewer weight"))?,
-        )?;
-        nodes.push(json!({
-            "id":row["id"],
-            "type":row["type"],
-            "label":label(row["text"].as_str().unwrap()),
-            "scope":query_rows::array(&row["scope"] )?,
-            "weight":weight,
-            "at":row["recorded_at"],
-            "behavior":null,
-            "loop":null
-        }));
-    }
-    nodes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let mut nodes = node_values(db, inside, chosen.as_deref())?;
     let returned = nodes
         .iter()
         .map(|n| n["id"].as_str().unwrap().to_owned())
         .collect::<HashSet<_>>();
     stages.lap("nodes");
-    let mut edges = match chosen {
-        None => rows(db, &format!("SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE {CURRENT_EDGE} ORDER BY e.rowid"), [])?
-            .into_iter()
-            .filter(|e| {
-                returned.contains(e["src"].as_str().unwrap())
-                    && returned.contains(e["dst"].as_str().unwrap())
-            })
-            .collect::<Vec<_>>(),
-        Some(_) => rows(
-            db,
-            &format!("SELECT e.id,e.src,e.rel,e.dst FROM edge_versions e WHERE e.src IN (SELECT value FROM \
-                json_each(?1)) AND e.dst IN (SELECT value FROM json_each(?1)) AND {CURRENT_EDGE} ORDER BY \
-                e.rowid"),
-            [serde_json::to_string(&returned)?],
-        )?,
-    };
+    let mut edges = edges_among(db, &returned, chosen.is_none())?;
     stages.lap("edges");
     let behaviors = match behaviors {
         Some(map) => map,
@@ -799,13 +926,21 @@ fn graph_timed(
     result["edges"] = json!(edges);
     Ok(result)
 }
+#[derive(Deserialize, Default)]
+pub struct NodeQuery {
+    pub scope: Option<String>,
+}
 pub fn node(db: &Connection, id: &str, now: &str) -> Result<Value> {
+    scoped_node(db,id,now,None)
+}
+pub fn scoped_node(db: &Connection, id: &str, now: &str, inside: Option<&str>) -> Result<Value> {
+    scope(inside)?;
     let row = one(
         db,
         &format!(
-            "SELECT n.id,n.type,n.text,n.scope FROM node_versions n WHERE n.id=? AND {CURRENT_NODE}"
+            "SELECT n.id,n.type,n.text,n.scope FROM node_versions n WHERE n.id=?2 AND {CURRENT_NODE} AND {IN_SCOPE}"
         ),
-        [id],
+        params![inside,id],
     )?
     .ok_or(Error::NotFound("Memory not found"))?;
     let mut event = one(
@@ -822,10 +957,10 @@ pub fn node(db: &Connection, id: &str, now: &str) -> Result<Value> {
         db,
         &format!(
             "SELECT e.rel,e.src,e.dst,n.id,n.type,substr(n.text,1,240) AS text FROM edge_versions e JOIN \
-        node_versions n ON n.id=CASE WHEN e.src=?1 THEN e.dst ELSE e.src END WHERE (e.src=?1 OR \
-        e.dst=?1) AND {CURRENT_EDGE} AND {CURRENT_NODE} LIMIT 200"
+        node_versions n ON n.id=CASE WHEN e.src=?2 THEN e.dst ELSE e.src END WHERE (e.src=?2 OR \
+        e.dst=?2) AND {CURRENT_EDGE} AND {CURRENT_NODE} AND {IN_SCOPE} LIMIT 200"
         ),
-        [id],
+        params![inside,id],
     )?;
     let behavior = if row["type"] == "experience" {
         behavior_map(db, &[id.to_owned()])?.remove(id)

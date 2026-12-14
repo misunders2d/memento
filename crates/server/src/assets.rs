@@ -90,6 +90,10 @@ impl ClientAssets {
                 "text/javascript; charset=utf-8",
                 include_bytes!("../../../src/memento/ui/app.js"),
             )),
+            "explore.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_bytes!("../../../src/memento/ui/explore.js"),
+            )),
             "app.css" => Some((
                 "text/css; charset=utf-8",
                 include_bytes!("../../../src/memento/ui/app.css"),
