@@ -16,6 +16,22 @@ pub const RAW_FALLBACK: &str = raw_fallback!("");
 pub const HISTORICAL: &str = raw_fallback!(
     "EXISTS (SELECT 1 FROM historical_parking h WHERE h.source=e.source AND h.conversation_id=e.conversation_id AND e.seq<=h.parked_through) AND "
 );
+/// Bulk counterpart to visible_sql. The result contains only non-null IDs.
+/// Resolve both tombstone sets once, without reading referenced episode bodies.
+pub const HIDDEN_MEDIA_SQL: &str = "
+    SELECT cm.node_id AS id FROM captured_media cm WHERE cm.node_id IS NOT NULL
+    GROUP BY cm.node_id HAVING max(
+      cm.sha256 NOT IN (
+        SELECT m.sha256 FROM forgotten_targets f CROSS JOIN media_files m ON m.node_id=f.target
+      ) AND EXISTS(
+        SELECT 1 FROM captured_media_refs r WHERE r.sha256=cm.sha256
+        AND EXISTS(SELECT 1 FROM episodes e WHERE e.id=r.episode_id)
+        AND r.episode_id NOT IN (
+          SELECT e.id FROM forgotten_sources f CROSS JOIN episodes e
+          ON e.source=f.source AND e.event_id=f.event_id
+        )
+      )
+    )=0";
 pub fn visible_sql(node: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM captured_media cm WHERE cm.node_id={node}) OR EXISTS (SELECT 1 FROM captured_media cm JOIN captured_media_refs r ON r.sha256=cm.sha256 JOIN episodes e ON e.id=r.episode_id WHERE cm.node_id={node} AND NOT EXISTS (SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) AND NOT EXISTS (SELECT 1 FROM media_files m JOIN forgotten_targets f ON f.target=m.node_id WHERE m.sha256=cm.sha256)))"

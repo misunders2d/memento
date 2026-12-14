@@ -7,7 +7,7 @@
 //     viewport-sized cells so every name and count fits by construction.
 (function () {
   'use strict';
-  const FOV = 50 * Math.PI / 180, K = 26, PITCH = 1.35, LABEL_CHARS = 34, FOCUS_CHARS = 72, HUBS = 8;
+  const FOV = 50 * Math.PI / 180, K = 26, PITCH = 1.35, LABEL_CHARS = 34, HUBS = 8;
   const LINKED_POSE = {yaw: 0.26, pitch: 0.2}, FLAT_POSE = {yaw: 0, pitch: 0}, GRID_MAX = 30;
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -165,7 +165,7 @@
     const cam = {x: 0, y: 0, z: 0, d: 400, yaw: LINKED_POSE.yaw, pitch: LINKED_POSE.pitch};
     let nodes = [], edges = [], byId = new Map(), focus = -1, hover = -1, cursor = -1, flat = false, pose = LINKED_POSE;
     let grid = false, cellW = 200;
-    let W = 0, H = 0, f = 1, fitD = 400, home = {x: 0, y: 0, z: 0}, center = [0, 0, 0], fitted = false, labelHits = [];
+    let W = 0, H = 0, f = 1, fitD = 400, home = {x: 0, y: 0, z: 0}, center = [0, 0, 0], fitted = false, aim = -1, labelHits = [];
     let theme = null, posAnim = null, camAnim = null, spin = 0, tilt = 0, raf = 0, dead = false;
 
     // Deep midnight with teal links and coral selection in dark; paper and ink with the same accents in light.
@@ -201,6 +201,7 @@
         if (flat) { arrange(); for (const node of nodes) node.p = node.to.slice(); posAnim = null; }
         frame0();
         if (fitted) { camAnim = null; Object.assign(cam, home, {d: fitD}, pose); }
+        else if (aim >= 0 && aim < nodes.length) { camAnim = null; const p = nodes[aim].to; Object.assign(cam, {x: p[0], y: p[1], z: p[2], d: fitAround(p)}); }
       }
       render();
     }
@@ -223,10 +224,16 @@
 
     // Overlay-aware margins: the status pill sits top-left and the zoom tools bottom-right inside this container.
     function margins() {
-      const small = W < 560;
-      return flat ? {l: 12, r: small ? 56 : 64, t: small ? 48 : 52, b: 12}
+      const small = W < 560, m = flat ? {l: 12, r: small ? 56 : 64, t: small ? 48 : 52, b: 12}
         : {l: small ? 40 : 96, r: small ? 64 : 128, t: small ? 56 : 64, b: small ? 28 : 40};
+      // A wide floating bar the page reports (such as a legend) reserves its band; small corner controls are covered above.
+      for (const [x, y, w, h] of overlays()) {
+        if (w < W * 0.4) continue;
+        if (y + h / 2 > H / 2) m.b = Math.max(m.b, H - y + 8); else m.t = Math.max(m.t, y + h + 8);
+      }
+      return m;
     }
+    function overlays() { try { return options.overlayBoxes?.() || []; } catch { return []; } }
     // Frame the home pose to the viewport rectangle (not a bounding sphere): centre on the projected box,
     // then pull back just far enough that every node, with its drawn radius, clears the margins on each side.
     function frame0() {
@@ -320,7 +327,7 @@
       schedule();
     }
     const limitD = d => clamp(d, K * 0.8, fitD * 4);
-    const moved = () => { fitted = false; };
+    const moved = () => { fitted = false; aim = -1; };
 
     function render() {
       if (!theme || W < 2 || H < 2) return;
@@ -460,15 +467,17 @@
     // Collision-safe labels: node discs are obstacles, candidates are tried around each node in a stable priority order
     // so orbiting does not make them flicker. Prioritize hubs, but never force them over another label.
     function labels(order, hot, ring) {
-      const t = theme, boxes = options.overlayBoxes?.() || [], out = [], F = fonts();
+      const t = theme, boxes = overlays().slice(), discs = [], out = [], F = fonts();
       for (const node of order) if (node.s.r >= 3) {
         const {x, y, r} = node.s;
-        boxes.push([x - r - 1, y - r - 1, 2 * r + 2, 2 * r + 2]);
+        discs.push([x - r - 1, y - r - 1, 2 * r + 2, 2 * r + 2, node.hub || flat]);
       }
-      const free = (x, y, w, h) => x >= 4 && y >= 4 && x + w <= W - 4 && y + h <= H - 4 &&
-        !boxes.some(b => x < b[0] + b[2] + 3 && x + w + 3 > b[0] && y < b[1] + b[3] + 2 && y + h + 2 > b[1]);
+      const hits = (x, y, w, h) => b => x < b[0] + b[2] + 3 && x + w + 3 > b[0] && y < b[1] + b[3] + 2 && y + h + 2 > b[1];
+      // Hub names may cross a small leaf dot, but never another label, a hub or a page control.
+      const free = (x, y, w, h, hub) => x >= 4 && y >= 4 && x + w <= W - 4 && y + h <= H - 4 &&
+        !boxes.some(hits(x, y, w, h)) && !discs.some(b => (!hub || b[4]) && hits(x, y, w, h)(b));
       const place = (item, spots, must) => {
-        for (const [x, y] of spots) if (free(x, y, item.w, item.h)) return keep(item, x, y);
+        for (const [x, y] of spots) if (free(x, y, item.w, item.h, item.hub)) return keep(item, x, y);
         if (must) {
           // Before overlapping anything, slide the preferred spot up or down by a line or two.
           for (const k of [1, -1, 2, -2]) for (const [x, y] of spots.slice(0, 2)) if (free(x, y + k * (item.h + 3), item.w, item.h)) return keep(item, x, y + k * (item.h + 3));
@@ -538,6 +547,7 @@
         const font = hub ? F.hub : F.leaf, chars = hub ? 44 : LABEL_CHARS;
         const color = ring && !inRing ? mix(t.muted, t.bgMid, 0.25) : hub ? t.text : node.fog > 0.45 ? mix(t.muted, t.bgMid, 0.2) : mix(t.text, t.muted, 0.35);
         const item = textLabel(node, font, Math.min(W * 0.4, 360), color, 'halo');
+        item.hub = hub;
         item.lines[0].text = clip(item.lines[0].text, chars);
         item.w = width(item.lines[0].text, font) + 6;
         if (counted(node)) { item.lines.push({text: countText(node.count), font: F.count, color: t.muted}); item.h = 34; item.w = Math.max(item.w, width(countText(node.count), F.count) + 6); }
@@ -894,9 +904,10 @@
       // A fresh view frames everything (the focus is always inside that frame); travelling within a view aims at the new focus.
       const fresh = first || wasFlat !== flat;
       if (fresh) Object.assign(cam, home, {d: fitD * 1.25}, pose);
+      aim = -1;
       if (focus >= 0 && !fresh) {
         const p = nodes[focus].to;
-        fitted = false;
+        fitted = false; aim = focus;
         flyTo({x: p[0], y: p[1], z: p[2], d: fitAround(p)}, 800);
       } else {
         fitted = true;
@@ -912,7 +923,7 @@
 
     function reset() {
       if (dead) return;
-      fitted = true;
+      fitted = true; aim = -1;
       flyTo(Object.assign({}, home, {d: fitD}, pose), 700);
     }
     function zoom(factor) {

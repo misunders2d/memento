@@ -345,22 +345,11 @@ fn hidden_population_sql() -> String {
            WHERE n.id=f.target AND {latest_in_scope}
            UNION ALL
            SELECT 1 FROM (
-             SELECT cm.node_id AS id FROM captured_media cm WHERE cm.node_id IS NOT NULL
-             GROUP BY cm.node_id HAVING max(
-               cm.sha256 NOT IN (
-                 SELECT m.sha256 FROM forgotten_targets f CROSS JOIN media_files m ON m.node_id=f.target
-               ) AND EXISTS(
-                 SELECT 1 FROM captured_media_refs r WHERE r.sha256=cm.sha256
-                 AND EXISTS(SELECT 1 FROM episodes e WHERE e.id=r.episode_id)
-                 AND r.episode_id NOT IN (
-                   SELECT e.id FROM forgotten_sources f CROSS JOIN episodes e
-                   ON e.source=f.source AND e.event_id=f.event_id
-                 )
-               )
-             )=0
+             {hidden_media}
            ) c CROSS JOIN node_versions n WHERE n.id=c.id AND {latest_in_scope}
            AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)
-           LIMIT ?2)"
+           LIMIT ?2)",
+        hidden_media = memento_ann::eligibility::HIDDEN_MEDIA_SQL,
     )
 }
 

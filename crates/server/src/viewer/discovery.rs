@@ -1,7 +1,7 @@
 //! Bounded read-only browsing and connection finding on the current viewer snapshot.
 use super::{CURRENT_EDGE, CURRENT_NODE, IN_SCOPE, label, scope};
 use crate::query_rows::{array, rows};
-use memento_ann::eligibility::visible_sql;
+use memento_ann::eligibility::{HIDDEN_MEDIA_SQL, visible_sql};
 use memento_core::{Error, Result};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -77,8 +77,9 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
     if q.kind == "library" && q.category.is_none() {
         let groups = rows(db, &format!(
             "SELECT n.type, coalesce(strftime('%Y-%m',c.recorded_at),'undated') AS month, count(*) AS count
-             FROM node_versions n JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 ON c.id=n.commit_id
-             WHERE {} GROUP BY n.type,month ORDER BY month DESC,n.type",node_filter()
+             FROM node_versions n NOT INDEXED CROSS JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 ON c.id=n.commit_id
+             WHERE {CURRENT_NODE} AND {IN_SCOPE} AND n.id NOT IN ({HIDDEN_MEDIA_SQL})
+             GROUP BY n.type,month ORDER BY month DESC,n.type"
         ),[inside])?;
         return Ok(json!({"groups":groups,"nodes":[],"edges":[]}));
     }
@@ -367,6 +368,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(discover(&db, &group).unwrap()["nodes"][0]["id"], "c");
+        // Shared media stays visible through any surviving reference.
+        let media_count = || {
+            get("library", None)["groups"].as_array().unwrap().iter()
+                .find(|g| g["type"] == "media").map_or(0, |g| g["count"].as_i64().unwrap())
+        };
+        assert_eq!(media_count(), 1);
+        db.execute_batch("INSERT INTO captured_media VALUES('file','blob'),(NULL,'pending');
+            INSERT INTO captured_media_refs VALUES('missing','blob'),('old','blob'),('live','blob');
+            INSERT INTO episodes VALUES('old','1','src'),('live','2','src');
+            INSERT INTO forgotten_sources VALUES('src','1')").unwrap();
+        assert_eq!(media_count(), 1);
+        db.execute_batch("INSERT INTO forgotten_sources VALUES('src','2')").unwrap();
+        assert_eq!(media_count(), 0);
+        assert_eq!(get("recent", None)["nodes"][0]["id"], "item60");
+        db.execute_batch("DELETE FROM forgotten_sources").unwrap();
+        assert_eq!(media_count(), 1);
         let first = get("recent", None);
         assert_eq!(first["nodes"].as_array().unwrap().len(), PAGE);
         let q: DiscoveryQuery = serde_json::from_value(json!({
