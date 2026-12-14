@@ -2120,6 +2120,57 @@ impl Retrieval {
     }
 }
 impl Retrieval {
+    // Exact names occupy the first two slots before any ranked row. If they
+    // fill an ordinary explicit request, scoring cannot change its result.
+    // Keep the normal Hot checkpoint/lag checks and read names after releasing
+    // the index lock. A miss falls through to a new, self-contained read.
+    fn explicit_names(
+        projection: &Projection,
+        request: &RecallRequest,
+        deadline: Instant,
+        timings: &RecallTimings,
+    ) -> Result<Option<Vec<Value>>> {
+        if request.automatic || !(1..=2).contains(&request.limit) || request.effort == "deep"
+            || request.since.is_some() || request.source.is_some() || Period::of(request)?.is_some()
+        {
+            return Ok(None);
+        }
+        let at = Instant::now();
+        let mut wait = SnapshotTiming::default();
+        let result = projection.snapshot_hot_timed(
+            false, deadline, false, &mut wait,
+            |_, _| Ok(()),
+            |tx, (), _| {
+                timings.absorb_notes(true);
+                let start = Instant::now();
+                let named = anchors::legacy_until(
+                    tx.sql(), &request.query, request.limit, request.scope.as_deref(), false, deadline,
+                );
+                timings.lap(Stage::NameAnchors, start);
+                timings.absorb_notes(false);
+                let mut rows = named?.anchors;
+                if rows.len() != request.limit {
+                    return Ok(None);
+                }
+                if request.explain {
+                    Self::explain_positional(&mut rows, false);
+                }
+                Ok(Some(rows))
+            },
+        );
+        timings.index(&wait);
+        if !matches!(result, Ok(None)) {
+            timings.cut("hot", at.elapsed(), &wait, result.is_ok());
+            timings.lap(Stage::FirstPass, at);
+            timings.pass("hot");
+            timings.count(Count::Passes, 1);
+            if result.is_ok() {
+                timings.count(Count::Named, request.limit);
+            }
+        }
+        result
+    }
+
     /// Names-first early pass: the exact-name contexts the whole-prompt name index finds
     /// on a fresh read, returned before any embedding or broad SQL. `None` (the early pass
     /// then runs as before) when the request is not an automatic early request, a period
@@ -2204,6 +2255,9 @@ impl Recall for Retrieval {
         // The early pass is useful only inside the client's three-second wait.
         let early_deadline = deadline.min(at + EARLY_DEADLINE);
         if let Some(rows) = Self::early_names(&self.store, request, early_deadline, timings)? {
+            return Ok(rows);
+        }
+        if let Some(rows) = Self::explicit_names(&self.projection, request, deadline, timings)? {
             return Ok(rows);
         }
         let at = Instant::now();
@@ -2616,85 +2670,66 @@ fn keyword_rows(
     scope: Option<&str>,
     allowed: Option<&str>,
 ) -> Result<Vec<(String, String, i64)>> {
-    let db = tx.sql();
-    // A period restricts lexical admission before its bm25 LIMIT, as for ANN.
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let within = |column: &str| {
-        allowed
-            .map(|_| format!(" AND {column} IN (SELECT value FROM json_each(?4))"))
+        allowed.map(|_| format!(" AND {column} IN (SELECT value FROM json_each(?3))"))
             .unwrap_or_default()
     };
-    let rows = |sql: String| match allowed {
-        Some(ids) => records::rows(db, &sql, params![query, scope, limit, ids]),
-        None => records::rows(db, &sql, params![query, scope, limit]),
-    };
+    // FTS5 supplies the default bm25 order. Keep it outermost so SQLite
+    // checks live eligibility only until the last admitted rank changes.
+    // Sorting by both rank and ID in SQL forces all matches through the joins.
     let mut out = Vec::new();
-    // Fast path for unscoped, unperioded node_fts queries: rank top-K inside FTS5 first so
-    // stopword OR queries do not join tens of thousands of node_versions rows from disk before
-    // sorting. Fall back to the full join only if fewer than `limit` active rows survived and
-    // FTS5 hit the top-K cap (guaranteeing exact identical results).
-    let mut node_done = false;
-    if scope.is_none() && allowed.is_none() {
-        let top_k = (limit * 4).max(256);
-        let fast_sql = format!(
-            "WITH top_fts AS MATERIALIZED (SELECT id,version,rank AS r FROM node_fts WHERE \
-            node_fts MATCH ?1 ORDER BY rank LIMIT ?2) SELECT f.id,f.version,(n.id IS NOT NULL) AS \
-            ok FROM top_fts f LEFT JOIN node_versions n ON n.id=f.id AND n.version=f.version AND \
-            n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
-            x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets ft WHERE ft.target=n.id) \
-            AND {} ORDER BY f.r,f.id",
-            visible_sql("n.id")
-        );
-        let top_rows = records::rows(db, &fast_sql, params![query, top_k])?;
-        let exhausted = top_rows.len() < top_k;
-        let kept: Vec<(String, String, i64)> = top_rows
-            .into_iter()
-            .filter(|r| r["ok"] == 1)
-            .take(limit)
-            .map(|row| ("node".into(), key(&row).into(), row["version"].as_i64().unwrap()))
-            .collect();
-        if kept.len() == limit || exhausted {
-            out.extend(kept);
-            node_done = true;
+    let mut collect = |kind: &str, sql: String| -> Result<()> {
+        let mut statement = tx.sql().prepare_cached(&sql)?;
+        let mut rows = match allowed {
+            Some(ids) => statement.query(params![query, scope, ids])?,
+            None => statement.query(params![query, scope])?,
+        };
+        let mut kept: Vec<(f64, String, i64)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let rank = row.get::<_, f64>(0)?;
+            if kept.len() == limit && rank > kept[limit - 1].0 {
+                break;
+            }
+            // Equal scores can straddle any fixed window. Consume the entire
+            // boundary tie in ID order, retaining at most limit eligible rows.
+            let id = row.get::<_, String>(1)?;
+            let pos = kept.partition_point(|(r, k, _)| *r < rank || (*r == rank && k <= &id));
+            if pos < limit {
+                kept.insert(pos, (rank, id, row.get(2)?));
+                kept.truncate(limit);
+            }
         }
-    }
-    if !node_done {
-        for row in rows(format!(
-            "SELECT n.id,n.version FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND \
-            n.version=node_fts.version WHERE node_fts MATCH ?1 AND n.state='active' AND \
-            n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT \
-            EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?2 IS NULL OR \
-            EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} ORDER BY bm25(node_fts),n.id \
-            LIMIT ?3",
-            visible_sql("n.id"),
-            within("n.id")
-        ))? {
-            out.push((
-                "node".into(),
-                key(&row).into(),
-                row["version"].as_i64().unwrap(),
-            ));
-        }
-    }
-    for row in rows(format!(
-        "SELECT c.id FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE \
-        candidate_fts MATCH ?1 AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM \
-        json_each(c.scope) WHERE value=?2)){} ORDER BY bm25(candidate_fts),c.id LIMIT ?3",
+        out.extend(kept.into_iter().map(|(_, id, version)| (kind.to_owned(), id, version)));
+        Ok(())
+    };
+    collect("node", format!(
+        "SELECT node_fts.rank,n.id,n.version FROM node_fts CROSS JOIN node_versions n ON \
+        n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND \
+        n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
+        x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) \
+        AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} \
+        ORDER BY node_fts.rank",
+        visible_sql("n.id"), within("n.id")
+    ))?;
+    collect("candidate", format!(
+        "SELECT candidate_fts.rank,c.id,1 FROM candidate_fts CROSS JOIN candidates c ON \
+        c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND {ACTIVE_CANDIDATE} AND \
+        (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)){} \
+        ORDER BY candidate_fts.rank",
         within("c.id")
-    ))? {
-        out.push(("candidate".into(), key(&row).into(), 1));
-    }
-    for row in rows(format!(
-        "SELECT s.id,n.version FROM segment_fts JOIN segments s ON s.id=segment_fts.id JOIN \
-        media_files f ON f.node_id=s.node_id JOIN node_versions n ON n.id=s.node_id WHERE \
-        segment_fts MATCH ?1 AND n.state='active' AND n.version=(SELECT max(x.version) FROM \
-        node_versions x WHERE x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE \
-        f.target=n.id) AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE \
-        value=?2)){} ORDER BY bm25(segment_fts),s.id LIMIT ?3",
-        visible_sql("n.id"),
-        within("n.id")
-    ))? {
-        out.push(("segment".into(), key(&row).into(), 1));
-    }
+    ))?;
+    collect("segment", format!(
+        "SELECT segment_fts.rank,s.id,n.version FROM segment_fts CROSS JOIN segments s ON \
+        s.id=segment_fts.id CROSS JOIN media_files f ON f.node_id=s.node_id CROSS JOIN \
+        node_versions n ON n.id=s.node_id WHERE segment_fts MATCH ?1 AND n.state IS 'active' AND \
+        n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT EXISTS\
+        (SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?2 IS NULL OR EXISTS\
+        (SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} ORDER BY segment_fts.rank",
+        visible_sql("n.id"), within("n.id")
+    ))?;
     Ok(out)
 }
 
@@ -2921,6 +2956,63 @@ mod tests {
             assert!((number(&rows[1], "cosine", 0.) - 0.72).abs() < 1e-6);
             assert!(number(&rows[0], "decay", 1.) < number(&rows[1], "decay", 1.));
         }
+    }
+    #[test]
+    fn ranked_keywords_keep_the_full_boundary_tie_and_filter_before_limit() {
+        let f = Fixture::new();
+        f.store.write(|tx| {
+            tx.sql().execute_batch(r#"
+                WITH RECURSIVE k(i) AS (VALUES(400) UNION ALL SELECT i-1 FROM k WHERE i>1)
+                INSERT INTO node_versions
+                SELECT printf('row%03d',i),1,'fixture','knowledge',
+                    CASE WHEN i=399 THEN 'brass brass' ELSE 'brass hinge' END,
+                    CASE WHEN i=1 THEN 'retired' ELSE 'active' END,NULL,NULL,NULL,0,
+                    CASE WHEN i%2=0 THEN '["personal"]' ELSE '["professional"]' END FROM k;
+                INSERT INTO forgotten_targets VALUES('row002','fixture','node');
+            "#)?;
+            Ok(())
+        }).unwrap();
+        f.store.read(|tx| {
+            let ids = |scope: Option<&str>, allowed: Option<&str>| -> Result<Vec<String>> {
+                Ok(keyword_rows(tx, "brass", 2, scope, allowed)?
+                    .into_iter().map(|(_, id, _)| id).collect())
+            };
+            assert_eq!(ids(None, None)?, ["row399", "row003"]);
+            assert_eq!(ids(Some("personal"), None)?, ["row004", "row006"]);
+            assert_eq!(ids(None, Some(r#"["row002","row042","row045"]"#))?, ["row042", "row045"]);
+            Ok(())
+        }).unwrap();
+    }
+    #[test]
+    fn explicit_names_only_shortcut_when_they_fill_the_requested_slots() {
+        let mut f = Fixture::new();
+        f.add("Relay Studio", "project", "2020-01-01T00:00:00Z", 0.1, 0.2, "personal");
+        f.add("The relay uses brass hinges", "knowledge", "2026-10-26T00:00:00Z", 1., 0.99, "personal");
+        f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+        let mut request = RecallRequest {
+            query: "Relay Studio".into(), limit: 1, effort: "normal".into(), explain: true,
+            ..Default::default()
+        };
+        let run = |r: &RecallRequest| {
+            Retrieval::explicit_names(&f.projection, r, Instant::now() + Duration::from_secs(5),
+                                      &RecallTimings::default()).unwrap()
+        };
+        let reference = TimedRecall(f.projection.clone()).recall(
+            &request, Instant::now() + Duration::from_secs(5),
+        ).unwrap();
+        assert_eq!(reference[0]["match"], "entity_name");
+        assert_eq!(run(&request).unwrap(), reference);
+        request.scope = Some("professional".into());
+        assert!(run(&request).is_none());
+        request.scope = None;
+        request.limit = 2;
+        assert!(run(&request).is_none());
+        request.limit = 1;
+        request.automatic = true;
+        assert!(run(&request).is_none());
+        request.automatic = false;
+        request.effort = "deep".into();
+        assert!(run(&request).is_none());
     }
     #[test]
     fn relevance_first_preserves_exact_anchor_priority_over_stronger_semantic_rows() {

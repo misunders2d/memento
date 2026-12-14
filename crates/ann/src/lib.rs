@@ -655,21 +655,9 @@ impl Projection {
             return Ok(false);
         }
         let cut = tx.fence(tier)?;
-        if checkpoint.cursor != cut || checkpoint.pending.is_some() {
-            return Ok(false);
-        }
-        let acknowledged = tx.sql().query_row(
-            "SELECT id,nonce,generation FROM projection_ack WHERE tier=?",
-            [tier.as_str()],
-            |r| {
-                Ok(EventFence {
-                    id: r.get(0)?,
-                    nonce: r.get(1)?,
-                    generation: r.get(2)?,
-                })
-            },
-        )?;
-        Ok(acknowledged == cut)
+        // A flushed checkpoint is searchable even before maintenance reclaims
+        // its events. A pinned reader cannot see another reader's later ACK.
+        Ok(checkpoint.cursor == cut && checkpoint.pending.is_none())
     }
     fn sync(
         &self,
@@ -679,7 +667,6 @@ impl Projection {
         path: &Path,
         deadline: Option<Instant>,
         foreground: bool,
-        ack: bool,
     ) -> Result<bool> {
         check(deadline)?;
         let shard = state.shard.as_ref().ok_or_else(unavailable)?;
@@ -689,24 +676,6 @@ impl Projection {
         }
         let cut = tx.fence(tier)?;
         if checkpoint.cursor == cut && checkpoint.pending.is_none() {
-            if ack {
-                let acknowledged = tx.sql().query_row(
-                    "SELECT id,nonce,generation FROM projection_ack WHERE tier=?",
-                    [tier.as_str()],
-                    |r| {
-                        Ok(EventFence {
-                            id: r.get(0)?,
-                            nonce: r.get(1)?,
-                            generation: r.get(2)?,
-                        })
-                    },
-                )?;
-                // Skip the writer on healthy read-only recall. A durable index
-                // cursor whose SQL acknowledgment lagged a crash still recovers.
-                if acknowledged != cut {
-                    self.store.write(|writer| writer.acknowledge(tier, &cut))?;
-                }
-            }
             return Ok(true);
         }
         // Background pages yield to optimization every 256 points. Foreground
@@ -760,10 +729,6 @@ impl Projection {
         checkpoint.pending = None;
         persist(path, &checkpoint)?;
         state.checkpoint = Some(checkpoint);
-        if ack {
-            self.store
-                .write(|writer| writer.acknowledge(tier, &through))?;
-        }
         check(deadline)?;
         Ok(through == cut)
     }
@@ -778,20 +743,35 @@ impl Projection {
     ) -> Result<bool> {
         let shard = self.tier(tier);
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
-        let (result, native) = {
+        let (result, native, ack) = {
             // An idle poll must not queue a writer behind a long-running search.
             let state = shard.state.read().map_err(|_| unavailable())?;
-            match self.store.read(|tx| self.caught_up(tx, tier, &state)) {
-                Ok(false) => {
+            let current = self.store.read(|tx| {
+                if !self.caught_up(tx, tier, &state)? {
+                    return Ok(None);
+                }
+                // Includes a foreground catch-up or a crash after checkpoint publication.
+                let dirty: bool = tx.sql().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projection_events WHERE tier=?)",
+                    [tier.as_str()], |r| r.get(0),
+                )?;
+                Ok(Some(dirty))
+            });
+            match current {
+                Ok(None) => {
                     // A foreground sync can win the upgrade. Recheck on a fresh cut.
                     drop(state);
                     let mut state = shard.state.write().map_err(|_| unavailable())?;
                     let result = self.store.read(|tx| {
-                        self.sync(tx, tier, &mut state, &shard.path, None, false, true)
+                        self.sync(tx, tier, &mut state, &shard.path, None, false)
                     });
-                    (result, state.shard.clone())
+                    (result, state.shard.clone(), state.checkpoint.as_ref().map(|c| c.cursor.clone()))
                 }
-                result => (result, state.shard.clone()),
+                Ok(Some(dirty)) => {
+                    let ack = state.checkpoint.as_ref().filter(|_| dirty).map(|c| c.cursor.clone());
+                    (Ok(true), state.shard.clone(), ack)
+                }
+                Err(e) => (Err(e), None, None),
             }
         };
         shard.notify();
@@ -799,6 +779,12 @@ impl Projection {
         // optimization. No SQL snapshot or State guard survives this boundary.
         // The maintenance permit prevents rebuild from reusing its absolute path.
         let result = result.and_then(|ready| {
+            // Only maintenance and rebuild acknowledge, serialized by the same
+            // permit. A newer foreground cursor leaves its later events intact.
+            // Never wait for the SQLite writer while holding the search lock.
+            if let Some(cursor) = ack {
+                self.store.write(|writer| writer.acknowledge(tier, &cursor))?;
+            }
             maintenance(native.as_deref().ok_or_else(unavailable)?)?;
             Ok(ready)
         });
@@ -871,7 +857,7 @@ impl Projection {
                     return Err(unavailable());
                 }
                 let synced = self.store.read(|tx| {
-                    self.sync(tx, tier, &mut staging_state, &staging, None, false, false)
+                    self.sync(tx, tier, &mut staging_state, &staging, None, false)
                 })?;
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
@@ -922,7 +908,7 @@ impl Projection {
         deadline: Instant,
     ) -> Result<()> {
         let shard = self.tier(tier);
-        let synced = self.sync(tx, tier, state, &shard.path, Some(deadline), true, true);
+        let synced = self.sync(tx, tier, state, &shard.path, Some(deadline), true);
         shard
             .ready
             .store(matches!(synced, Ok(true)), Ordering::Release);
@@ -1374,6 +1360,7 @@ mod recovery_tests {
         assert_eq!(top(&index).unwrap(), "new");
         let cp = load_checkpoint(&index.hot.path).unwrap().unwrap();
         assert!(cp.pending.is_none());
+        assert!(index.synchronize(Tier::Hot).unwrap());
         assert!(
             store
                 .read(|tx| Ok(tx.dirty(Tier::Hot, i64::MAX)?.is_empty()))
@@ -1410,6 +1397,31 @@ mod recovery_tests {
         assert_eq!(top(&index).unwrap(), "old");
     }
     #[test]
+    fn foreground_sync_sees_new_rows_while_sql_writer_is_busy() {
+        let (_dir, store, index) = fixture();
+        add(&store, "old", 1, 0.7);
+        index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+        add(&store, "new", 2, 0.9);
+        std::thread::scope(|scope| {
+            let (done, ready) = std::sync::mpsc::channel();
+            store.write(|_| {
+                let index = &index;
+                scope.spawn(move || {
+                    let hits = (top(index), top(index));
+                    done.send(hits).unwrap();
+                });
+                let (first, next) = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(first?, "new");
+                assert_eq!(next?, "new");
+                Ok(())
+            }).unwrap();
+        });
+        let dirty = || store.read(|tx| Ok(!tx.dirty(Tier::Hot, i64::MAX)?.is_empty())).unwrap();
+        assert!(dirty());
+        assert!(index.synchronize(Tier::Hot).unwrap());
+        assert!(!dirty());
+    }
+    #[test]
     fn durable_index_cursor_before_sql_ack_is_reconciled_without_empty_result() {
         let (_dir, store, index) = fixture();
         add(&store, "old", 1, 0.7);
@@ -1425,7 +1437,6 @@ mod recovery_tests {
                         &mut state,
                         &index.hot.path,
                         None,
-                        false,
                         false
                     )?);
                     Ok(())
@@ -1440,6 +1451,7 @@ mod recovery_tests {
         drop(index);
         let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
         assert_eq!(top(&index).unwrap(), "new");
+        assert!(index.synchronize(Tier::Hot).unwrap());
         assert!(
             store
                 .read(|tx| Ok(tx.dirty(Tier::Hot, i64::MAX)?.is_empty()))

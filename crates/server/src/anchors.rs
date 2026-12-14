@@ -222,7 +222,7 @@ impl NamePopulation {
         &mut self,
         db: &Connection,
         scope: Option<&str>,
-        df: impl Fn(i64) -> Result<i64>,
+        mut df: impl FnMut(i64) -> Result<i64>,
         stage: Option<Stage>,
     ) -> Result<bool> {
         const FLOOR: i64 = PopulationBounds::FLOOR;
@@ -333,7 +333,7 @@ fn hidden_population(db: &Connection, scope: Option<&str>, limit: i64) -> Result
 /// tables outermost. Scope matching is the counter's own: text that is not JSON carries no
 /// scope value (and never fails the read).
 fn hidden_population_sql() -> String {
-    let latest_in_scope = "n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND n.state='active' \
+    let latest_in_scope = "n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND n.state IS 'active' \
         AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(n.scope, 2) THEN n.scope ELSE '[]' END) WHERE value=?1))";
     format!(
         "SELECT count(*) FROM (\
@@ -458,7 +458,7 @@ fn eligible_population_matches_the_full_predicate_through_visibility_changes() {
             let mut q = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {}", hidden_population_sql()))?;
             let plan = q.query_map(params![Some("personal"), -1], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(plan.iter().all(|step| !(step.starts_with("SCAN n") || step.starts_with("SCAN x") || step.contains("SCAN node_versions"))), "{plan:#?}");
-            assert!(plan.iter().any(|step| step.contains("SEARCH n USING INDEX sqlite_autoindex_node_versions_1 (id=?")), "{plan:#?}");
+            assert!(plan.iter().any(|step| step.contains("SEARCH n USING COVERING INDEX node_versions_recall_population_v2 (state=? AND id=?")), "{plan:#?}");
             Ok(())
         })
         .unwrap();
@@ -752,22 +752,26 @@ fn common_name(
         return Ok(false);
     }
     let active = format!(
-        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
+        "n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
     );
-    let linked = "EXISTS(SELECT 1 FROM edge_versions e WHERE e.src=n.id AND e.dst=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id)) OR EXISTS(SELECT 1 FROM edge_versions e WHERE e.dst=n.id AND e.src=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id))";
+    // Probe from each posting. Starting from the same high-degree anchor
+    // for every spelling match scans its whole neighborhood repeatedly.
+    let linked = "EXISTS(SELECT 1 FROM edge_versions e INDEXED BY edge_src WHERE e.src=n.id AND e.dst=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id)) OR EXISTS(SELECT 1 FROM edge_versions e INDEXED BY edge_dst WHERE e.dst=n.id AND e.src=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id))";
     let id = item["id"].as_str().unwrap_or("");
     // Incidental df up to `cap`: folded FTS hits are read in one fixed window (`SCAN`, the same
     // for every threshold, review B3) and only exact-spelling rows count. Unrelated growth then
     // only raises the threshold and never changes the count, so it can only return a name to
     // main's order; a long run of folded variants can only lower the count.
     const SCAN: i64 = 4096;
+    // The second rarity probe can only raise the cap. Resume this same
+    // fixed window, including folded spellings skipped by the first probe.
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT node_fts.text FROM node_fts CROSS JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} AND n.id<>?3 AND NOT ({linked}) LIMIT ?4"
+    ))?;
+    let mut rows = statement.query(params![quoted(token), scope, id, SCAN])?;
+    let mut count = 0;
     let df = |cap: i64| -> Result<i64> {
-        let mut statement = db.prepare(&format!(
-            "SELECT n.text FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {active} AND n.id<>?3 AND NOT ({linked}) LIMIT ?4"
-        ))?;
-        let mut rows = statement.query(params![quoted(token), scope, id, SCAN])?;
-        let mut count = 0;
         while let Some(row) = rows.next()? {
             if tokens(&row.get::<_, String>(0)?).contains(token) {
                 count += 1;
@@ -1662,7 +1666,7 @@ fn partials(
     terms.sort();
     let matched = terms.join(" OR ");
     let active = format!(
-        "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
+        "n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
     );
     let entity = "(n.type IN ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t WHERE t.name=n.type AND t.category='entity'))";
