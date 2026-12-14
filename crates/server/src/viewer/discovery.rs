@@ -109,10 +109,18 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
     // The type index sorts every decision by rowid before applying LIMIT.
     // Walk backwards from the page cursor instead. Linked reads still use the ID index.
     let scan = if anchor.is_some() { "" } else { "NOT INDEXED" };
+    // SQLite otherwise probes media and episode provenance before joining the
+    // commit. CASE skips those random reads for every discarded recording date.
+    let filter = match q.kind.as_str() {
+        "timeline" | "revisit" => {
+            format!("CASE WHEN {predicate} THEN {} ELSE 0 END", node_filter())
+        }
+        _ => format!("{} AND {predicate}", node_filter()),
+    };
     let sql = format!(
         "SELECT n.rowid AS cursor,n.id,n.type,n.scope,substr(n.text,1,240) AS label,c.recorded_at AS at
          FROM node_versions n {scan} JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 ON c.id=n.commit_id
-         WHERE n.rowid<?2 AND {} AND {predicate} {linked} ORDER BY n.rowid DESC LIMIT ?5", node_filter()
+         WHERE n.rowid<?2 AND {filter} {linked} ORDER BY n.rowid DESC LIMIT ?5"
     );
     let mut nodes = rows(
         db,
@@ -300,6 +308,7 @@ mod tests {
         assert_eq!(get("timeline", None)["nodes"], json!([]));
         db.execute_batch("INSERT INTO forgotten_targets VALUES('b')")
             .unwrap();
+        assert_eq!(get("revisit", None)["nodes"], json!([]));
         assert_eq!(get("path", None)["path"], json!([]));
         assert_eq!(get("conflicts", None)["edges"], json!([]));
         assert_eq!(get("recent", None)["nodes"].as_array().unwrap().len(), 2);
