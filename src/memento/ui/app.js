@@ -2,7 +2,7 @@
 // Read-only viewer. All memory text is untrusted: build DOM with text nodes only, never HTML strings.
 
 const TYPES = ['experience', 'knowledge', 'decision', 'media', 'person', 'organization', 'project', 'concept', 'place', 'tool'];
-const TYPE_COLORS = ['#9b59d0', '#2f6fde', '#d64545', '#7a8c99', '#2e9e6a', '#0f8b8d', '#d9822b', '#c2a400', '#8d6e63', '#e05297'];
+const TYPE_COLORS = ['#ad8bfc', '#599ef8', '#ff7466', '#8ba1b8', '#48cd9b', '#23bfc8', '#f5ac52', '#dfce66', '#be9078', '#ed83bf'];
 const colors = new Map();
 function css(name) {
   if (!colors.has(name)) colors.set(name, getComputedStyle(document.documentElement).getPropertyValue(name).trim());
@@ -62,9 +62,23 @@ async function api(path, params, signal = AbortSignal.timeout(GRAPH_TIMEOUT_MS))
     error.code = response.status;
     throw error;
   }
-  return response.json();
+  const result = await response.json();
+  // Preserve original detail and evidence. Machine-generated filenames do
+  // not make useful navigation labels, even on a page of only attachments.
+  for (const rows of [result.nodes, result.results, result.links]) {
+    if (Array.isArray(rows)) for (const node of rows) if (node?.label) node.label = displayName(node);
+  }
+  return result;
 }
 
+function displayName(node) {
+  const label = node.label || '';
+  const match = /^([a-f0-9]{32,})(?:\.([a-z0-9]{1,12}))?$/i.exec(label);
+  if (!match) return label;
+  const ext = (match[2] || '').toUpperCase();
+  const name = /^(PNG|JPG|JPEG|WEBP|GIF|HEIC)$/.test(ext) ? ext + ' image' : ext ? ext + ' file' : 'Attachment';
+  return node.at ? name + ' · ' + when(node.at) : name;
+}
 const typeColor = type => TYPE_COLORS[TYPES.indexOf(type)] || css('--muted');
 const when = value => value ? new Date(value).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}) : '';
 const loopColor = loop => loop.deferred ? css('--deferred') : loop.overdue ? css('--overdue') : loop.due_at ? css('--due') : css('--open');
@@ -82,7 +96,7 @@ function nodeColor(node) {
 function legend() {
   const keys = state.view === 'behaviors' ? [['You said (explicit)', css('--explicit')], ['Learned (inferred)', css('--inferred')], ['Related', css('--dim')]]
     : state.view === 'loops' ? [['Overdue', css('--overdue')], ['Due', css('--due')], ['No date', css('--open')], ['Deferred', css('--deferred')], ['Related', css('--dim')]]
-    : TYPES.map((type, i) => [type, TYPE_COLORS[i]]);
+    : [...new Set(state.data.nodes.map(n => n.type))].sort().map(type => [type, typeColor(type)]);
   $('legend').replaceChildren(...keys.map(([label, color]) => {
     const dot = el('span', {class: 'dot'});
     dot.style.background = color;
@@ -91,13 +105,19 @@ function legend() {
 }
 
 function addNode(graph, node, x, y) {
-  graph.addNode(node.id, {x, y, label: node.label, size: 3 + 6 * Math.min(1, node.weight || 0.5),
+  graph.addNode(node.id, {x, y, label: node.count ? node.label + ' · ' + node.count.toLocaleString() : node.label,
+    size: node.count ? 9 + Math.log2(1 + node.count) : 3 + 4 * Math.min(1, node.weight || 0.5),
     color: nodeColor(node), raw: node});
 }
 
 function buildGraph(data) {
   const graph = new graphology.Graph({multi: true, type: 'directed'});
   const radius = 10 * Math.sqrt(data.nodes.length + 1);
+  if (data.grouped) {
+    const cols = Math.ceil(Math.sqrt(data.nodes.length * (narrow.matches ? 0.6 : 1.45)));
+    data.nodes.forEach((node, i) => addNode(graph, node, i % cols, -Math.floor(i / cols)));
+    return graph;
+  }
   for (const node of data.nodes) {
     let seed = 2166136261;
     for (const c of node.id) seed = Math.imul(seed ^ c.charCodeAt(0), 16777619);
@@ -105,7 +125,7 @@ function buildGraph(data) {
     addNode(graph, node, distance * Math.cos(angle), distance * Math.sin(angle));
   }
   for (const edge of data.edges) addEdge(graph, edge);
-  graph.forEachNode(node => graph.setNodeAttribute(node, 'size', graph.getNodeAttribute(node, 'size') + Math.min(6, Math.log2(1 + graph.degree(node)))));
+  graph.forEachNode(node => graph.setNodeAttribute(node, 'size', graph.getNodeAttribute(node, 'size') + Math.min(11, 1.75 * Math.log2(1 + graph.degree(node)))));
   return graph;
 }
 
@@ -132,35 +152,98 @@ function layout(graph) {
     y: nodes.map(node => graph.getNodeAttribute(node, 'y')), edges});
 }
 
-// Sigma's default hover box is white; draw the hovered/selected label in the page theme instead.
-function drawHover(context, data, settings) {
-  const size = settings.labelSize, label = typeof data.label === 'string' ? data.label : '';
-  context.font = `${settings.labelWeight} ${size}px ${settings.labelFont}`;
-  const width = label ? context.measureText(label).width + 10 : 0, height = size + 8;
-  context.fillStyle = css('--surface');
-  context.shadowColor = 'rgba(0, 0, 0, .35)';
-  context.shadowBlur = 8;
-  context.beginPath();
-  context.arc(data.x, data.y, data.size + 3, 0, 2 * Math.PI);
-  if (width) context.rect(data.x + data.size, data.y - height / 2, width + 3, height);
-  context.fill();
-  context.shadowBlur = 0;
-  if (label) {
-    context.fillStyle = css('--text');
-    context.fillText(label, data.x + data.size + 6, data.y + size / 3);
+// Both maps draw behind the same floating controls.
+function overlayBoxes() {
+  const base = $('canvas').getBoundingClientRect();
+  const boxes = [];
+  for (const id of ['status', 'graph-tools', 'legend']) {
+    const rect = $(id).getBoundingClientRect();
+    if (rect.width && rect.height) boxes.push([rect.left-base.left, rect.top-base.top, rect.width, rect.height]);
   }
+  return boxes;
+}
+
+// Sigma's grid chooses candidate centers, not full text bounds. Reserve
+// measured rectangles per frame and prefer labels on the larger hubs.
+function mapLabels() {
+  const occupied = [], pending = [], circles = [];
+  let overlays = [];
+  function draw(ctx, data, hover) {
+    if (!data.label || (!hover && (occupied.length >= (narrow.matches ? 11 : 26) || data.highlighted))) return;
+    const w = ctx.canvas.clientWidth, h = ctx.canvas.clientHeight;
+    const large = data.size >= 9 || hover;
+    const font = large ? 14 : 12;
+    ctx.font = (large ? '600 ' : '500 ') + font + 'px system-ui';
+    const chars = Array.from(data.label);
+    const max = Math.min(w - 32, hover ? 330 : large ? 176 : 134);
+    let text = data.label;
+    while (chars.length && ctx.measureText(text).width > max) {
+      chars.pop();
+      text = chars.join('').trimEnd() + '…';
+    }
+    if (!chars.length) return;
+    const width = Math.ceil(ctx.measureText(text).width) + 14, height = font + 11;
+    const x = data.x, y = data.y, r = data.size + 5;
+    const below = [x-width/2,y+r], right = [x+r,y-height/2], left = [x-r-width,y-height/2];
+    const positions = state.data?.grouped ? [below, right, left] : [right, left, below];
+    for (let [a,b] of positions) {
+      if (hover) {
+        a = Math.max(3,Math.min(w-width-3,a));
+        b = Math.max(3,Math.min(h-height-3,b));
+      } else if (a<3 || a+width>w-3 || b<3 || b+height>h-3 ||
+        overlays.some(([x,y,w,h]) => a<x+w && a+width>x && b<y+h && b+height>y) ||
+        (!large && circles.some(([x,y,r]) => a<x+r && a+width>x-r && b<y+r && b+height>y-r)) ||
+        occupied.some(([l,t,u,v]) => a<u && a+width>l && b<v && b+height>t)) continue;
+      if (!hover) occupied.push([a-5,b-4,a+width+5,b+height+4]);
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(a,b,width,height,6);
+      ctx.fillStyle = css(hover ? '--surface' : '--bg');
+      ctx.globalAlpha = hover ? 1 : 0.93;
+      ctx.fill();
+      if (large) { ctx.strokeStyle = hover ? css('--accent') : css('--line'); ctx.stroke(); }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = css('--text');
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text,a+7,b+height/2);
+      ctx.restore();
+      return;
+    }
+  }
+  return {
+    reset() { occupied.length = pending.length = circles.length = 0; },
+    label(ctx,data) { pending.push({ctx,data}); },
+    finish() {
+      overlays = overlayBoxes();
+      if (state.graph?.order <= 300 && state.renderer) {
+        state.graph.forEachNode((id, attrs) => {
+          const {x,y} = state.renderer.graphToViewport(attrs);
+          circles.push([x,y,state.renderer.scaleSize(attrs.size)+1]);
+        });
+      }
+      pending.sort((a,b) => b.data.size-a.data.size);
+      for (const {ctx,data} of pending) draw(ctx, data, false);
+    },
+    hover: (c,d) => draw(c,d,true)
+  };
 }
 
 function render(graph) {
   if (state.renderer) state.renderer.kill();
   state.dragging = null;
   const large = graph.order > 2000;
+  const labels = mapLabels();
   const renderer = state.renderer = new Sigma(graph, $('canvas'), {
-    renderEdgeLabels: true, zIndex: true, labelColor: {color: css('--text')},
-    edgeLabelColor: {color: css('--muted')}, edgeLabelSize: 11, defaultDrawNodeHover: drawHover,
+    renderEdgeLabels: false, zIndex: true, labelColor: {color: css('--text')},
+    edgeLabelColor: {color: css('--muted')}, edgeLabelSize: 11, defaultDrawNodeHover: labels.hover,
+    defaultDrawNodeLabel: labels.label, labelGridCellSize: 78, labelDensity: 1.4,
+    stagePadding: state.data?.grouped ? (narrow.matches ? 52 : 96) : 60,
     labelRenderedSizeThreshold: large ? 12 : 6, hideEdgesOnMove: large,
     nodeReducer: (node, data) => reduceNode(graph, node, data),
     edgeReducer: (edge, data) => reduceEdge(graph, edge, data)});
+  renderer.on('beforeRender', labels.reset);
+  renderer.on('afterRender', labels.finish);
+  renderer.refresh();
   renderer.on('clickNode', ({node}) => { if (!state.dragged) select(node); });
   renderer.on('clickStage', () => { if (!state.dragged) select(null); });
   // Drag a node out of the way. Positions live only in this page; nothing is saved.
@@ -189,6 +272,7 @@ function render(graph) {
 
 function reduceNode(graph, node, data) {
   const result = {...data};
+  if (data.raw.count || graph.degree(node) >= 4) result.forceLabel = true;
   const context = (state.view === 'behaviors' || state.view === 'loops') && !data.raw.focus;
   if (context && !(state.selected && graph.hasNode(state.selected) && graph.areNeighbors(node, state.selected))) result.label = '';
   if (state.focus.size && !state.focus.has(node)) Object.assign(result, {color: css('--dim'), label: '', zIndex: 0});
@@ -241,7 +325,7 @@ const ROLE_FILTER = {'': 'assigned', owner: 'for owner', other: 'for other peopl
 
 function summary(data) {
   if (data.page || data.path || data.near) {
-    const hint = state.mode === 'explore' ? 'Drag to orbit · select to travel' : '';
+    const hint = data.grouped ? '' : state.mode === 'explore' ? 'Drag to orbit · select to travel' : '';
     return [describe(data),hint].filter(Boolean).join(' · ');
   }
   const loops = data.loops;
@@ -282,7 +366,7 @@ function showState(text, retry) {
 }
 
 // Browse one bounded page or a real neighborhood. Never retain memory text across reloads.
-const browse = {kind: 'recent', cursors: [], anchor: null, trail: [], picking: false, start: null, end: null};
+const browse = {kind: 'notes', category:null, month:null, cursors: [], anchor: null, trail: [], picking: false, start: null, end: null};
 const scripts = new Map();
 let explorer = null;
 function script(name) {
@@ -316,9 +400,10 @@ function toolsForView() {
   $('collection').value = browse.kind;
   $('dates').hidden = browse.kind !== 'timeline';
   $('surprise').hidden = browse.kind !== 'revisit' || !state.data?.nodes.length;
-  $('back').hidden = !browse.trail.length && !browse.anchor && !browse.end;
+  $('back').hidden = !browse.category && !browse.trail.length && !browse.anchor && !browse.end;
   $('older').hidden = !state.data?.next;
   $('newer').hidden = !browse.cursors.length || !!browse.trail.length || !!browse.end;
+  $('path').hidden = !!state.data?.grouped;
   $('path').textContent = browse.picking ? 'Cancel connection' : 'Find connection';
   $('path').setAttribute('aria-pressed', String(browse.picking));
   const crumbs = browse.trail.map(item => item.label);
@@ -345,7 +430,22 @@ function pathClick(item) {
 function browseItem(id) {
   return state.searchResults?.find(n => n.id === id) || state.data?.nodes.find(n => n.id === id) || {id, label: 'Memory'};
 }
+function openGroup(id) {
+  const group = state.data?.grouped && state.data.nodes.find(n => n.id === id);
+  if (!group) return false;
+  clearSearch();
+  browse.cursors = [];
+  if (!browse.category) {
+    browse.category = group.type;
+    renderGroups(state.data.groups);
+  } else {
+    browse.month = group.month;
+    setMode('list',true);
+  }
+  return true;
+}
 function visit(id) {
+  if (openGroup(id)) return;
   const item = browseItem(id);
   if (browse.picking) return pathClick(item);
   if (state.legacy || !isMemory()) return select(id);
@@ -358,6 +458,7 @@ function visit(id) {
 
 function resetBrowse() {
   clearJourney();
+  browse.category = browse.month = null;
   browse.cursors = [];
 }
 function followFrom(item, action) {
@@ -380,6 +481,9 @@ function followFrom(item, action) {
   }
 }
 function describe(data) {
+  if (data.grouped) return data.total.toLocaleString() + (browse.category ? ' · ' + browse.category + ' · Choose a month' : ' memories · Choose a type');
+  if (data.page && data.nodes.length && !data.edges.length && state.mode !== 'list')
+    return 'No recorded links within this page · Open a memory to see its neighbors';
   if (data.path) return data.path.length ? count(data.edges.length, 'link', 'links') + ' · arrows show the recorded direction' : 'No connection in this scope.';
   if (data.near) return count(data.nodes.length - 1, 'neighbor', 'neighbors') + (data.clipped ? ' shown · refine with search' : '');
   return ({
@@ -387,16 +491,44 @@ function describe(data) {
     timeline: 'Current versions recorded through ' + $('day').value + ' UTC',
     conflicts: 'Explicit disagreements · open a relation for its evidence.',
     revisit: 'Recorded at least 30 days ago, with no citation in the last 30 days.',
+    connections: count(data.nodes.length,'memory','memories') + ' · ' + count(data.edges.length,'recorded link','recorded links'),
+    library: [browse.category, browse.month].filter(Boolean).join(' · '),
+    notes: 'Recent memories · Attachments are in All entries',
     recent: 'Newest entries first'
   })[browse.kind];
 }
 function resultHint(data) {
   if (data.path) return 'No recorded path in this scope.';
   if (data.page) return ({
+    connections:'No recorded links in this scope. Browse Library or search for a memory.',
     revisit:'No older, uncited memories here.', conflicts:'No explicit contradictions found in this scope.',
     decisions:'No decisions in this scope.', timeline:'No current memories recorded by this date.'
   })[browse.kind] || 'No memories in this scope yet.';
   return emptyText(data);
+}
+function groupedData(groups) {
+  const buckets = new Map();
+  let total = 0;
+  for (const g of groups) {
+    if (browse.category && browse.category !== g.type) continue;
+    const key = browse.category ? g.month : g.type;
+    const label = browse.category
+      ? (key === 'undated' ? 'Undated' : new Date(key + '-01T00:00Z').toLocaleDateString(undefined,{month:'short',year:'numeric',timeZone:'UTC'}))
+      : key[0].toUpperCase() + key.slice(1);
+    if (!buckets.has(key)) buckets.set(key, {id:'group/' + key, type:g.type, month:g.month, label, count:0});
+    buckets.get(key).count += g.count;
+    total += g.count;
+  }
+  const nodes = [...buckets.values()];
+  if (!browse.category) nodes.sort((a,b) => b.count-a.count);
+  return {page:true, grouped:true, groups, total, nodes, edges:[]};
+}
+function renderGroups(groups) {
+  dropRenderer();
+  state.data = {...groupedData(groups), scopeKey:state.scope, hasLinks:true};
+  if (state.data.nodes.length > 300) return setMode('list',true);
+  toolsForView();
+  renderData();
 }
 async function fetchView(signal) {
   const scope = state.scope, links = state.mode !== 'list';
@@ -413,10 +545,11 @@ async function fetchView(signal) {
     if (browse.kind !== 'highlights') {
       try {
         const data = await api('api/discover', {kind:browse.kind, scope, links, cursor:browse.cursors.at(-1),
+          category:browse.month ? browse.category : null, month:browse.month,
           before:browse.kind === 'timeline' ? $('day').value : '', from:browse.anchor?.id}, signal);
-        return {...data, page:true};
+        return data.groups ? groupedData(data.groups) : {...data, page:true};
       } catch (error) {
-        if (error.code !== 404 || browse.kind !== 'recent' || signal.aborted) throw error;
+        if (error.code !== 404 || signal.aborted) throw error;
         state.legacy = true; // The Python comparison server predates the discovery endpoint.
       }
     }
@@ -455,6 +588,7 @@ async function loadGraph() {
   try {
     const [result] = await Promise.all([fetchView(request.signal), prepareMode(state.mode)]);
     if (graphFetch !== request) return;
+    if (result.grouped && result.nodes.length > 300) { state.mode = 'list'; syncMode(); }
     const data = state.data = sliceMap({...result, scopeKey:state.scope, hasLinks:state.mode !== 'list' || !!result.near || !!result.path});
     if (data.near) {
       const focus = data.nodes.find(node => node.id === data.near);
@@ -498,7 +632,8 @@ function renderData() {
   if (!explorer || state.mode !== 'explore') dropRenderer();
   const graphMode = state.mode !== 'list';
   $('list-view').hidden = graphMode;
-  $('legend').hidden = !graphMode;
+  $('legend').hidden = !graphMode || !!data.grouped;
+  $('legend-toggle').hidden = !!data.grouped;
   $('graph-tools').hidden = !graphMode;
   if (graphMode) legend();
   sidelist();
@@ -515,14 +650,14 @@ function renderData() {
     return;
   }
   if (state.mode === 'explore') {
-    explorer ??= window.createExplorer($('canvas'), {onSelect:visit, color:nodeColor, reducedMotion:reducedMotion.matches});
+    explorer ??= window.createExplorer($('canvas'), {onSelect:visit, color:nodeColor, overlayBoxes, reducedMotion:reducedMotion.matches});
     explorer.update(data, data.near || data.path?.[0] || null);
   } else if (graphMode) {
     state.graph = buildGraph(data);
     state.moved = new Set();
     updateFocus();
     render(state.graph);
-    layout(state.graph);
+    if (!data.grouped) layout(state.graph);
   } else {
     renderList(data);
   }
@@ -585,6 +720,7 @@ async function linkEvidence(edge, nodes) {
   }
 }
 function discoveryList(data) {
+  if (data.grouped) return data.nodes.map(n => memoryRow({...n, label:n.label + ' · ' + n.count.toLocaleString()}, () => openGroup(n.id)));
   if (data.path || (data.page && browse.kind === 'conflicts')) return connectionRows(data);
   const items = [];
   let day;
@@ -697,6 +833,7 @@ function sidelist() {
 }
 
 async function select(node) {
+  if (node && openGroup(node)) return;
   if (node && browse.picking) return pathClick(browseItem(node));
   state.selected = node;
   state.renderer && state.renderer.refresh();
@@ -725,10 +862,12 @@ async function select(node) {
 }
 
 function nodePanel(detail, history) {
+  const title = displayName({...detail, label:detail.text});
   const parts = [el('div', {class: 'meta'}, el('span', {class: 'badge'}, detail.type), detail.scope.join(' + ')),
-    el('div', {class: 'text'}, detail.text)];
+    el('div', {class: 'text'}, title)];
+  if (title !== detail.text) parts.push(el('details', {}, el('summary', {}, 'Original filename'), el('code', {}, detail.text)));
   if (!state.legacy) {
-    const item = {id:detail.id, label:detail.text.slice(0,70)};
+    const item = {id:detail.id, label:title.slice(0,70)};
     parts.push(el('div', {class:'actions'}, [['explore','Explore 3D'], ['path','Connect to…'], ['revisit','Rediscover related']].map(
       ([key, text]) => el('button', {type:'button', onclick:() => followFrom(item,key)}, text))));
   }
@@ -766,7 +905,7 @@ function historyPanel(versions) {
 
 async function reveal(id) {
   if (browse.picking) return pathClick(browseItem(id));
-  if (state.mode === 'explore') return visit(id);
+  if (state.mode === 'explore' || state.data?.grouped) return visit(id);
   const graph = state.graph;
   if (!graph) return select(id);
   if (!graph.hasNode(id)) {
@@ -1003,6 +1142,7 @@ function setView(view) {
   clearSearch();
   resetBrowse();
   state.view = view;
+  if (isMemory() && state.mode !== 'list' && ['recent','notes'].includes(browse.kind)) browse.kind = 'connections';
   if (!isMemory() && state.mode === 'explore') state.mode = 'list';
   switchTabs();
   if (graphView()) loadGraph();
@@ -1237,6 +1377,13 @@ function syncMode() {
 }
 function setMode(mode, reload = false) {
   if (mode === state.mode && !reload) return;
+  if (isMemory() && !reload && !browse.trail.length && !browse.end && !browse.picking && !state.legacy) {
+    if (mode !== 'list' && state.mode === 'list' && ['recent','notes'].includes(browse.kind)) {
+      browse.kind = 'connections'; browse.cursors = []; reload = true;
+    } else if (mode === 'list' && browse.kind === 'connections') {
+      browse.kind = 'notes'; browse.cursors = []; reload = true;
+    }
+  }
   state.mode = mode;
   syncMode();
   try { localStorage.setItem('memento-viewer-mode', mode); } catch { /* private storage unavailable */ }
@@ -1267,6 +1414,7 @@ function resetCollection() {
   clearSearch();
   resetBrowse();
   browse.kind = $('collection').value;
+  if (['recent','notes'].includes(browse.kind) && state.mode !== 'list') return setMode('list',true);
   loadGraph();
 }
 $('collection').addEventListener('change', resetCollection);
@@ -1307,7 +1455,11 @@ $('path').addEventListener('click', () => {
 $('back').addEventListener('click', () => {
   if (browse.trail.length) browse.trail.pop();
   else if (browse.end) { browse.start = browse.end = null; }
-  else { browse.anchor = null; browse.cursors = []; }
+  else if (browse.month) { browse.month = null; browse.cursors = []; }
+  else if (browse.category) {
+    browse.category = null;
+    if (state.data?.groups) { clearSearch(); renderGroups(state.data.groups); return; }
+  } else { browse.anchor = null; browse.cursors = []; }
   clearSearch(); loadGraph();
 });
 

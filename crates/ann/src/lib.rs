@@ -607,17 +607,49 @@ impl Projection {
             }
             Ok(())
         })?;
-        // Idempotent bounded transactions: legacy Hot raw points move through the
-        // existing two-tier dirty log without changing source text or vector bytes.
-        reconcile_raw_tiers(&store)?;
-        let hot = shard(root.join("hot"))?;
-        let cold = shard(root.join("cold"))?;
-        Ok(Arc::new(Self {
+        let start = Instant::now();
+        let projection = Arc::new(Self {
             store,
             signature,
-            hot,
-            cold,
-        }))
+            hot: shard(root.join("hot"))?,
+            cold: shard(root.join("cold"))?,
+        });
+        let loaded = start.elapsed();
+        let scan = projection.needs_raw_reconciliation()?;
+        if scan {
+            reconcile_raw_tiers(&projection.store)?;
+        }
+        eprintln!(
+            "projection_startup load_ms={} raw_scan={} raw_ms={}",
+            loaded.as_millis(),
+            scan,
+            (start.elapsed() - loaded).as_millis()
+        );
+        Ok(projection)
+    }
+
+    // Every published v4 Hot index follows a completed raw migration.
+    // Current indexers write episodes Cold. Check later Hot writes via the
+    // source log, without reading the entire archive of 3 KiB vector blobs.
+    // A restore or interrupted build without a trusted cut takes the full path.
+    fn needs_raw_reconciliation(&self) -> Result<bool> {
+        let state = self.hot.state.read().map_err(|_| unavailable())?;
+        let Some(checkpoint) = &state.checkpoint else {
+            return Ok(true);
+        };
+        self.store.read(|tx| {
+            if state.shard.is_none() || !self.valid(tx, Tier::Hot, checkpoint)? {
+                return Ok(true);
+            }
+            Ok(tx.sql().query_row(
+                "SELECT EXISTS(SELECT 1 FROM projection_events e \
+                 CROSS JOIN vector_items i ON i.seq=e.vector_seq \
+                 CROSS JOIN vector_blobs b ON b.seq=i.seq \
+                 WHERE e.tier='hot' AND e.id>?1 AND i.kind='episode' AND b.tier='hot')",
+                [checkpoint.cursor.id],
+                |r| r.get(0),
+            )?)
+        })
     }
     fn tier(&self, tier: Tier) -> &Shard {
         match tier {
@@ -1313,6 +1345,53 @@ mod recovery_tests {
                 Ok(())
             })
             .unwrap()
+    }
+    #[test]
+    fn raw_scan_requires_an_untrusted_checkpoint_or_pending_hot_episode() {
+        let (_dir, store, index) = fixture();
+        assert!(index.needs_raw_reconciliation().unwrap());
+        add(&store, "first", 1, 1.);
+        index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+        drop(index);
+        let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
+        assert!(!index.needs_raw_reconciliation().unwrap());
+        add(&store, "second", 2, 0.5);
+        assert!(!index.needs_raw_reconciliation().unwrap());
+        store
+            .write(|tx| {
+                tx.sql()
+                    .execute("UPDATE vector_items SET kind='episode' WHERE seq=2", [])?;
+                tx.touch_vector(2, Tier::Hot)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(index.needs_raw_reconciliation().unwrap());
+        drop(index);
+        let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
+        assert!(!index.needs_raw_reconciliation().unwrap());
+        store
+            .read(|tx| {
+                let tier: String =
+                    tx.sql()
+                        .query_row("SELECT tier FROM vector_blobs WHERE seq=2", [], |r| {
+                            r.get(0)
+                        })?;
+                assert_eq!(tier, "cold");
+                Ok(())
+            })
+            .unwrap();
+        index
+            .hot
+            .state
+            .write()
+            .unwrap()
+            .checkpoint
+            .as_mut()
+            .unwrap()
+            .cursor
+            .nonce
+            .push('x');
+        assert!(index.needs_raw_reconciliation().unwrap());
     }
     fn top(index: &Projection) -> Result<String> {
         index.snapshot(true, false, |_, view| {

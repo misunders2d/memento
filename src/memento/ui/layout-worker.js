@@ -13,6 +13,10 @@ onmessage = ({data}) => {
     if (a !== b && !graph.hasEdge(a, b)) graph.addEdge(a, b);
   }
   const settings = {...forceAtlas2.inferSettings(graph), barnesHutOptimize: graph.order > 2000};
+  if (graph.order <= 300) {
+    // Give leaf nodes and their spokes room around a large hub.
+    Object.assign(settings, {adjustSizes:false, strongGravityMode:true, scalingRatio:3, gravity:0.18});
+  }
   const batch = graph.order > 10000 ? 1 : graph.order > 2000 ? 3 : 20;
   const total = graph.order > 10000 ? 60 : graph.order > 2000 ? 150 : 300;
   let done = 0;

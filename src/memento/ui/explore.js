@@ -1,12 +1,18 @@
 // Optional 3D memory explorer: a dependency-free Canvas 2D renderer with its own perspective camera.
 // Contract: window.createExplorer(container, {onSelect, color, reducedMotion}) -> {update, reset, zoom, destroy}.
 // Frames are drawn only on demand: tweens and inertia request frames until they settle, then nothing runs.
+// Two compositions, both drawing only recorded links:
+//   - linked memories: a 3D force layout turned so its widest spread faces the screen's long side, hubs sized by degree;
+//   - a set with no links (a grouped overview, or memories without links): orbs sized by count, laid out in
+//     viewport-sized cells so every name and count fits by construction.
 (function () {
   'use strict';
-  const FOV = 50 * Math.PI / 180, K = 26, PITCH = 1.35, LABEL_CHARS = 34, FOCUS_CHARS = 72;
+  const FOV = 50 * Math.PI / 180, K = 26, PITCH = 1.35, LABEL_CHARS = 34, FOCUS_CHARS = 72, HUBS = 8;
+  const LINKED_POSE = {yaw: 0.26, pitch: 0.2}, FLAT_POSE = {yaw: 0, pitch: 0}, GRID_MAX = 30;
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   const angle = a => Math.atan2(Math.sin(a), Math.cos(a));
+  const finite = v => v !== null && v !== '' && Number.isFinite(Number(v));
 
   function hash(text) {
     let h = 2166136261;
@@ -33,11 +39,53 @@
   }
   const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
   const rgba = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+  const luma = c => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
   const clip = (text, n) => text.length > n ? text.slice(0, n - 1).trimEnd() + '…' : text;
 
+  // Symmetric 3x3 eigen decomposition (Jacobi sweeps); used to turn a fresh layout so its widest spread faces the viewer.
+  function eigen3(m) {
+    const a = m.map(r => r.slice()), v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (let sweep = 0; sweep < 16; sweep++) {
+      for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+        if (Math.abs(a[p][q]) < 1e-12) continue;
+        const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+        const t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < 3; k++) { const x = a[k][p], y = a[k][q]; a[k][p] = c * x - s * y; a[k][q] = s * x + c * y; }
+        for (let k = 0; k < 3; k++) { const x = a[p][k], y = a[q][k]; a[p][k] = c * x - s * y; a[q][k] = s * x + c * y; }
+        for (let k = 0; k < 3; k++) { const x = v[k][p], y = v[k][q]; v[k][p] = c * x - s * y; v[k][q] = s * x + c * y; }
+      }
+    }
+    return [0, 1, 2].map(i => ({value: a[i][i], vec: [v[0][i], v[1][i], v[2][i]]})).sort((x, y) => y.value - x.value);
+  }
+  // Principal axes: widest spread along the screen's long side, the next along the short side, the thinnest into depth.
+  // A mild stretch (at most 1.6x) brings the spread closer to the viewport's shape; links stay straight lines between the same nodes.
+  function orient(P, n, aspect) {
+    const c = [0, 0, 0];
+    for (let i = 0; i < n * 3; i++) c[i % 3] += P[i] / n;
+    const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let i = 0; i < n; i++) {
+      const d = [P[i * 3] - c[0], P[i * 3 + 1] - c[1], P[i * 3 + 2] - c[2]];
+      for (let r = 0; r < 3; r++) for (let s = 0; s < 3; s++) m[r][s] += d[r] * d[s] / n;
+    }
+    const [e1, e2, e3] = eigen3(m), wide = aspect >= 1, want = clamp(wide ? aspect : 1 / aspect, 1, 2.4);
+    let lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
+    for (let i = 0; i < n; i++) {
+      const d = [P[i * 3] - c[0], P[i * 3 + 1] - c[1], P[i * 3 + 2] - c[2]], dot = e => d[0] * e[0] + d[1] * e[1] + d[2] * e[2];
+      P[i * 3] = dot(e1.vec); P[i * 3 + 1] = dot(e2.vec); P[i * 3 + 2] = dot(e3.vec);
+      for (let k = 0; k < 2; k++) { lo[k] = Math.min(lo[k], P[i * 3 + k]); hi[k] = Math.max(hi[k], P[i * 3 + k]); }
+    }
+    const have = (hi[0] - lo[0]) / Math.max(hi[1] - lo[1], 1e-6), g = have < want ? Math.min(1.6, Math.sqrt(want / have)) : 1;
+    for (let i = 0; i < n; i++) {
+      const long = P[i * 3] * g, short = P[i * 3 + 1] / g;
+      P[i * 3] = wide ? long : short; P[i * 3 + 1] = wide ? short : long;
+    }
+  }
+
   // Fruchterman-Reingold in 3D, seeded from ids. Known nodes stay pinned; new ones start beside a placed neighbour and relax.
-  function layout(list, pairs, adj, memo) {
+  // Better-connected nodes repel harder, so a hub keeps clear space around its neighbours.
+  function layout(list, pairs, adj, memo, aspect) {
     const n = list.length, P = new Float64Array(n * 3), F = new Float64Array(n * 3), placed = new Uint8Array(n);
+    const mass = Float64Array.from(adj, a => 1 + 0.32 * Math.sqrt(a.length));
     let known = 0;
     list.forEach((node, i) => { const m = memo.get(node.id); if (m) { P.set(m, i * 3); placed[i] = 1; known++; } });
     const spread = K * Math.cbrt(n + 1);
@@ -50,7 +98,7 @@
       placed[i] = 2;
     });
     if (known === n) { list.forEach((node, i) => { node.to = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; }); return; }
-    const warm = known > n / 2, iterations = warm ? 90 : 260;
+    const warm = known > n / 2, iterations = warm ? 90 : 280;
     let t = warm ? K * 0.6 : K * 1.6;
     const cool = Math.pow(0.03, 1 / iterations), K2 = K * K;
     for (let it = 0; it < iterations; it++) {
@@ -59,7 +107,7 @@
         const ix = i * 3;
         for (let j = i + 1; j < n; j++) {
           const jx = j * 3, dx = P[ix] - P[jx], dy = P[ix + 1] - P[jx + 1], dz = P[ix + 2] - P[jx + 2];
-          const f = K2 / Math.max(dx * dx + dy * dy + dz * dz, 0.01);
+          const f = K2 * mass[i] * mass[j] / Math.max(dx * dx + dy * dy + dz * dz, 0.01);
           F[ix] += dx * f; F[ix + 1] += dy * f; F[ix + 2] += dz * f;
           F[jx] -= dx * f; F[jx + 1] -= dy * f; F[jx + 2] -= dz * f;
         }
@@ -73,19 +121,31 @@
       }
       for (let i = 0; i < n; i++) {
         const ix = i * 3;
-        for (let d = 0; d < 3; d++) F[ix + d] -= P[ix + d] * 0.04;
+        // Gravity grows past the cloud's natural radius, so small separate clusters stay in view instead of drifting off.
+        const reach = (P[ix] * P[ix] + P[ix + 1] * P[ix + 1] + P[ix + 2] * P[ix + 2]) / (spread * spread);
+        for (let d = 0; d < 3; d++) F[ix + d] -= P[ix + d] * 0.04 * mass[i] * Math.max(1, reach);
         if (placed[i] === 1) continue;
         const len = Math.hypot(F[ix], F[ix + 1], F[ix + 2]) || 1, step = Math.min(len, t) / len;
         for (let d = 0; d < 3; d++) P[ix + d] += F[ix + d] * step;
       }
       t *= cool;
     }
-    if (!known) {
-      const c = [0, 0, 0];
-      for (let i = 0; i < n * 3; i++) c[i % 3] += P[i] / n;
-      for (let i = 0; i < n * 3; i++) P[i] -= c[i % 3];
-    }
+    if (!known) orient(P, n, aspect);
     list.forEach((node, i) => { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; memo.set(node.id, p); node.to = p; });
+  }
+  // Memories without a link in view sit on a quiet orbit around the linked cloud: present, clearly apart, never inside it.
+  function orbit(list, memo) {
+    const lone = list.filter(node => !node.adj.length && !memo.has(node.id)), linked = list.filter(node => node.adj.length);
+    if (!lone.length) return;
+    let ex = K, ey = K, zc = 0;
+    for (const node of linked) { ex = Math.max(ex, Math.abs(node.to[0])); ey = Math.max(ey, Math.abs(node.to[1])); zc += node.to[2] / linked.length; }
+    const rings = Math.max(1, Math.ceil(lone.length * K * 1.6 / (Math.PI * (ex + ey + 2 * K))));
+    lone.sort((a, b) => (a.id < b.id ? -1 : 1)).forEach((node, k) => {
+      const ring = k % rings, per = Math.ceil(lone.length / rings), j = Math.floor(k / rings), grow = 1.12 + 0.12 * ring;
+      const a = (j + 0.5 * ring) / per * 2 * Math.PI - Math.PI / 2;
+      node.to = [Math.cos(a) * (ex * grow + K), Math.sin(a) * (ey * grow + K), zc];
+      memo.set(node.id, node.to);
+    });
   }
 
   window.createExplorer = function createExplorer(container, options = {}) {
@@ -102,27 +162,46 @@
     Object.assign(live.style, {position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap'});
     container.append(canvas, live);
     const ctx = canvas.getContext('2d'), memo = new Map(), widths = new Map();
-    const cam = {x: 0, y: 0, z: 0, d: 400, yaw: 0.6, pitch: 0.32};
-    let nodes = [], edges = [], byId = new Map(), focus = -1, hover = -1, cursor = -1;
-    let W = 0, H = 0, f = 1, fitD = 400, center = [0, 0, 0], radius = K, floorY = 0;
+    const cam = {x: 0, y: 0, z: 0, d: 400, yaw: LINKED_POSE.yaw, pitch: LINKED_POSE.pitch};
+    let nodes = [], edges = [], byId = new Map(), focus = -1, hover = -1, cursor = -1, flat = false, pose = LINKED_POSE;
+    let grid = false, cellW = 200;
+    let W = 0, H = 0, f = 1, fitD = 400, home = {x: 0, y: 0, z: 0}, center = [0, 0, 0], fitted = false, labelHits = [];
     let theme = null, posAnim = null, camAnim = null, spin = 0, tilt = 0, raf = 0, dead = false;
 
+    // Deep midnight with teal links and coral selection in dark; paper and ink with the same accents in light.
+    // The page's --accent and --coral tokens win when present so the canvas matches the chrome around it.
     function readTheme() {
       const s = getComputedStyle(container), v = (name, fb) => parse(s.getPropertyValue(name), fb);
-      theme = {bg: v('--bg', [247, 247, 245]), surface: v('--surface', [255, 255, 255]), text: v('--text', [29, 31, 35]),
-        muted: v('--muted', [107, 112, 121]), line: v('--line', [223, 225, 228]), edge: v('--edge', [195, 199, 206]),
-        accent: v('--accent', [47, 111, 222]), font: s.fontFamily || 'system-ui, sans-serif'};
-      theme.dark = theme.bg[0] + theme.bg[1] + theme.bg[2] < 384;
-      for (const node of nodes) node.color = parse(colorOf(node.data), theme.muted);
+      const dark = luma(v('--bg', [247, 247, 245])) < 0.5;
+      theme = dark ? {
+        dark, bgEdge: [5, 6, 20], bgMid: [16, 18, 50], halo: [7, 8, 26], text: [236, 240, 252], muted: [146, 156, 192],
+        link: v('--accent', [56, 201, 194]), coral: v('--coral', [255, 107, 74]), plate: [14, 17, 40], plateLine: [44, 52, 88]
+      } : {
+        dark, bgEdge: [232, 236, 243], bgMid: [253, 253, 251], halo: [252, 252, 250], text: [18, 22, 44], muted: [84, 94, 124],
+        link: v('--accent', [13, 138, 136]), coral: v('--coral', [227, 79, 48]), plate: [255, 255, 255], plateLine: [214, 221, 233]
+      };
+      theme.font = s.fontFamily || 'system-ui, sans-serif';
+      for (const node of nodes) tint(node);
       widths.clear();
+    }
+    // The fill keeps the hue the legend promises; on midnight it is only lifted so it glows rather than sinks.
+    function tint(node) {
+      const c = parse(colorOf(node.data), theme.muted);
+      node.color = theme.dark ? mix(c, [255, 255, 255], luma(c) < 0.45 ? 0.2 : 0.08) : c;
     }
 
     function resize() {
       const rect = container.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
-      W = Math.round(rect.width); H = Math.round(rect.height);
+      const w = Math.round(rect.width), h = Math.round(rect.height), changed = w !== W || h !== H;
+      W = w; H = h;
       canvas.width = Math.max(1, Math.round(W * dpr)); canvas.height = Math.max(1, Math.round(H * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       f = Math.min(W, H) / 2 / Math.tan(FOV / 2);
+      if (changed && nodes.length && W > 2 && H > 2) {
+        if (flat) { arrange(); for (const node of nodes) node.p = node.to.slice(); posAnim = null; }
+        frame0();
+        if (fitted) { camAnim = null; Object.assign(cam, home, {d: fitD}, pose); }
+      }
       render();
     }
 
@@ -141,6 +220,72 @@
       const wy = y * cp + z * sp, z1 = -y * sp + z * cp;
       return [x * cy + z1 * sy, wy, -x * sy + z1 * cy];
     }
+
+    // Overlay-aware margins: the status pill sits top-left and the zoom tools bottom-right inside this container.
+    function margins() {
+      const small = W < 560;
+      return flat ? {l: 12, r: small ? 56 : 64, t: small ? 48 : 52, b: 12}
+        : {l: small ? 40 : 96, r: small ? 64 : 128, t: small ? 56 : 64, b: small ? 28 : 40};
+    }
+    // Frame the home pose to the viewport rectangle (not a bounding sphere): centre on the projected box,
+    // then pull back just far enough that every node, with its drawn radius, clears the margins on each side.
+    function frame0() {
+      if (!nodes.length) return;
+      center = [0, 0, 0];
+      for (const node of nodes) for (let d = 0; d < 3; d++) center[d] += node.to[d] / nodes.length;
+      const {yaw, pitch} = pose, cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const right = [cy, 0, -sy], up = [-sy * sp, cp, -cy * sp], back = [sy * cp, sp, cy * cp];
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      if (flat) {
+        // The flat arrangement is already laid out in screen pixels at distance 1000 inside the margins.
+        home = {x: 0, y: 0, z: 0}; fitD = 1000; scaleSizes();
+        return;
+      }
+      if (W < 3 || H < 3) {
+        let r = K;
+        for (const node of nodes) r = Math.max(r, Math.hypot(node.to[0] - center[0], node.to[1] - center[1], node.to[2] - center[2]));
+        home = {x: center[0], y: center[1], z: center[2]}; fitD = r / Math.sin(FOV / 2) * 1.08; scaleSizes();
+        return;
+      }
+      const m = margins();
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const node of nodes) {
+        const x = dot(node.to, right), y = dot(node.to, up);
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      }
+      // Shift the centre so the unequal margins are balanced at the fitted distance (screen offset of the usable area).
+      const ox = (m.l - m.r) / 2, oy = (m.t - m.b) / 2, cxw = (x0 + x1) / 2, cyw = (y0 + y1) / 2, cz = dot(center, back);
+      const target = [0, 1, 2].map(d => right[d] * cxw + up[d] * cyw + back[d] * cz);
+      const hx = (W - m.l - m.r) / 2, hy = (H - m.t - m.b) / 2;
+      let d = K * 2;
+      for (const node of nodes) {
+        const rel = [node.to[0] - target[0], node.to[1] - target[1], node.to[2] - target[2]];
+        const zc = dot(rel, back), px = node.px || 6;
+        // Drawn radius is fixed in pixels at the home distance, so it is reserved from the usable half-extent.
+        d = Math.max(d, zc + f * Math.abs(dot(rel, right)) / Math.max(20, hx - px), zc + f * Math.abs(dot(rel, up)) / Math.max(20, hy - px));
+      }
+      fitD = d;
+      // Moving the target by -offset*d/f slides the whole picture by +offset pixels on screen.
+      const sx = -ox * d / f, sy2 = oy * d / f;
+      home = {x: target[0] + right[0] * sx + up[0] * sy2, y: target[1] + right[1] * sx + up[1] * sy2, z: target[2] + right[2] * sx + up[2] * sy2};
+      scaleSizes();
+    }
+    // Distance at which every node stays in view with the camera aimed at one memory (capped so a far outlier cannot shrink the view to dust).
+    function fitAround(p) {
+      if (W < 3 || H < 3) return fitD * 0.6;
+      const {yaw, pitch} = cam, cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const right = [cy, 0, -sy], up = [-sy * sp, cp, -cy * sp], back = [sy * cp, sp, cy * cp], m = margins();
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      let d = K * 3;
+      for (const node of nodes) {
+        const rel = [node.to[0] - p[0], node.to[1] - p[1], node.to[2] - p[2]], x = dot(rel, right), y = dot(rel, up), zc = dot(rel, back);
+        const hx = (x > 0 ? W / 2 - m.r : W / 2 - m.l) - (node.px || 6), hy = (y > 0 ? H / 2 - m.t : H / 2 - m.b) - (node.px || 6);
+        d = Math.max(d, zc + f * Math.abs(x) / Math.max(20, hx), zc + f * Math.abs(y) / Math.max(20, hy));
+      }
+      return Math.min(d, fitD * 1.6);
+    }
+    // Node sizes are chosen in pixels at the home distance and converted to world units, so perspective still works when zooming.
+    function scaleSizes() { for (const node of nodes) node.size = node.px * fitD / f; }
 
     function schedule() { if (!raf && !dead) raf = requestAnimationFrame(frame); }
     function frame(now) {
@@ -175,136 +320,262 @@
       schedule();
     }
     const limitD = d => clamp(d, K * 0.8, fitD * 4);
+    const moved = () => { fitted = false; };
 
     function render() {
       if (!theme || W < 2 || H < 2) return;
       const t = theme;
+      ctx.globalCompositeOperation = 'source-over';
       ctx.clearRect(0, 0, W, H);
-      const glow = ctx.createRadialGradient(W / 2, H * 0.45, 0, W / 2, H * 0.45, Math.hypot(W, H) * 0.6);
-      glow.addColorStop(0, rgba(mix(t.bg, t.surface, t.dark ? 0.9 : 1), 1));
-      glow.addColorStop(1, rgba(t.bg, 1));
-      ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H);
+      const bg = ctx.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.42, Math.hypot(W, H) * 0.62);
+      bg.addColorStop(0, rgba(t.bgMid)); bg.addColorStop(1, rgba(t.bgEdge));
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+      labelHits = [];
       if (!nodes.length) return;
       const q = {};
-      // A faint floor below the cloud gives orbiting a horizon.
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = rgba(t.line, t.dark ? 0.9 : 1);
-      for (const ring of [0.45, 0.8, 1.15]) {
-        ctx.beginPath();
-        let pen = false;
-        for (let s = 0; s <= 72; s++) {
-          const a = s / 72 * 2 * Math.PI;
-          project([center[0] + Math.cos(a) * radius * ring, floorY, center[2] + Math.sin(a) * radius * ring], q);
-          if (!q.ok) { pen = false; continue; }
-          pen ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y);
-          pen = true;
-        }
-        ctx.stroke();
+      // A soft teal haze behind the cluster's heart anchors the composition and moves with it; it is not data.
+      project(center, q);
+      if (q.ok) {
+        const R = Math.max(W, H) * 0.42, haze = ctx.createRadialGradient(q.x, q.y, 0, q.x, q.y, R);
+        haze.addColorStop(0, rgba(t.link, t.dark ? 0.1 : 0.06)); haze.addColorStop(1, rgba(t.link, 0));
+        ctx.fillStyle = haze; ctx.fillRect(0, 0, W, H);
       }
       let near = Infinity, far = -Infinity;
+      const maxR = flat ? 72 : 34;
       for (const node of nodes) {
         const s = project(node.p, node.s);
         if (!s.ok) continue;
-        s.r = clamp(node.size * f / s.depth, 1.5, 30);
+        s.r = clamp(node.size * f / s.depth, 1.5, maxR);
         near = Math.min(near, s.depth); far = Math.max(far, s.depth);
       }
       const span = Math.max(far - near, 1), lit = hover >= 0 ? hover : focus;
       const ring = lit >= 0 ? new Set(nodes[lit].adj).add(lit) : null;
-      for (const node of nodes) node.fog = node.s.ok ? 0.62 * (node.s.depth - near) / span + (ring && !ring.has(node.i) ? 0.3 : 0) : 1;
+      // Hovering isolates a memory's neighbourhood strongly; the selected memory only softens the rest, so a path stays readable.
+      const dim = ring ? (hover >= 0 ? 0.35 : 0.18) : 0;
+      for (const node of nodes) node.fog = node.s.ok ? (flat ? 0.25 : 0.6) * (node.s.depth - near) / span + (ring && !ring.has(node.i) ? dim : 0) : 1;
 
-      // Edges: context first, then the lit node's relations in accent with direction marks.
+      // Links: a faint wide glow and a fine bright core, additive on midnight so crossings read as light, not mud.
+      // The lit node's links switch to coral with arrowheads that show the recorded direction.
       ctx.lineCap = 'round';
-      const hot = [];
+      const hot = [], cool = [];
       for (const edge of edges) {
         const a = nodes[edge.a].s, b = nodes[edge.b].s;
         if (!a.ok || !b.ok) continue;
-        if (lit >= 0 && (edge.a === lit || edge.b === lit)) { hot.push(edge); continue; }
-        ctx.strokeStyle = rgba(t.edge, clamp(1 - (nodes[edge.a].fog + nodes[edge.b].fog) * 0.55, 0.12, 0.9));
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        if (lit >= 0 && (edge.a === lit || edge.b === lit)) hot.push(edge); else cool.push(edge);
       }
-      ctx.strokeStyle = ctx.fillStyle = rgba(t.accent, 0.9);
-      ctx.lineWidth = 1.8;
-      for (const edge of hot) {
-        const a = nodes[edge.a].s, b = nodes[edge.b].s, dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-        if (len < b.r + 14) continue;
-        const ux = dx / len, uy = dy / len, tx = b.x - ux * (b.r + 3), ty = b.y - uy * (b.r + 3);
-        ctx.beginPath(); ctx.moveTo(tx, ty);
-        ctx.lineTo(tx - ux * 8 - uy * 4, ty - uy * 8 + ux * 4); ctx.lineTo(tx - ux * 8 + uy * 4, ty - uy * 8 - ux * 4);
-        ctx.fill();
+      if (t.dark) ctx.globalCompositeOperation = 'lighter';
+      const strength = Math.min(1, 1.6 / Math.sqrt(Math.max(1, cool.length / 60)));
+      for (const pass of [0, 1]) {
+        for (const edge of cool) {
+          const A = nodes[edge.a], B = nodes[edge.b], a = A.s, b = B.s;
+          const near01 = 1 - clamp((A.fog + B.fog) / 2, 0, 1), dim = ring ? (hover >= 0 ? 0.35 : 0.6) : 1;
+          const alpha = (t.dark ? (pass ? 0.16 + 0.5 * near01 : 0.05 + 0.08 * near01) : (pass ? 0.18 + 0.45 * near01 : 0.04 + 0.05 * near01)) * strength * dim;
+          ctx.strokeStyle = rgba(t.link, alpha);
+          ctx.lineWidth = pass ? 0.7 + 0.8 * near01 : 3 + 3 * near01;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
       }
+      for (const pass of [0, 1]) {
+        ctx.strokeStyle = rgba(t.coral, pass ? 0.95 : (t.dark ? 0.22 : 0.14));
+        ctx.lineWidth = pass ? 1.8 : 6;
+        for (const edge of hot) {
+          const a = nodes[edge.a].s, b = nodes[edge.b].s;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+      }
+      ctx.globalCompositeOperation = 'source-over';
+      // In a small set (a path, a short neighbourhood) every link shows its recorded direction.
+      if (edges.length <= 60) {
+        ctx.fillStyle = rgba(t.link, t.dark ? 0.75 : 0.85);
+        for (const edge of cool) arrow(nodes[edge.a].s, nodes[edge.b].s, 7);
+      }
+      ctx.fillStyle = rgba(t.coral, 0.95);
+      for (const edge of hot) arrow(nodes[edge.a].s, nodes[edge.b].s, 9);
 
       // Nodes back to front, shaded as spheres and fogged toward the background with depth.
       // The focus, cursor and hovered node draw last so nothing nearer can hide the subject; hit testing uses the same order.
       const order = nodes.filter(node => node.s.ok).sort((a, b) => lift(a) - lift(b) || b.s.depth - a.s.depth);
-      const shade = t.dark ? [0, 0, 0] : [40, 44, 52];
+      const shade = t.dark ? [4, 5, 18] : [30, 36, 60];
       for (const node of order) {
-        const {x, y, r} = node.s, c = mix(node.color, t.bg, Math.min(node.fog, 0.85));
-        const g = ctx.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r);
-        g.addColorStop(0, rgba(mix(c, [255, 255, 255], 0.42)));
-        g.addColorStop(0.6, rgba(c));
-        g.addColorStop(1, rgba(mix(c, shade, 0.28)));
-        if (node.i === focus) {
-          ctx.fillStyle = rgba(t.accent, 0.16);
-          ctx.beginPath(); ctx.arc(x, y, r + 9, 0, 2 * Math.PI); ctx.fill();
+        const {x, y, r} = node.s, fog = Math.min(node.fog, 0.8), c = mix(node.color, t.bgMid, fog);
+        if ((node.hub || flat || node.i === focus) && r > 5) {
+          // Hubs and groups carry a halo in their own hue; the selected memory's halo is coral.
+          const glowC = node.i === focus ? t.coral : c, R = r * (flat ? 1.9 : 2.5);
+          const g = ctx.createRadialGradient(x, y, r * 0.6, x, y, R);
+          g.addColorStop(0, rgba(glowC, (t.dark ? 0.42 : 0.22) * (1 - fog)));
+          g.addColorStop(1, rgba(glowC, 0));
+          if (t.dark) ctx.globalCompositeOperation = 'lighter';
+          ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, R, 0, 2 * Math.PI); ctx.fill();
+          ctx.globalCompositeOperation = 'source-over';
         }
+        const g = ctx.createRadialGradient(x - r * 0.35, y - r * 0.42, r * 0.08, x, y, r);
+        g.addColorStop(0, rgba(mix(c, [255, 255, 255], t.dark ? 0.55 : 0.45)));
+        g.addColorStop(0.55, rgba(c));
+        g.addColorStop(1, rgba(mix(c, shade, 0.38)));
         ctx.fillStyle = g;
         ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill();
+        if ((node.hub || flat) && r > 5) {
+          ctx.strokeStyle = rgba(t.dark ? [255, 255, 255] : shade, (t.dark ? 0.28 : 0.18) * (1 - fog)); ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.arc(x, y, r - 0.5, 0, 2 * Math.PI); ctx.stroke();
+        }
         if (node.i === focus || node.i === hover) {
-          ctx.strokeStyle = rgba(node.i === focus ? t.accent : t.text, 0.95); ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.arc(x, y, r + 3, 0, 2 * Math.PI); ctx.stroke();
+          ctx.strokeStyle = rgba(node.i === focus ? t.coral : t.text, 0.95); ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(x, y, r + 3.5, 0, 2 * Math.PI); ctx.stroke();
         }
         if (node.i === cursor) {
           ctx.strokeStyle = rgba(t.text); ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]);
-          ctx.beginPath(); ctx.arc(x, y, r + 6, 0, 2 * Math.PI); ctx.stroke(); ctx.setLineDash([]);
+          ctx.beginPath(); ctx.arc(x, y, r + 7, 0, 2 * Math.PI); ctx.stroke(); ctx.setLineDash([]);
         }
       }
-      labels(order, hot, lit, ring);
+      labels(order, hot, ring);
     }
 
-    // Greedy, non-overlapping labels in a stable priority order so orbiting does not make them flicker.
-    function labels(order, hot, lit, ring) {
-      const t = theme, boxes = [], plain = `12px ${t.font}`, strong = `600 13px ${t.font}`, small = `11px ${t.font}`;
-      const fits = (x, y, w, h) => x >= 2 && y >= 2 && x + w <= W - 2 && y + h <= H - 2 &&
+    // Arrowhead at the destination's rim, pointing along the recorded direction.
+    function arrow(a, b, size) {
+      const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+      if (len < b.r + size + 7) return;
+      const ux = dx / len, uy = dy / len, tx = b.x - ux * (b.r + 3), ty = b.y - uy * (b.r + 3), half = size / 2;
+      ctx.beginPath(); ctx.moveTo(tx, ty);
+      ctx.lineTo(tx - ux * size - uy * half, ty - uy * size + ux * half); ctx.lineTo(tx - ux * size + uy * half, ty - uy * size - ux * half);
+      ctx.fill();
+    }
+    const width = (text, font) => {
+      const key = font + '\n' + text;
+      if (!widths.has(key)) { ctx.font = font; widths.set(key, ctx.measureText(text).width); }
+      return widths.get(key);
+    };
+    function fitText(text, font, max) {
+      if (width(text, font) <= max) return text;
+      let lo = 1, hi = text.length;
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (width(text.slice(0, mid).trimEnd() + '…', font) <= max) lo = mid; else hi = mid - 1; }
+      return text.slice(0, lo).trimEnd() + '…';
+    }
+    const countText = n => `${n.toLocaleString()} ${n === 1 ? 'memory' : 'memories'}`;
+    const fonts = () => {
+      const small = W < 560, ff = theme.font;
+      return {hub: `600 ${small ? 13 : 14}px ${ff}`, leaf: `${small ? 11.5 : 12.5}px ${ff}`, focus: `600 ${small ? 13.5 : 15}px ${ff}`,
+        rel: `500 11px ${ff}`, group: `600 ${small ? 13 : 15}px ${ff}`, count: `500 ${small ? 11.5 : 12.5}px ${ff}`};
+    };
+
+    // Collision-safe labels: node discs are obstacles, candidates are tried around each node in a stable priority order
+    // so orbiting does not make them flicker. Prioritize hubs, but never force them over another label.
+    function labels(order, hot, ring) {
+      const t = theme, boxes = options.overlayBoxes?.() || [], out = [], F = fonts();
+      for (const node of order) if (node.s.r >= 3) {
+        const {x, y, r} = node.s;
+        boxes.push([x - r - 1, y - r - 1, 2 * r + 2, 2 * r + 2]);
+      }
+      const free = (x, y, w, h) => x >= 4 && y >= 4 && x + w <= W - 4 && y + h <= H - 4 &&
         !boxes.some(b => x < b[0] + b[2] + 3 && x + w + 3 > b[0] && y < b[1] + b[3] + 2 && y + h + 2 > b[1]);
-      const width = (text, font) => {
-        const key = font + '\n' + text;
-        if (!widths.has(key)) { ctx.font = font; widths.set(key, ctx.measureText(text).width); }
-        return widths.get(key);
+      const place = (item, spots, must) => {
+        for (const [x, y] of spots) if (free(x, y, item.w, item.h)) return keep(item, x, y);
+        if (must) {
+          // Before overlapping anything, slide the preferred spot up or down by a line or two.
+          for (const k of [1, -1, 2, -2]) for (const [x, y] of spots.slice(0, 2)) if (free(x, y + k * (item.h + 3), item.w, item.h)) return keep(item, x, y + k * (item.h + 3));
+          const [x, y] = spots[0];
+          if (x + item.w > 0 && x < W && y + item.h > 0 && y < H) return keep(item, clamp(x, 4, W - 4 - item.w), clamp(y, 4, H - 4 - item.h));
+        }
+        return false;
       };
-      const out = [];
-      const put = (text, font, sx, sy, r, color, edge) => {
-        const w = width(text, font) + 10, h = edge ? 16 : 20;
-        const spots = edge ? [[sx - w / 2, sy - h / 2], [sx - w / 2, sy - h - 4], [sx - w / 2, sy + 4]]
-          : [[sx + r + 5, sy - h / 2], [sx - r - 5 - w, sy - h / 2], [sx - w / 2, sy - r - 4 - h], [sx - w / 2, sy + r + 4]];
-        for (const [x, y] of spots) if (fits(x, y, w, h)) { boxes.push([x, y, w, h]); out.push({text, font, x, y, w, h, color, edge}); return; }
+      const keep = (item, x, y) => { item.x = x; item.y = y; boxes.push([x, y, item.w, item.h]); out.push(item); if (item.i >= 0) labelHits.push(item); return true; };
+      const around = (s, w, h, centred) => {
+        const {x, y, r} = s, d = r * 0.72;
+        return centred ? [[x - w / 2, y + r + 6], [x - w / 2, y - r - 6 - h], [x + r + 8, y - h / 2], [x - r - 8 - w, y - h / 2]]
+          : [[x + r + 6, y - h / 2], [x - r - 6 - w, y - h / 2], [x - w / 2, y - r - 4 - h], [x - w / 2, y + r + 4],
+            [x + d + 4, y - d - h], [x - d - 4 - w, y - d - h], [x + d + 4, y + d], [x - d - 4 - w, y + d]];
       };
+      const textLabel = (node, font, maxW, color, kind) => {
+        const text = fitText(node.label, font, maxW), w = width(text, font) + (kind === 'pill' ? 18 : 6), h = kind === 'pill' ? 26 : 18;
+        return {kind, i: node.i, w, h, lines: [{text, font, color}]};
+      };
+      const counted = node => node.count !== undefined;
+
+      // The selected, hovered and keyboard-cursor memories first, as a plate with a coral (focus) or quiet border.
       for (const i of new Set([focus, hover, cursor])) {
         if (i < 0 || !nodes[i].s.ok) continue;
-        put(clip(nodes[i].label, FOCUS_CHARS), strong, nodes[i].s.x, nodes[i].s.y, nodes[i].s.r, t.text);
+        const node = nodes[i], max = Math.min(W * 0.5, 520);
+        const item = textLabel(node, F.focus, max, t.text, 'pill');
+        item.accent = i === focus;
+        if (counted(node)) {
+          const extra = countText(node.count);
+          item.lines.push({text: extra, font: F.count, color: t.muted});
+          item.w = Math.max(item.w, width(extra, F.count) + 18); item.h = 42;
+        }
+        place(item, around(node.s, item.w, item.h, flat), true);
       }
       for (const edge of hot.slice(0, 16)) {
-        const a = nodes[edge.a].s, b = nodes[edge.b].s;
-        put(clip(edge.rel, 28), small, (a.x + b.x) / 2, (a.y + b.y) / 2, 0, mix(t.accent, t.text, 0.35), true);
+        if (!edge.rel) continue;
+        // Set 60% of the way out from the lit memory, so relation names fan out instead of piling up at its centre.
+        const litS = (hover >= 0 ? nodes[hover] : nodes[focus]).s, a = nodes[edge.a].s, b = nodes[edge.b].s;
+        const far = a === litS ? b : a, text = clip(edge.rel, 28), w = width(text, F.rel) + 12, h = 18;
+        const mx = litS.x + (far.x - litS.x) * 0.6, my = litS.y + (far.y - litS.y) * 0.6;
+        place({kind: 'rel', i: -1, w, h, lines: [{text, font: F.rel, color: mix(t.coral, t.text, t.dark ? 0.3 : 0.15)}]},
+          [[mx - w / 2, my - h / 2], [mx - w / 2, my - h - 4], [mx - w / 2, my + 4]], false);
       }
-      const budget = Math.max(10, Math.round(W * H / 16000));
-      const rest = order.filter(node => node.i !== focus && node.i !== hover && node.i !== cursor && node.s.r > 2.5)
-        .sort((a, b) => b.rank + (ring && ring.has(b.i) ? 10 : 0) - a.rank - (ring && ring.has(a.i) ? 10 : 0) || a.i - b.i);
+      const taken = new Set([focus, hover, cursor]);
+      if (flat) {
+        // Group captions: name over count, centred under the orb. The grid reserved room for them, so all are drawn.
+        const maxW = Math.max(80, cellW - 14);
+        for (const node of order.slice().sort((a, b) => b.px - a.px || a.i - b.i)) {
+          if (taken.has(node.i) || (!grid && out.length >= budget())) continue;
+          if (!grid && node.s.r < 3) continue;
+          const font = grid ? F.group : F.leaf, name = fitText(node.label, font, grid ? maxW : Math.min(240, W * 0.3));
+          const lines = [{text: name, font, color: grid ? t.text : mix(t.text, t.muted, 0.3)}];
+          let w = width(name, font);
+          if (counted(node)) { const c = countText(node.count); lines.push({text: c, font: F.count, color: t.muted}); w = Math.max(w, width(c, F.count)); }
+          const item = {kind: 'caption', i: node.i, w: w + 8, h: lines.length * 18 + 2, lines};
+          place(item, around(node.s, item.w, item.h, true), !!grid);
+        }
+        return draw(out);
+      }
+      const limit = budget();
+      const rest = order.filter(node => !taken.has(node.i) && node.s.r > 2.2)
+        .sort((a, b) => (b.hub - a.hub) || (ring ? ring.has(b.i) - ring.has(a.i) : 0) || b.rank - a.rank || a.i - b.i);
       for (const node of rest) {
-        if (out.length >= budget) break;
-        if (ring && !ring.has(node.i) && node.fog > 0.6) continue;
-        put(clip(node.label, LABEL_CHARS), plain, node.s.x, node.s.y, node.s.r, node.fog > 0.45 ? t.muted : t.text);
+        if (out.length >= limit && !node.hub) break;
+        if (ring && !ring.has(node.i) && node.fog > 0.55 && !node.hub) continue;
+        const hub = node.hub, inRing = ring && ring.has(node.i);
+        const font = hub ? F.hub : F.leaf, chars = hub ? 44 : LABEL_CHARS;
+        const color = ring && !inRing ? mix(t.muted, t.bgMid, 0.25) : hub ? t.text : node.fog > 0.45 ? mix(t.muted, t.bgMid, 0.2) : mix(t.text, t.muted, 0.35);
+        const item = textLabel(node, font, Math.min(W * 0.4, 360), color, 'halo');
+        item.lines[0].text = clip(item.lines[0].text, chars);
+        item.w = width(item.lines[0].text, font) + 6;
+        if (counted(node)) { item.lines.push({text: countText(node.count), font: F.count, color: t.muted}); item.h = 34; item.w = Math.max(item.w, width(countText(node.count), F.count) + 6); }
+        // A hub may also slide a line or two up or down beside its orb, still only into free space.
+        const spots = around(node.s, item.w, item.h, false);
+        if (hub) for (const k of [1, -1, 2, -2]) for (const [x, y] of spots.slice(0, 2)) spots.push([x, y + k * (item.h + 3)]);
+        place(item, spots, false);
       }
+      draw(out);
+    }
+    function budget() { return Math.max(12, Math.round(W * H / 24000)); }
+
+    function draw(out) {
+      const t = theme;
+      ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
       for (const l of out) {
-        ctx.fillStyle = rgba(t.surface, l.edge ? 0.92 : 0.84);
-        ctx.strokeStyle = rgba(t.line, 0.9); ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect ? ctx.roundRect(l.x, l.y, l.w, l.h, l.h / 2) : ctx.rect(l.x, l.y, l.w, l.h);
-        ctx.fill(); ctx.stroke();
-        ctx.font = l.font; ctx.fillStyle = rgba(l.color); ctx.textBaseline = 'middle';
-        ctx.fillText(l.text, l.x + 5, l.y + l.h / 2 + 0.5);
+        if (l.kind === 'pill' || l.kind === 'rel') {
+          ctx.fillStyle = rgba(t.plate, l.kind === 'pill' ? 0.94 : 0.88);
+          ctx.strokeStyle = l.accent ? rgba(t.coral, 0.85) : rgba(t.plateLine, 0.95); ctx.lineWidth = l.accent ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.roundRect ? ctx.roundRect(l.x, l.y, l.w, l.h, l.lines.length > 1 ? 10 : l.h / 2) : ctx.rect(l.x, l.y, l.w, l.h);
+          ctx.fill(); ctx.stroke();
+        }
+        const centred = l.kind === 'caption' || l.kind === 'rel', pad = l.kind === 'pill' ? 9 : l.kind === 'rel' ? 6 : 3;
+        const lh = l.lines.length > 1 ? (l.kind === 'pill' ? 16 : 16) : l.h;
+        const top = l.lines.length > 1 ? l.y + (l.h - lh * l.lines.length) / 2 : l.y;
+        l.lines.forEach((line, k) => {
+          ctx.font = line.font;
+          ctx.textAlign = centred ? 'center' : 'left';
+          const x = centred ? l.x + l.w / 2 : l.x + pad, y = top + lh * k + lh / 2 + 0.5;
+          if (l.kind === 'halo' || l.kind === 'caption') {
+            ctx.strokeStyle = rgba(t.halo, t.dark ? 0.82 : 0.9); ctx.lineWidth = 4;
+            ctx.strokeText(line.text, x, y);
+          }
+          ctx.fillStyle = rgba(line.color); ctx.fillText(line.text, x, y);
+        });
       }
+      ctx.textAlign = 'left';
     }
 
     const lift = node => node.i === hover ? 3 : node.i === cursor ? 2 : node.i === focus ? 1 : 0;
@@ -315,12 +586,18 @@
         if (s.ok && (s.x - x) ** 2 + (s.y - y) ** 2 <= (s.r + slop) ** 2 &&
           (!best || lift(node) - lift(best) || best.s.depth - s.depth) > 0) best = node;
       }
-      return best ? best.i : -1;
+      if (best) return best.i;
+      // A drawn name is part of its memory: pointing at the label selects it too.
+      for (let k = labelHits.length - 1; k >= 0; k--) {
+        const l = labelHits[k];
+        if (x >= l.x - slop && x <= l.x + l.w + slop && y >= l.y - slop && y <= l.y + l.h + slop) return l.i;
+      }
+      return -1;
     }
     function announce(i, prefix = '') {
       if (i < 0) return;
-      const node = nodes[i];
-      live.textContent = `${prefix}${node.label}, ${node.data.type || 'memory'}, ${node.adj.length} connection${node.adj.length === 1 ? '' : 's'}`;
+      const node = nodes[i], extra = node.count !== undefined ? `, ${countText(node.count)}` : '';
+      live.textContent = `${prefix}${node.label}, ${node.data.type || 'memory'}${extra}, ${node.adj.length} connection${node.adj.length === 1 ? '' : 's'}`;
     }
     function activate(i) {
       focus = i; cursor = i; announce(i, 'Opening ');
@@ -330,6 +607,7 @@
     function frameNode(i) {
       const s = nodes[i].s;
       if (!s.ok || s.x < W * 0.15 || s.x > W * 0.85 || s.y < H * 0.15 || s.y > H * 0.85) {
+        moved();
         flyTo({x: nodes[i].p[0], y: nodes[i].p[1], z: nodes[i].p[2]}, 450);
       } else render();
     }
@@ -358,7 +636,7 @@
       if (!nodes.length || e.altKey || e.ctrlKey || e.metaKey) return;
       const dir = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[e.key];
       if (dir && e.shiftKey) {
-        spin = tilt = 0; camAnim = null;
+        spin = tilt = 0; camAnim = null; moved();
         cam.yaw -= dir[0] * 0.15; cam.pitch = clamp(cam.pitch + dir[1] * 0.15, -PITCH, PITCH);
         render();
       } else if (dir) step(dir[0], dir[1]);
@@ -413,6 +691,7 @@
       if (pointers.size >= 2) {
         const now = pinch();
         if (gesture.pinch) {
+          moved();
           cam.d = limitD(cam.d * gesture.pinch.dist / now.dist);
           pan(now.mid[0] - gesture.pinch.mid[0], now.mid[1] - gesture.pinch.mid[1]);
         }
@@ -420,6 +699,7 @@
       } else {
         if (Math.hypot(p[0] - gesture.start[0], p[1] - gesture.start[1]) > 5) gesture.moved = true;
         if (!gesture.moved) return;
+        moved();
         if (gesture.pan) pan(dx, dy);
         else {
           spin = -dx * 0.007; tilt = dy * 0.007;
@@ -448,7 +728,7 @@
     function onLeave() { if (hover >= 0 && !gesture) { hover = -1; canvas.style.cursor = 'grab'; render(); } }
     function onWheel(e) {
       e.preventDefault();
-      camAnim = null; spin = tilt = 0;
+      camAnim = null; spin = tilt = 0; moved();
       cam.d = limitD(cam.d * Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.04 : e.deltaMode === 2 ? 0.8 : 0.0015)));
       render();
     }
@@ -470,6 +750,79 @@
     const scheme = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
     if (scheme) scheme.addEventListener('change', retheme);
 
+    // A set without links. Up to GRID_MAX orbs get viewport-sized cells (honeycomb rows, biggest counts at the centre)
+    // wide enough for each caption; larger sets use a sunflower spiral. Both sit on a shallow dome so orbiting shows depth.
+    function arrange() {
+      const n = nodes.length, F = fonts(), aspect = W > 2 && H > 2 ? W / H : 1.6;
+      const ranked = nodes.slice().sort((a, b) => b.weightN - a.weightN || (a.id < b.id ? -1 : 1));
+      const top = ranked[0].weightN || 1;
+      grid = n <= GRID_MAX;
+      const scale = 1000 / f, w0 = W > 2 ? W : 1200, h0 = H > 2 ? H : 750, m = margins();
+      const availW = w0 - m.l - m.r, availH = h0 - m.t - m.b;
+      let slots = [], cell = 0, rMax = 0;
+      if (grid) {
+        const captionH = ranked.some(node => node.count !== undefined) ? 40 : 24;
+        const textW = Math.min(240, Math.max(...ranked.map(node => Math.max(width(node.label, F.group), node.count !== undefined ? width(countText(node.count), F.count) : 0))) + 16);
+        let best = null;
+        for (let cols = 1; cols <= n; cols++) {
+          for (const hex of [false, true]) {
+            const per = r => hex && r % 2 ? cols - 1 : cols;
+            let rows = 0, cap = 0;
+            while (cap < n) { cap += Math.max(per(rows), 0); rows++; if (per(rows - 1) <= 0) break; }
+            if (cap < n) continue;
+            const cw = availW / cols, ch = availH / rows;
+            const orb = Math.min((ch - captionH - 14) / 2, cw * 0.36, 64);
+            if (orb < 8) continue;
+            // Prefer roomy captions, then large orbs, then few empty cells.
+            const shape = Math.abs(Math.log(cw / ch / 1.25));
+            const score = Math.min(cw / textW, 1.4) * 2 + Math.min(orb, 48) / 40 - shape * 0.9 - (cap - n) * 0.06 + (hex ? 0.05 : 0);
+            if (!best || score > best.score) best = {score, cols, rows, cw, ch, orb, hex, per};
+          }
+        }
+        if (!best) {
+          const cols = Math.max(1, Math.ceil(Math.sqrt(n * aspect))), rows = Math.ceil(n / cols);
+          best = {cols, rows, cw: availW / cols, ch: availH / rows, orb: 8, per: () => cols};
+        }
+        const all = [];
+        for (let r = 0; r < best.rows; r++) {
+          const count = best.per(r), y = (r - (best.rows - 1) / 2) * best.ch;
+          for (let c = 0; c < count; c++) all.push([(c - (count - 1) / 2) * best.cw, y]);
+        }
+        // Fill the cells nearest the centre first (measured in cell units so wide screens fill sideways).
+        all.sort((a, b) => Math.hypot(a[0] / best.cw, a[1] / best.ch) - Math.hypot(b[0] / best.cw, b[1] / best.ch) || a[1] - b[1] || a[0] - b[0]);
+        slots = all.slice(0, n);
+        // Re-centre the occupied cells vertically, leaving room for the captions under the bottom row.
+        const ys = slots.map(s => s[1]), yMid = (Math.min(...ys) + Math.max(...ys)) / 2;
+        const xs = slots.map(s => s[0]), xMid = (Math.min(...xs) + Math.max(...xs)) / 2;
+        // Each orb sits above its caption, so the orb is lifted by half a caption within its cell.
+        slots = slots.map(([x, y]) => [x - xMid, y - yMid - captionH / 2 + 4]);
+        cell = best.cw; rMax = best.orb;
+      } else {
+        // Sunflower: even spacing with no implied structure, stretched to the viewport's shape.
+        const ax = Math.sqrt(clamp(aspect, 0.5, 2.6)), step = Math.sqrt(availW * availH / (n * Math.PI)) * 0.98;
+        for (let i = 0; i < n; i++) {
+          const rr = step * Math.sqrt(i + 0.5), a = i * 2.399963;
+          slots.push([rr * Math.cos(a) * ax, rr * Math.sin(a) / ax]);
+        }
+        const xs = slots.map(s => Math.abs(s[0])), ys = slots.map(s => Math.abs(s[1]));
+        const k = Math.min(availW / 2 / Math.max(...xs, 1), availH / 2 / Math.max(...ys, 1)) * 0.92;
+        slots = slots.map(([x, y]) => [x * k, y * k]);
+        cell = step * k; rMax = clamp(step * k * 0.3, 4, 18);
+      }
+      cellW = cell;
+      const ox = (m.l - m.r) / 2, oy = (m.t - m.b) / 2;
+      slots = slots.map(([x, y]) => [x + ox, y + oy]);
+      const rMin = grid ? Math.max(9, rMax * 0.34) : Math.max(2.5, rMax * 0.35);
+      const reach = Math.max(...slots.map(([x, y]) => Math.hypot(x / w0, y / h0)), 1e-6);
+      ranked.forEach((node, k) => {
+        const [x, y] = slots[k];
+        node.px = rMin + (rMax - rMin) * Math.sqrt(clamp(node.weightN / top, 0, 1));
+        // Screen pixels at distance 1000 become world units; the rim of the dome recedes gently.
+        const rho = Math.hypot(x / w0, y / h0) / reach;
+        node.to = [x * scale, -y * scale, -rho * rho * 140];
+      });
+    }
+
     function update(data, focusId) {
       if (dead) return;
       const previous = new Map(nodes.map(node => [node.id, node.p])), cursorId = cursor >= 0 ? nodes[cursor].id : null;
@@ -480,6 +833,7 @@
         if (raw == null || raw.id == null || byId.has(String(raw.id))) continue;
         const id = String(raw.id), node = {id, i: nodes.length, data: raw, label: String(raw.label || id).replace(/\s+/g, ' ').trim(),
           adj: [], s: {}, fog: 0};
+        if (finite(raw.count) && Number(raw.count) >= 0) node.count = Math.round(Number(raw.count));
         byId.set(id, node.i); nodes.push(node);
       }
       edges = [];
@@ -493,54 +847,77 @@
         if (seen.has(key)) continue;
         seen.add(key); pairs.push(a, b); nodes[a].adj.push(b); nodes[b].adj.push(a);
       }
+      const wasFlat = flat;
+      flat = nodes.length > 0 && !edges.length;
+      pose = flat ? FLAT_POSE : LINKED_POSE;
+      // Size: by count where the data gives one (area follows the number), otherwise by links and weight.
+      const anyCount = nodes.some(node => node.count !== undefined), maxCount = Math.max(1, ...nodes.map(node => node.count || 0));
+      const maxDeg = Math.max(0, ...nodes.map(node => node.adj.length));
+      const byDegree = nodes.filter(node => node.adj.length >= Math.max(3, maxDeg * 0.3)).sort((a, b) => b.adj.length - a.adj.length || a.i - b.i);
+      const hubs = new Set(byDegree.slice(0, HUBS).map(node => node.i));
       for (const node of nodes) {
-        const w = Number(node.data.weight);
-        node.size = 2.4 + 3 * clamp(Number.isFinite(w) ? w : 0.5, 0, 1) + Math.min(2.5, Math.log2(1 + node.adj.length) * 0.7);
-        node.rank = (Number.isFinite(w) ? w : 0.5) + 0.25 * Math.log2(1 + node.adj.length);
+        const w = Number(node.data.weight), wt = Number.isFinite(w) ? clamp(w, 0, 1) : 0.5, deg = node.adj.length;
+        node.hub = hubs.has(node.i);
+        node.weightN = anyCount ? (node.count || 0) : wt + deg;
+        node.rank = wt + 0.25 * Math.log2(1 + deg) + (anyCount ? Math.sqrt((node.count || 0) / maxCount) : 0);
+        const share = maxDeg ? Math.sqrt(deg / maxDeg) : 0;
+        // Small sets (a path, a short neighbourhood) get larger nodes so a handful of memories still reads at a glance.
+        const boost = clamp(1 + (40 - nodes.length) / 45, 1, 1.75);
+        node.px = anyCount ? 5 + 13 * Math.sqrt((node.count || 0) / maxCount)
+          : node.hub ? 14 + 12 * share : (3.6 + 2.6 * wt + 3 * share) * boost;
       }
+      readTheme();
       if (memo.size > 4000) for (const id of [...memo.keys()]) if (!byId.has(id)) memo.delete(id);
-      layout(nodes, pairs, nodes.map(node => node.adj), memo);
+      const room = margins(), aspect = W > 2 && H > 2 ? Math.max(1, W - room.l - room.r) / Math.max(1, H - room.t - room.b) : 1.6;
+      if (flat) arrange();
+      else {
+        // Lay out the linked memories; unlinked ones join an orbit around them.
+        const linked = nodes.filter(node => node.adj.length || memo.has(node.id)), at = new Map(linked.map((node, k) => [node.i, k]));
+        const sub = [];
+        for (let p = 0; p < pairs.length; p++) sub.push(at.get(pairs[p]));
+        layout(linked, sub, linked.map(node => node.adj.map(j => at.get(j)).filter(j => j !== undefined)), memo, aspect);
+        orbit(nodes, memo);
+      }
+      const morph = !first && !reduced && wasFlat === flat;
       for (const node of nodes) {
         const old = previous.get(node.id) || previous.get((nodes[node.adj.find(j => previous.has(nodes[j].id))] || {}).id);
-        node.from = old ? old.slice() : node.to.slice();
-        node.p = (reduced || first ? node.to : node.from).slice();
+        node.from = old && morph ? old.slice() : node.to.slice();
+        node.p = (morph ? node.from : node.to).slice();
       }
-      posAnim = reduced || first ? null : {t0: performance.now(), dur: 650};
-      readTheme();
-
-      center = [0, 0, 0];
-      for (const node of nodes) for (let d = 0; d < 3; d++) center[d] += node.to[d] / Math.max(1, nodes.length);
-      radius = K;
-      let low = Infinity;
-      for (const node of nodes) {
-        radius = Math.max(radius, Math.hypot(node.to[0] - center[0], node.to[1] - center[1], node.to[2] - center[2]));
-        low = Math.min(low, node.to[1]);
-      }
-      floorY = (nodes.length ? low : 0) - K;
-      fitD = radius / Math.sin(FOV / 2) * 1.08;
+      posAnim = morph ? {t0: performance.now(), dur: 650} : null;
+      frame0();
 
       const key = focusId == null ? undefined : byId.get(String(focusId));
       focus = key === undefined ? -1 : key;
       cursor = cursorId !== null && byId.has(cursorId) ? byId.get(cursorId) : -1;
       hover = -1;
-      if (first) Object.assign(cam, {x: center[0], y: center[1], z: center[2], d: fitD * 1.6});
-      if (focus >= 0) {
+      // A fresh view frames everything (the focus is always inside that frame); travelling within a view aims at the new focus.
+      const fresh = first || wasFlat !== flat;
+      if (fresh) Object.assign(cam, home, {d: fitD * 1.25}, pose);
+      if (focus >= 0 && !fresh) {
         const p = nodes[focus].to;
-        flyTo({x: p[0], y: p[1], z: p[2], d: first ? fitD * 0.6 : clamp(cam.d, K * 3, fitD * 0.6)}, 800);
-        announce(focus);
+        fitted = false;
+        flyTo({x: p[0], y: p[1], z: p[2], d: fitAround(p)}, 800);
       } else {
-        flyTo({x: center[0], y: center[1], z: center[2], d: fitD}, 800);
-        live.textContent = `${nodes.length} memories`;
+        fitted = true;
+        flyTo(Object.assign({}, home, {d: fitD}, pose), 800);
+      }
+      if (focus >= 0) announce(focus);
+      else {
+        const total = anyCount ? nodes.reduce((sum, node) => sum + (node.count || 0), 0) : 0;
+        live.textContent = flat && anyCount ? `${nodes.length} groups, ${countText(total)}` : `${nodes.length} memories`;
       }
       schedule();
     }
 
     function reset() {
       if (dead) return;
-      flyTo({x: center[0], y: center[1], z: center[2], d: fitD, yaw: 0.6, pitch: 0.32}, 700);
+      fitted = true;
+      flyTo(Object.assign({}, home, {d: fitD}, pose), 700);
     }
     function zoom(factor) {
       if (dead || !(factor > 0)) return;
+      moved();
       const to = camAnim ? camAnim.to : {};
       flyTo(Object.assign({}, to, {d: limitD((to.d !== undefined ? to.d : cam.d) / factor)}), 300);
     }

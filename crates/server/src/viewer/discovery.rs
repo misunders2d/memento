@@ -19,6 +19,8 @@ pub struct DiscoveryQuery {
     to: Option<String>,
     before: Option<String>,
     cursor: Option<i64>,
+    category: Option<String>,
+    month: Option<String>,
 }
 
 const PAGE: usize = 60;
@@ -67,8 +69,18 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
     if cursor <= 0 {
         return Err(Error::Validation("Invalid discovery cursor"));
     }
-    if q.kind == "conflicts" {
-        return conflicts(db, inside, cursor);
+    if matches!(q.kind.as_str(), "conflicts" | "connections") {
+        return link_page(db, inside, cursor, q.kind == "conflicts");
+    }
+    // Send aggregate counts only. Each group can be opened with the same
+    // scope, visibility and recording-month predicate as the overview.
+    if q.kind == "library" && q.category.is_none() {
+        let groups = rows(db, &format!(
+            "SELECT n.type, coalesce(strftime('%Y-%m',c.recorded_at),'undated') AS month, count(*) AS count
+             FROM node_versions n JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 ON c.id=n.commit_id
+             WHERE {} GROUP BY n.type,month ORDER BY month DESC,n.type",node_filter()
+        ),[inside])?;
+        return Ok(json!({"groups":groups,"nodes":[],"edges":[]}));
     }
     // Keyset by insertion order. A timeline is a filter on visible, current
     // versions by recording date. Never resurrect a deleted or superseded fact.
@@ -76,6 +88,12 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
     let mut anchor = None;
     let predicate = match q.kind.as_str() {
         "recent" => "1",
+        "notes" => "n.type <> 'media'",
+        "library" => {
+            date = q.month.clone();
+            anchor = q.category.as_deref();
+            "n.type=?4 AND (?3 IS NULL OR coalesce(strftime('%Y-%m',c.recorded_at),'undated')=?3)"
+        }
         "decisions" => "n.type='decision'",
         "timeline" => {
             let day = chrono::NaiveDate::parse_from_str(
@@ -98,7 +116,7 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
         }
         _ => return Err(Error::Validation("Invalid discovery view")),
     };
-    let linked = if anchor.is_some() {
+    let linked = if q.kind == "revisit" && anchor.is_some() {
         format!(
         "AND n.id<>?4 AND n.id IN (SELECT e.dst FROM edge_versions e WHERE e.src=?4 AND {CURRENT_EDGE}
          UNION SELECT e.src FROM edge_versions e WHERE e.dst=?4 AND {CURRENT_EDGE})"
@@ -108,11 +126,15 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
     };
     // The type index sorts every decision by rowid before applying LIMIT.
     // Walk backwards from the page cursor instead. Linked reads still use the ID index.
-    let scan = if anchor.is_some() { "" } else { "NOT INDEXED" };
+    let scan = if !linked.is_empty() {
+        ""
+    } else {
+        "NOT INDEXED"
+    };
     // SQLite otherwise probes media and episode provenance before joining the
     // commit. CASE skips those random reads for every discarded recording date.
     let filter = match q.kind.as_str() {
-        "timeline" | "revisit" => {
+        "timeline" | "revisit" | "library" | "notes" => {
             format!("CASE WHEN {predicate} THEN {} ELSE 0 END", node_filter())
         }
         _ => format!("{} AND {predicate}", node_filter()),
@@ -137,27 +159,35 @@ pub fn discover(db: &Connection, q: &DiscoveryQuery) -> Result<Value> {
               FROM edge_versions e JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 ON c.id=e.commit_id
               WHERE e.src IN (SELECT value FROM json_each(?1)) AND e.dst IN (SELECT value FROM json_each(?1))
               AND {CURRENT_EDGE} AND (?2 IS NULL OR date(c.recorded_at)<=?2) ORDER BY e.rowid LIMIT 3000"),
-              params![serde_json::to_string(&ids)?,date])?
+              params![serde_json::to_string(&ids)?,date.filter(|_| q.kind=="timeline")])?
     } else {
         Vec::new()
     };
     Ok(json!({"nodes":nodes,"edges":edges,"next":next}))
 }
 
-fn conflicts(db: &Connection, inside: Option<&str>, cursor: i64) -> Result<Value> {
-    // Only explicit current links, never guesses based on overlapping words.
+fn link_page(db: &Connection, inside: Option<&str>, cursor: i64, conflicts: bool) -> Result<Value> {
+    // Page by actual relationships. Recently uploaded files can otherwise
+    // fill every slot with isolated nodes. No inferred or synthetic edges.
+    let condition = if conflicts {
+        "e.rel IN ('contradicts','conflicts_with','disagrees_with','incompatible_with','refutes','contradicted_by')"
+    } else {
+        "e.src <> e.dst"
+    };
+    let limit = if conflicts { PAGE } else { 144 };
     let sql = format!(
         "SELECT e.id,e.src,e.dst,e.rel,e.rowid AS cursor FROM edge_versions e
-         WHERE e.rowid<?2 AND e.rel IN ('contradicts','conflicts_with','disagrees_with','incompatible_with','refutes','contradicted_by')
+         WHERE e.rowid<?2 AND {condition}
          AND {CURRENT_EDGE}
          AND EXISTS(SELECT 1 FROM node_versions n WHERE n.id=e.src AND {filter})
          AND EXISTS(SELECT 1 FROM node_versions n WHERE n.id=e.dst AND {filter})
-         ORDER BY e.rowid DESC LIMIT ?3", filter=node_filter()
+         ORDER BY e.rowid DESC LIMIT ?3",
+        filter = node_filter()
     );
-    let mut edges = rows(db, &sql, params![inside, cursor, PAGE as i64 + 1])?;
-    let more = edges.len() > PAGE;
-    edges.truncate(PAGE);
-    let next = more.then(|| edges[PAGE - 1]["cursor"].clone());
+    let mut edges = rows(db, &sql, params![inside, cursor, limit as i64 + 1])?;
+    let more = edges.len() > limit;
+    edges.truncate(limit);
+    let next = more.then(|| edges[limit - 1]["cursor"].clone());
     let ids = edges
         .iter()
         .flat_map(|e| ["src", "dst"].map(|key| e[key].as_str().unwrap().to_owned()))
@@ -292,11 +322,21 @@ mod tests {
                     from: Some("a".into()),
                     to: Some("c".into()),
                     cursor: None,
+                    category: None,
+                    month: None,
                     before: Some("2019-12-31".into()),
                 },
             )
             .unwrap()
         };
+        let groups = get("library", Some("personal"));
+        assert_eq!(groups["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(groups["groups"][0]["month"], "2020-01");
+        assert_eq!(
+            get("connections", None)["edges"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(get("connections", Some("personal"))["edges"], json!([]));
         let route = get("path", None);
         assert_eq!(route["path"], json!(["a", "b", "c"]));
         assert_eq!(route["edges"][1]["src"], "c");
@@ -316,6 +356,17 @@ mod tests {
             "WITH RECURSIVE i(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM i WHERE n<60)
              INSERT INTO node_versions SELECT 'item'||n,1,'active','[]','k','knowledge','Item' FROM i"
         ).unwrap();
+        db.execute_batch(
+            "INSERT INTO node_versions VALUES('file',1,'active','[]','k','media','file.png')",
+        )
+        .unwrap();
+        assert_eq!(get("notes", None)["nodes"][0]["id"], "item60");
+        assert_eq!(get("connections", None)["nodes"], json!([]));
+        let group: DiscoveryQuery = serde_json::from_value(
+            json!({"kind":"library","category":"knowledge","month":"2020-01","scope":"personal"}),
+        )
+        .unwrap();
+        assert_eq!(discover(&db, &group).unwrap()["nodes"][0]["id"], "c");
         let first = get("recent", None);
         assert_eq!(first["nodes"].as_array().unwrap().len(), PAGE);
         let q: DiscoveryQuery = serde_json::from_value(json!({
@@ -323,9 +374,9 @@ mod tests {
         }))
         .unwrap();
         let second = discover(&db, &q).unwrap();
-        assert_eq!(second["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(second["nodes"].as_array().unwrap().len(), 3);
         assert!(second["next"].is_null());
-        assert_eq!(second["nodes"][0]["id"], "c");
-        assert_eq!(second["nodes"][1]["id"], "a");
+        assert_eq!(second["nodes"][1]["id"], "c");
+        assert_eq!(second["nodes"][2]["id"], "a");
     }
 }

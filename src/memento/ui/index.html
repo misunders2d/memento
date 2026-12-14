@@ -9,42 +9,76 @@
 </head>
 <body>
 <header>
-  <strong class="brand"><img class="mark" src="static/memento.png" alt="" width="28" height="28">Memento</strong>
-  <nav id="tabs" aria-label="Views">
-    <button type="button" data-view="memories" aria-pressed="true">Memories</button>
-    <button type="button" data-view="behaviors" aria-pressed="false">Behaviors</button>
-    <button type="button" data-view="loops" aria-pressed="false">Open loops</button>
-    <button type="button" data-view="unprocessed" aria-pressed="false">Unprocessed</button>
-    <button type="button" data-view="processing" aria-pressed="false">Processing</button>
-  </nav>
-  <form id="search" role="search">
-    <input id="q" type="search" placeholder="Search memories" autocomplete="off" aria-label="Search memories" enterkeyhint="search">
-  </form>
-  <div id="mode" role="group" aria-label="Display as">
-      <button type="button" data-mode="list" aria-pressed="true">List</button>
-      <button type="button" data-mode="graph" aria-pressed="false">Graph</button>
-      <button type="button" data-mode="explore" aria-pressed="false">Explore 3D</button>
+  <div class="rail">
+    <strong class="brand"><img class="mark" src="static/memento.png" alt="" width="28" height="28"><span class="brand-name">Memento</span></strong>
+    <nav id="tabs" aria-label="Views">
+      <button type="button" data-view="memories" aria-pressed="true">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="12" cy="17.5" r="2.5"/><path d="M8 8.3 10.6 15.2M16.4 7.7 13.4 15.2M8.2 6.8 15.8 6.2"/></svg>
+        <span>Memories</span>
+      </button>
+      <button type="button" data-view="behaviors" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><polygon points="15.5 8.5 13.6 13.6 8.5 15.5 10.4 10.4 15.5 8.5"/></svg>
+        <span>Behaviors</span>
+      </button>
+      <button type="button" data-view="loops" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.3 7.7A7.8 7.8 0 1 0 19.8 12"/><circle cx="19" cy="5.5" r="2"/></svg>
+        <span>Open loops</span>
+      </button>
+      <button type="button" data-view="unprocessed" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4.5"/><path d="M4 13.5h4.3a1.5 1.5 0 0 1 1.35.84l.7 1.32a1.5 1.5 0 0 0 1.35.84h.6a1.5 1.5 0 0 0 1.35-.84l.7-1.32a1.5 1.5 0 0 1 1.35-.84H20"/><path d="M4 13.5 6.3 6a2 2 0 0 1 1.9-1.5h7.6a2 2 0 0 1 1.9 1.5L20 13.5"/></svg>
+        <span>Unprocessed</span>
+      </button>
+      <button type="button" data-view="processing" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6.5 4 13L16 12h5"/></svg>
+        <span>Processing</span>
+      </button>
+    </nav>
+  </div>
+  <div class="topbar">
+    <form id="search" role="search">
+      <svg class="icon search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-3.8-3.8"/></svg>
+      <input id="q" type="search" placeholder="Search memories" autocomplete="off" aria-label="Search memories" enterkeyhint="search">
+    </form>
+    <button type="button" id="filters-toggle" aria-expanded="false" aria-controls="filters">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+      <span>Filters</span>
+    </button>
+    <div id="filters">
+      <select id="scope" aria-label="Scope">
+        <option value="">Personal + professional</option>
+        <option value="personal">Personal</option>
+        <option value="professional">Professional</option>
+      </select>
+      <select id="responsibility" aria-label="Loop responsibility" hidden>
+        <option value="">Assigned loops</option>
+        <option value="owner">For owner</option>
+        <option value="other">Other person</option>
+        <option value="unknown">Unresolved, no assignee</option>
+      </select>
+      <label id="all-control" class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
     </div>
-  <button type="button" id="filters-toggle" aria-expanded="false" aria-controls="filters">Filters</button>
-  <div id="filters">
-    <select id="scope" aria-label="Scope">
-      <option value="">Personal + professional</option>
-      <option value="personal">Personal</option>
-      <option value="professional">Professional</option>
-    </select>
-    <select id="responsibility" aria-label="Loop responsibility" hidden>
-      <option value="">Assigned loops</option>
-      <option value="owner">For owner</option>
-      <option value="other">Other person</option>
-      <option value="unknown">Unresolved, no assignee</option>
-    </select>
-    <label id="all-control" class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
-
+    <div id="mode" role="group" aria-label="Display as">
+      <button type="button" data-mode="list" aria-pressed="true">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7h11M8.5 12h11M8.5 17h11"/><circle cx="4.5" cy="7" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17" r="1"/></svg>
+        <span>List</span>
+      </button>
+      <button type="button" data-mode="graph" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="16" r="2.2"/><circle cx="12" cy="6" r="2.2"/><circle cx="18" cy="16" r="2.2"/><path d="M7.3 14.1 10.7 8M13.3 8l3.4 6.1M8.2 16h7.6"/></svg>
+        <span>Graph</span>
+      </button>
+      <button type="button" data-mode="explore" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 19.5 7.8v8.4L12 20.5l-7.5-4.3V7.8L12 3.5Z"/><path d="M12 12.1 19.5 7.8M12 12.1 4.5 7.8M12 12.1v8.4"/></svg>
+        <span>Explore 3D</span>
+      </button>
+    </div>
   </div>
 </header>
 <section id="browse" aria-label="Browse memories">
   <select id="collection" aria-label="Memory collection">
-    <option value="recent">Recent</option>
+    <option value="notes">Recent</option>
+    <option value="connections">Connections</option>
+    <option value="library">Library</option>
+    <option value="recent">All entries</option>
     <option value="highlights">Highlights</option>
     <option value="timeline">Timeline</option>
     <option value="decisions">Decisions</option>
@@ -52,15 +86,15 @@
     <option value="conflicts">Contradictions</option>
   </select>
   <div id="dates" hidden>
-    <label>Through <input type="date" id="day"></label>
+    <label><span class="dates-label">Through</span> <input type="date" id="day"></label>
     <input id="time" type="range" min="0" max="365" value="365" aria-label="Scrub recording date">
   </div>
-  <button id="back" type="button" hidden>← Back</button>
-  <button id="newer" type="button" hidden>Newer</button>
-  <button id="older" type="button" hidden>Older</button>
-  <button id="surprise" type="button" hidden>Surprise me</button>
-  <button id="path" type="button" aria-pressed="false">Find connection</button>
+  <button id="back" type="button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg><span>Back</span></button>
+  <button id="newer" type="button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6.5-5.5 5.5 5.5 5.5"/></svg><span>Newer</span></button>
+  <button id="older" type="button" hidden><span>Older</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></svg></button>
+  <button id="surprise" type="button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 14 9l5.5 2-5.5 2-2 5.5-2-5.5-5.5-2 5.5-2 2-5.5Z"/></svg><span>Surprise me</span></button>
   <span id="trail"></span>
+  <button id="path" type="button" aria-pressed="false">Find connection</button>
 </section>
 <main>
   <section id="graph-view">
@@ -70,39 +104,43 @@
     <div id="status" role="status"></div>
     <div id="state" role="status" aria-live="polite" hidden></div>
     <div id="graph-tools" role="group" aria-label="Graph view" hidden>
-      <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
-      <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
-      <button type="button" id="zoom-fit" aria-label="Fit graph to screen">Fit</button>
-      <button type="button" id="legend-toggle" aria-expanded="false" aria-controls="legend">Key</button>
+      <button type="button" id="zoom-in" aria-label="Zoom in" title="Zoom in"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>
+      <button type="button" id="zoom-out" aria-label="Zoom out" title="Zoom out"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
+      <button type="button" id="zoom-fit" aria-label="Fit graph to screen" title="Fit graph to screen"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg></button>
+      <button type="button" id="legend-toggle" aria-expanded="false" aria-controls="legend" title="Toggle legend"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6.5" cy="8" r="1.5"/><circle cx="6.5" cy="12" r="1.5"/><circle cx="6.5" cy="16" r="1.5"/><path d="M11 8h8M11 12h8M11 16h8"/></svg><span>Key</span></button>
     </div>
     <div id="legend" hidden></div>
     <aside id="sidelist" hidden></aside>
   </section>
   <section id="unprocessed-view" hidden>
-    <div class="column">
-      <h2>Waiting for extraction <span id="conv-total" class="muted"></span></h2>
-      <ol id="conversations" class="rows"></ol>
-      <div class="pager"><button type="button" id="conv-prev">Newer</button><button type="button" id="conv-next">Older</button></div>
-    </div>
-    <div class="column">
-      <h2>Candidates not yet promoted <span id="cand-total" class="muted"></span></h2>
-      <form id="cand-search" role="search"><input id="cand-q" type="search" placeholder="Search candidates" autocomplete="off" aria-label="Search candidates"></form>
-      <ol id="candidates" class="rows"></ol>
-      <div class="pager"><button type="button" id="cand-prev">Newer</button><button type="button" id="cand-next">Older</button></div>
+    <div class="view-inner unprocessed-grid">
+      <div class="column">
+        <h2>Waiting for extraction <span id="conv-total" class="muted"></span></h2>
+        <ol id="conversations" class="rows"></ol>
+        <div class="pager"><button type="button" id="conv-prev"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6.5-5.5 5.5 5.5 5.5"/></svg><span>Newer</span></button><button type="button" id="conv-next"><span>Older</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></svg></button></div>
+      </div>
+      <div class="column">
+        <h2>Candidates not yet promoted <span id="cand-total" class="muted"></span></h2>
+        <form id="cand-search" role="search"><svg class="icon search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-3.8-3.8"/></svg><input id="cand-q" type="search" placeholder="Search candidates" autocomplete="off" aria-label="Search candidates"></form>
+        <ol id="candidates" class="rows"></ol>
+        <div class="pager"><button type="button" id="cand-prev"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6.5-5.5 5.5 5.5 5.5"/></svg><span>Newer</span></button><button type="button" id="cand-next"><span>Older</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></svg></button></div>
+      </div>
     </div>
   </section>
   <section id="processing-view" hidden aria-labelledby="proc-title">
-    <div class="proc-bar">
-      <h2 id="proc-title">Processing status</h2>
-      <span id="proc-updated" class="meta" role="status" aria-live="polite"></span>
-      <button type="button" id="proc-refresh">Refresh</button>
+    <div class="view-inner proc-inner">
+      <div class="proc-bar">
+        <h2 id="proc-title">Processing status</h2>
+        <span id="proc-updated" class="meta" role="status" aria-live="polite"></span>
+        <button type="button" id="proc-refresh"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4.5h-4.5"/></svg><span>Refresh</span></button>
+      </div>
+      <p class="meta proc-note">Global counts across all sources and scopes; filters do not apply. Read-only snapshot, refreshed every minute while this view is visible.</p>
+      <div id="proc-alert" class="proc-alert" role="alert" hidden></div>
+      <div id="proc-cards" class="proc-grid"></div>
     </div>
-    <p class="meta proc-note">Global counts across all sources and scopes; filters do not apply. Read-only snapshot, refreshed every minute while this view is visible.</p>
-    <div id="proc-alert" class="proc-alert" role="alert" hidden></div>
-    <div id="proc-cards" class="proc-grid"></div>
   </section>
   <aside id="panel" hidden tabindex="-1" aria-label="Details">
-    <button type="button" id="panel-close" aria-label="Close details">×</button>
+    <button type="button" id="panel-close" aria-label="Close details" title="Close details"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5"/></svg></button>
     <div id="panel-body"></div>
   </aside>
 </main>

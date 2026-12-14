@@ -77,3 +77,51 @@ test('memory browsing, delayed search, scope changes and spatial navigation', as
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
 });
+
+test('attachment bursts cannot turn maps into disconnected filenames', async t => {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium',
+    args: ['--enable-unsafe-swiftshader']});
+  t.after(() => browser.close());
+  const page = await browser.newPage({reducedMotion: 'reduce', viewport: {width: 1280, height: 800}});
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const nodes = Array.from({length: 60}, (_, i) => ({id:'n'+i, type:'project', scope:['personal'],
+    label:'Sourcing and production for the new catalogue in the home studio '+i}));
+  const edges = nodes.slice(1).map((node,i) => ({id:'e'+i, src:node.id, dst:nodes[Math.floor(i/6)].id, rel:'supports'}));
+  const files = nodes.map((node,i) => ({...node,type:'media',label:String(i).padStart(64,'a')+'.png',at:'2026-11-03T08:30:00Z'}));
+  await page.route('**/*', route => {
+    const {pathname,searchParams:q} = new URL(route.request().url());
+    if (pathname === '/ui/' || pathname.startsWith('/ui/static/')) {
+      const file = pathname === '/ui/' ? 'index.html' : pathname.slice('/ui/static/'.length);
+      return route.fulfill({path:path.join(__dirname,'../src/memento/ui',file)});
+    }
+    if (!pathname.endsWith('/discover')) return route.abort();
+    if (q.get('kind') === 'library' && !q.has('category')) {
+      return route.fulfill({json:{groups:[{type:'media',month:'2026-11',count:90000},
+        {type:'project',month:'2026-10',count:408}]}});
+    }
+    return route.fulfill({json:q.get('kind')==='connections' ? {nodes,edges} : {nodes:files,edges:[]}});
+  });
+  await page.goto('https://viewer.invalid/ui/');
+  await page.locator('.memories li').first().waitFor();
+  assert.equal(await page.locator('.memories li').count(),60);
+  assert(!/a{20}/.test(await page.innerText('#list-view')));
+  await page.click('[data-mode=graph]');
+  await page.waitForFunction(() => state.graph?.size === 59);
+  assert.equal(await page.inputValue('#collection'),'connections');
+  await page.click('[data-mode=explore]');
+  await page.waitForFunction(() => !!explorer && state.data.edges.length === 59);
+  await page.selectOption('#collection','library');
+  await page.waitForFunction(() => state.data?.total === 90408);
+  await page.click('[data-mode=list]');
+  await page.locator('.memories li').first().click();
+  await page.locator('.memories li').first().click();
+  await page.waitForFunction(() => state.data?.nodes.length === 60);
+  assert(!/a{20}/.test(await page.innerText('#list-view')));
+  await page.click('#back');
+  await page.waitForFunction(() => state.data?.total === 90000);
+  await page.click('#back');
+  await page.waitForFunction(() => state.data?.total === 90408);
+  assert.deepEqual(errors, []);
+});
