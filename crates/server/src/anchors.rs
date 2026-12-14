@@ -335,14 +335,32 @@ fn hidden_population(db: &Connection, scope: Option<&str>, limit: i64) -> Result
 fn hidden_population_sql() -> String {
     let latest_in_scope = "n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND n.state IS 'active' \
         AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(n.scope, 2) THEN n.scope ELSE '[]' END) WHERE value=?1))";
+    // Resolve the two tombstone sets once. Check episode existence by its
+    // covering ID index, never by reading every referenced episode body.
+    // A single live capture makes the node visible, even across shared blobs.
+    // Both NOT IN subqueries select NOT NULL keys.
     format!(
-        "SELECT count(*) FROM (\
-         SELECT 1 FROM forgotten_targets f CROSS JOIN node_versions n WHERE n.id=f.target AND {latest_in_scope} \
-         UNION ALL \
-         SELECT 1 FROM (SELECT DISTINCT node_id AS id FROM captured_media WHERE node_id IS NOT NULL) c CROSS JOIN node_versions n \
-         WHERE n.id=c.id AND {latest_in_scope} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND NOT {} \
-         LIMIT ?2)",
-        visible_sql("n.id")
+        "SELECT count(*) FROM (
+           SELECT 1 FROM forgotten_targets f CROSS JOIN node_versions n
+           WHERE n.id=f.target AND {latest_in_scope}
+           UNION ALL
+           SELECT 1 FROM (
+             SELECT cm.node_id AS id FROM captured_media cm WHERE cm.node_id IS NOT NULL
+             GROUP BY cm.node_id HAVING max(
+               cm.sha256 NOT IN (
+                 SELECT m.sha256 FROM forgotten_targets f CROSS JOIN media_files m ON m.node_id=f.target
+               ) AND EXISTS(
+                 SELECT 1 FROM captured_media_refs r WHERE r.sha256=cm.sha256
+                 AND EXISTS(SELECT 1 FROM episodes e WHERE e.id=r.episode_id)
+                 AND r.episode_id NOT IN (
+                   SELECT e.id FROM forgotten_sources f CROSS JOIN episodes e
+                   ON e.source=f.source AND e.event_id=f.event_id
+                 )
+               )
+             )=0
+           ) c CROSS JOIN node_versions n WHERE n.id=c.id AND {latest_in_scope}
+           AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)
+           LIMIT ?2)"
     )
 }
 
@@ -447,6 +465,11 @@ fn eligible_population_matches_the_full_predicate_through_visibility_changes() {
     write("INSERT INTO media_files VALUES('owner','s-shared','x.png','image','c0')", &[]);
     write("INSERT INTO forgotten_targets VALUES('owner','c0','node')", &[]);
     check("shared blob tombstone");
+    write("INSERT INTO captured_media_refs VALUES('s-bare','missing-episode',0,1,'x')", &[]);
+    check("dangling reference cannot show a capture");
+    write("INSERT INTO captured_media VALUES('s-other','image','x.png','indexed',NULL,'shared',NULL)", &[]);
+    write("INSERT INTO captured_media_refs VALUES('s-other',?1,0,1,'x')", &[&live]);
+    check("a second visible capture of a hidden node");
     write("INSERT INTO captured_media_refs VALUES('s-bare',?1,0,1,'x')", &[&live]);
     check("new live reference");
     write("INSERT INTO node_versions VALUES('retired',2,'c0','media','retired','retired',NULL,NULL,NULL,0,'[\"personal\"]')", &[]);
@@ -458,6 +481,7 @@ fn eligible_population_matches_the_full_predicate_through_visibility_changes() {
             let mut q = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {}", hidden_population_sql()))?;
             let plan = q.query_map(params![Some("personal"), -1], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(plan.iter().all(|step| !(step.starts_with("SCAN n") || step.starts_with("SCAN x") || step.contains("SCAN node_versions"))), "{plan:#?}");
+            assert!(plan.iter().any(|step| step.contains("SEARCH e USING COVERING INDEX") && step.contains("(id=?)")), "{plan:#?}");
             assert!(plan.iter().any(|step| step.contains("SEARCH n USING COVERING INDEX node_versions_recall_population_v2 (state=? AND id=?")), "{plan:#?}");
             Ok(())
         })
