@@ -156,7 +156,7 @@ function layout(graph) {
 function overlayBoxes() {
   const base = $('canvas').getBoundingClientRect();
   const boxes = [];
-  for (const id of ['status', 'graph-tools', 'legend']) {
+  for (const id of ['status', 'graph-tools', 'legend', 'flight', 'flight-hint']) {
     const rect = $(id).getBoundingClientRect();
     if (rect.width && rect.height) boxes.push([rect.left-base.left, rect.top-base.top, rect.width, rect.height]);
   }
@@ -325,7 +325,7 @@ const ROLE_FILTER = {'': 'assigned', owner: 'for owner', other: 'for other peopl
 
 function summary(data) {
   if (data.page || data.path || data.near) {
-    const hint = data.grouped ? '' : state.mode === 'explore' ? 'Drag to orbit · select to travel' : '';
+    const hint = state.mode === 'explore' && !data.grouped && !inFlight ? 'Drag to orbit · select to travel' : '';
     return [describe(data),hint].filter(Boolean).join(' · ');
   }
   const loops = data.loops;
@@ -353,6 +353,8 @@ function abortGraph() {
 
 function dropRenderer() {
   explorer?.destroy(); explorer = null;
+  $('flight').hidden = $('flight-hint').hidden = true;
+  if (inFlight) syncFlight(false);
   worker?.postMessage({stop: true, run: ++layoutRun});
   if (state.renderer) state.renderer.kill();
   state.renderer = state.graph = null;
@@ -368,7 +370,23 @@ function showState(text, retry) {
 // Browse one bounded page or a real neighborhood. Never retain memory text across reloads.
 const browse = {kind: 'notes', category:null, month:null, cursors: [], anchor: null, trail: [], picking: false, start: null, end: null};
 const scripts = new Map();
-let explorer = null;
+let explorer = null, inFlight = false;
+function syncFlight(active) {
+  inFlight = active;
+  $('flight-hint').hidden = !active;
+  for (const button of document.querySelectorAll('[data-flight]')) {
+    button.setAttribute('aria-pressed', String((button.dataset.flight === 'fly') === active));
+  }
+  for (const [id, label] of [['zoom-in', active ? 'Move forward' : 'Zoom in'], ['zoom-out', active ? 'Move backward' : 'Zoom out']]) {
+    $(id).title = label;
+    $(id).setAttribute('aria-label', label);
+  }
+  if (explorer && state.data) status(summary(state.data));
+}
+$('flight').addEventListener('click', event => {
+  const button = event.target.closest('[data-flight]');
+  if (button) explorer?.setFlight(button.dataset.flight === 'fly');
+});
 function script(name) {
   if (!scripts.has(name)) scripts.set(name, new Promise((resolve, reject) => {
     const tag = el('script', {src: 'static/' + name});
@@ -650,7 +668,8 @@ function renderData() {
     return;
   }
   if (state.mode === 'explore') {
-    explorer ??= window.createExplorer($('canvas'), {onSelect:visit, color:nodeColor, overlayBoxes, reducedMotion:reducedMotion.matches});
+    $('flight').hidden = !!data.grouped || data.nodes.length < 2;
+    explorer ??= window.createExplorer($('canvas'), {onSelect:visit, onFlight:syncFlight, color:nodeColor, overlayBoxes, reducedMotion:reducedMotion.matches});
     explorer.update(data, data.near || data.path?.[0] || null);
   } else if (graphMode) {
     state.graph = buildGraph(data);
@@ -1470,7 +1489,11 @@ $('all').addEventListener('change', event => {
   markFilters(); graphView() && loadGraph();
 });
 $('panel-close').addEventListener('click', () => select(null));
-document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('panel').hidden) select(null); });
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  if (inFlight) explorer.setFlight(false);
+  else if (!$('panel').hidden) select(null);
+});
 $('filters-toggle').addEventListener('click', () => {
   const open = document.querySelector('header').classList.toggle('filters-open');
   $('filters-toggle').setAttribute('aria-expanded', String(open));

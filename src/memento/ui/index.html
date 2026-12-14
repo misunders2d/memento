@@ -102,6 +102,14 @@
     <div id="feedback" role="status" hidden></div>
     <div id="list-view" hidden></div>
     <div id="status" role="status"></div>
+    <div id="flight" role="group" aria-label="Camera mode" hidden>
+      <button type="button" data-flight="orbit" aria-pressed="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.6"/><ellipse cx="12" cy="12" rx="9.2" ry="4.2" transform="rotate(-28 12 12)"/></svg><span>Orbit</span></button>
+      <button type="button" data-flight="fly" aria-pressed="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 3.5 10.6 13.4M20.5 3.5 14 20.5l-3.4-7.1-7.1-3.4 17-6.5Z"/></svg><span>Fly</span></button>
+    </div>
+    <div id="flight-hint" role="note" aria-label="Flight controls" hidden>
+      <span class="hint-desktop">Drag to look · Scroll to travel · WASD to move · Esc to exit</span>
+      <span class="hint-mobile">Drag to look · Pinch to travel</span>
+    </div>
     <div id="state" role="status" aria-live="polite" hidden></div>
     <div id="graph-tools" role="group" aria-label="Graph view" hidden>
       <button type="button" id="zoom-in" aria-label="Zoom in" title="Zoom in"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>

@@ -1,10 +1,7 @@
 // Optional 3D memory explorer: a dependency-free Canvas 2D renderer with its own perspective camera.
-// Contract: window.createExplorer(container, {onSelect, color, reducedMotion}) -> {update, reset, zoom, destroy}.
-// Frames are drawn only on demand: tweens and inertia request frames until they settle, then nothing runs.
-// Two compositions, both drawing only recorded links:
-//   - linked memories: a 3D force layout turned so its widest spread faces the screen's long side, hubs sized by degree;
-//   - a set with no links (a grouped overview, or memories without links): orbs sized by count, laid out in
-//     viewport-sized cells so every name and count fits by construction.
+// Orbit uses a target and distance. Fly uses an eye position and free look.
+// Memory positions are stable within an exploration. Only recorded links are drawn.
+// Library group counts remain on a readable grid, separate from memory coordinates.
 (function () {
   'use strict';
   const FOV = 50 * Math.PI / 180, K = 26, PITCH = 1.35, LABEL_CHARS = 34, HUBS = 8;
@@ -86,6 +83,16 @@
   function layout(list, pairs, adj, memo, aspect) {
     const n = list.length, P = new Float64Array(n * 3), F = new Float64Array(n * 3), placed = new Uint8Array(n);
     const mass = Float64Array.from(adj, a => 1 + 0.32 * Math.sqrt(a.length));
+    // A link to a leaf (a memory whose only link it is) gets a seeded length, so a hub's many leaves fill a ball with a core
+    // and an outer edge instead of one equal-radius shell. Radius and depth inside a cluster are id-seeded spread, not meaning.
+    // The spread ramps in past 8 leaves, so small clusters keep their shape; the floor keeps leaves clear of the hub.
+    const rest = new Float64Array(pairs.length / 2).fill(K), leaves = Uint32Array.from(adj, a => a.reduce((c, j) => c + (adj[j].length === 1), 0));
+    for (let p = 0; p < pairs.length; p += 2) {
+      const a = pairs[p], b = pairs[p + 1], leaf = adj[a].length === 1 ? a : adj[b].length === 1 ? b : -1;
+      if (leaf < 0 || adj[a].length + adj[b].length === 2) continue;
+      const hub = leaf === a ? b : a, ramp = clamp((leaves[hub] - 8) / 20, 0, 1), s3 = 0.125 + 0.875 * seeded(hash(list[leaf].id) ^ 0x9e3779b9)();
+      rest[p / 2] = K * (1 + ramp * (Math.pow(s3, 2 / 3) - 1));
+    }
     let known = 0;
     list.forEach((node, i) => { const m = memo.get(node.id); if (m) { P.set(m, i * 3); placed[i] = 1; known++; } });
     const spread = K * Math.cbrt(n + 1);
@@ -115,7 +122,7 @@
       for (let p = 0; p < pairs.length; p += 2) {
         const ix = pairs[p] * 3, jx = pairs[p + 1] * 3;
         const dx = P[ix] - P[jx], dy = P[ix + 1] - P[jx + 1], dz = P[ix + 2] - P[jx + 2];
-        const f = Math.sqrt(dx * dx + dy * dy + dz * dz) / K;
+        const f = Math.sqrt(dx * dx + dy * dy + dz * dz) / rest[p / 2];
         F[ix] -= dx * f; F[ix + 1] -= dy * f; F[ix + 2] -= dz * f;
         F[jx] += dx * f; F[jx + 1] += dy * f; F[jx + 2] += dz * f;
       }
@@ -133,19 +140,21 @@
     if (!known) orient(P, n, aspect);
     list.forEach((node, i) => { const p = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]]; memo.set(node.id, p); node.to = p; });
   }
-  // Memories without a link in view sit on a quiet orbit around the linked cloud: present, clearly apart, never inside it.
+  // Memories without a link in view sit in a quiet belt around the linked cloud: present, clearly apart, never inside it.
+  // Each place comes from the memory's id (angle, ring, height), so it does not depend on which memories arrive with it;
+  // the belt has real depth and widens with the number of unlinked memories instead of crowding one flat ring.
   function orbit(list, memo) {
     const lone = list.filter(node => !node.adj.length && !memo.has(node.id)), linked = list.filter(node => node.adj.length);
     if (!lone.length) return;
-    let ex = K, ey = K, zc = 0;
-    for (const node of linked) { ex = Math.max(ex, Math.abs(node.to[0])); ey = Math.max(ey, Math.abs(node.to[1])); zc += node.to[2] / linked.length; }
-    const rings = Math.max(1, Math.ceil(lone.length * K * 1.6 / (Math.PI * (ex + ey + 2 * K))));
-    lone.sort((a, b) => (a.id < b.id ? -1 : 1)).forEach((node, k) => {
-      const ring = k % rings, per = Math.ceil(lone.length / rings), j = Math.floor(k / rings), grow = 1.12 + 0.12 * ring;
-      const a = (j + 0.5 * ring) / per * 2 * Math.PI - Math.PI / 2;
-      node.to = [Math.cos(a) * (ex * grow + K), Math.sin(a) * (ey * grow + K), zc];
+    let ex = K, ey = K, ez = K, zc = 0;
+    for (const node of linked) zc += node.to[2] / linked.length;
+    for (const node of linked) { ex = Math.max(ex, Math.abs(node.to[0])); ey = Math.max(ey, Math.abs(node.to[1])); ez = Math.max(ez, Math.abs(node.to[2] - zc)); }
+    const rings = Math.max(1, Math.ceil((list.length - linked.length) * K * 1.6 / (Math.PI * (ex + ey + 2 * K))));
+    for (const node of lone) {
+      const rnd = seeded(hash(node.id) ^ 0x5bd1e995), a = rnd() * 2 * Math.PI, grow = 1.12 + 0.12 * rings * rnd();
+      node.to = [Math.cos(a) * (ex * grow + K), Math.sin(a) * (ey * grow + K), zc + (rnd() * 2 - 1) * (ez * 0.7 + K)];
       memo.set(node.id, node.to);
-    });
+    }
   }
 
   window.createExplorer = function createExplorer(container, options = {}) {
@@ -165,6 +174,10 @@
     const cam = {x: 0, y: 0, z: 0, d: 400, yaw: LINKED_POSE.yaw, pitch: LINKED_POSE.pitch};
     let nodes = [], edges = [], byId = new Map(), focus = -1, hover = -1, cursor = -1, flat = false, pose = LINKED_POSE;
     let grid = false, cellW = 200;
+    let flying = false, lastStep = 0;
+    const keys = new Set();
+    const orbitLabel = canvas.getAttribute('aria-label');
+    const date = new Intl.DateTimeFormat(undefined, {dateStyle:'medium'});
     let W = 0, H = 0, f = 1, fitD = 400, home = {x: 0, y: 0, z: 0}, center = [0, 0, 0], fitted = false, aim = -1, labelHits = [];
     let theme = null, posAnim = null, camAnim = null, spin = 0, tilt = 0, raf = 0, dead = false;
 
@@ -292,12 +305,64 @@
       return Math.min(d, fitD * 1.6);
     }
     // Node sizes are chosen in pixels at the home distance and converted to world units, so perspective still works when zooming.
-    function scaleSizes() { for (const node of nodes) node.size = node.px * fitD / f; }
+    function scaleSizes() {
+      const scale = flat || nodes.length < 24 ? 1 : clamp(Math.min(W,H) / 690, 0.55, 1);
+      for (const node of nodes) node.size = node.px * scale * fitD / f;
+    }
 
     function schedule() { if (!raf && !dead) raf = requestAnimationFrame(frame); }
+    // In flight cam.xyz is the eye itself (d = 0), so looking around
+    // changes orientation without swinging the eye around an outside target.
+    function eyeAt(point, distance) {
+      const offset = toWorld(0, 0, distance);
+      return {x: point[0]+offset[0], y: point[1]+offset[1], z: point[2]+offset[2], d: 0};
+    }
+    function setFlight(enabled) {
+      if (dead || enabled === flying || !nodes.length || flat) return;
+      if (!enabled) return reset();
+      flying = true;
+      // Aim at a real landmark. The centroid can be empty between distant groups.
+      const anchor = focus >= 0 ? nodes[focus] : nodes.reduce((a, b) => {
+        const score = n => n.s.ok ? Math.hypot(n.s.x - W/2, n.s.y - H/2) / (n.hub ? 2 : 1) : Infinity;
+        return score(a) <= score(b) ? a : b;
+      });
+      const target = anchor.p;
+      Object.assign(cam, eyeAt([cam.x, cam.y, cam.z], cam.d));
+      moved();
+      hover = cursor = -1;
+      canvas.setAttribute('aria-label', 'Fly through memories. Drag to look, scroll or use WASD to move. Escape returns to orbit.');
+      canvas.focus({preventScroll:true});
+      options.onFlight?.(true);
+      flyTo(eyeAt(target, fitD * 0.48), 760);
+    }
+    function stopFlight() {
+      keys.clear();
+      if (!flying) return;
+      flying = false;
+      canvas.setAttribute('aria-label', orbitLabel);
+      options.onFlight?.(false);
+    }
+    function travel(right, up, forward) {
+      camAnim = null;
+      hover = cursor = -1;
+      const delta = toWorld(right, up, -forward);
+      cam.x += delta[0]; cam.y += delta[1]; cam.z += delta[2];
+    }
+    function steer(step) {
+      const x = Number(keys.has('d')) - Number(keys.has('a'));
+      const z = Number(keys.has('w')) - Number(keys.has('s'));
+      const speed = step / (Math.hypot(x, z) || 1);
+      travel(x * speed, 0, z * speed);
+    }
     function frame(now) {
       raf = 0;
       let active = false;
+      if (keys.size) {
+        const step = Math.min(0.05, Math.max(0, (now - lastStep) / 1000)) * fitD * 0.38;
+        lastStep = now;
+        steer(step);
+        active = true;
+      }
       if (posAnim) {
         const e = ease(Math.min(1, (now - posAnim.t0) / posAnim.dur));
         for (const node of nodes) for (let d = 0; d < 3; d++) node.p[d] = node.from[d] + (node.to[d] - node.from[d]) * e;
@@ -306,7 +371,7 @@
       if (camAnim) {
         const e = ease(Math.min(1, (now - camAnim.t0) / camAnim.dur));
         for (const key in camAnim.to) cam[key] = camAnim.from[key] + (camAnim.to[key] - camAnim.from[key]) * e;
-        if (e >= 1) camAnim = null; else active = true;
+        if (e >= 1) { Object.assign(cam, camAnim.to); camAnim = null; } else active = true;
       }
       if (spin || tilt) {
         cam.yaw += spin; cam.pitch = clamp(cam.pitch + tilt, -PITCH, PITCH);
@@ -348,7 +413,7 @@
         ctx.fillStyle = haze; ctx.fillRect(0, 0, W, H);
       }
       let near = Infinity, far = -Infinity;
-      const maxR = flat ? 72 : 34;
+      const maxR = flat ? 72 : flying ? 48 : 34;
       for (const node of nodes) {
         const s = project(node.p, node.s);
         if (!s.ok) continue;
@@ -435,6 +500,14 @@
         }
       }
       labels(order, hot, ring);
+      if (flying && !order.some(({s}) => s.x >= 0 && s.x <= W && s.y >= 0 && s.y <= H)) {
+        ctx.save();
+        ctx.fillStyle = rgba(t.text);
+        ctx.font = '500 14px ' + t.font;
+        ctx.textAlign = 'center';
+        ctx.fillText('Look around or select Orbit to return', W / 2, H / 2);
+        ctx.restore();
+      }
     }
 
     // Arrowhead at the destination's rim, pointing along the recorded direction.
@@ -466,6 +539,13 @@
 
     // Collision-safe labels: node discs are obstacles, candidates are tried around each node in a stable priority order
     // so orbiting does not make them flicker. Prioritize hubs, but never force them over another label.
+    function flightDetail(node, item, font) {
+      if (!flying || node.s.depth >= fitD * 0.36) return;
+      const text = [node.data.type, node.day, node.adj.length + (node.adj.length === 1 ? ' link' : ' links')].filter(Boolean).join(' · ');
+      item.lines.push({text, font, color: theme.muted});
+      item.w = Math.max(item.w, width(text, font) + (item.kind === 'pill' ? 18 : 6));
+      item.h = item.kind === 'pill' ? 42 : 34;
+    }
     function labels(order, hot, ring) {
       const t = theme, boxes = overlays().slice(), discs = [], out = [], F = fonts();
       for (const node of order) if (node.s.r >= 3) {
@@ -505,6 +585,7 @@
         const node = nodes[i], max = Math.min(W * 0.5, 520);
         const item = textLabel(node, F.focus, max, t.text, 'pill');
         item.accent = i === focus;
+        flightDetail(node, item, F.count);
         if (counted(node)) {
           const extra = countText(node.count);
           item.lines.push({text: extra, font: F.count, color: t.muted});
@@ -538,18 +619,21 @@
         return draw(out);
       }
       const limit = budget();
-      const rest = order.filter(node => !taken.has(node.i) && node.s.r > 2.2)
-        .sort((a, b) => (b.hub - a.hub) || (ring ? ring.has(b.i) - ring.has(a.i) : 0) || b.rank - a.rank || a.i - b.i);
+      const rest = order.filter(node => !taken.has(node.i) && node.s.r > 2.2 &&
+        node.s.x >= 0 && node.s.x <= W && node.s.y >= 0 && node.s.y <= H)
+        .sort((a, b) => (flying ? a.s.depth - b.s.depth : 0) || (b.hub - a.hub) || (ring ? ring.has(b.i) - ring.has(a.i) : 0) || b.rank - a.rank || a.i - b.i);
       for (const node of rest) {
         if (out.length >= limit && !node.hub) break;
         if (ring && !ring.has(node.i) && node.fog > 0.55 && !node.hub) continue;
         const hub = node.hub, inRing = ring && ring.has(node.i);
         const font = hub ? F.hub : F.leaf, chars = hub ? 44 : LABEL_CHARS;
         const color = ring && !inRing ? mix(t.muted, t.bgMid, 0.25) : hub ? t.text : node.fog > 0.45 ? mix(t.muted, t.bgMid, 0.2) : mix(t.text, t.muted, 0.35);
-        const item = textLabel(node, font, Math.min(W * 0.4, 360), color, 'halo');
+        const nearby = flying && node.s.depth < fitD * 0.36;
+        const item = textLabel(node, font, Math.min(W * (nearby ? 0.62 : 0.4), nearby ? 460 : 360), color, 'halo');
         item.hub = hub;
-        item.lines[0].text = clip(item.lines[0].text, chars);
+        if (!nearby) item.lines[0].text = clip(item.lines[0].text, chars);
         item.w = width(item.lines[0].text, font) + 6;
+        flightDetail(node, item, F.count);
         if (counted(node)) { item.lines.push({text: countText(node.count), font: F.count, color: t.muted}); item.h = 34; item.w = Math.max(item.w, width(countText(node.count), F.count) + 6); }
         // A hub may also slide a line or two up or down beside its orb, still only into free space.
         const spots = around(node.s, item.w, item.h, false);
@@ -610,6 +694,7 @@
       live.textContent = `${prefix}${node.label}, ${node.data.type || 'memory'}${extra}, ${node.adj.length} connection${node.adj.length === 1 ? '' : 's'}`;
     }
     function activate(i) {
+      keys.clear();
       focus = i; cursor = i; announce(i, 'Opening ');
       render();
       onSelect(nodes[i].id);
@@ -618,7 +703,8 @@
       const s = nodes[i].s;
       if (!s.ok || s.x < W * 0.15 || s.x > W * 0.85 || s.y < H * 0.15 || s.y > H * 0.85) {
         moved();
-        flyTo({x: nodes[i].p[0], y: nodes[i].p[1], z: nodes[i].p[2]}, 450);
+        const p = nodes[i].p;
+        flyTo(flying ? eyeAt(p, fitD * 0.28) : {x:p[0], y:p[1], z:p[2]}, 450);
       } else render();
     }
 
@@ -644,6 +730,18 @@
 
     function onKey(e) {
       if (!nodes.length || e.altKey || e.ctrlKey || e.metaKey) return;
+      const key = e.key.toLowerCase();
+      if (flying && key === 'escape') {
+        reset(); e.preventDefault(); e.stopPropagation(); return;
+      }
+      if (flying && ['w','a','s','d'].includes(key)) {
+        e.preventDefault();
+        if (!keys.size) lastStep = performance.now();
+        keys.add(key);
+        if (!e.repeat) steer(fitD * 0.012);
+        schedule();
+        return;
+      }
       const dir = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[e.key];
       if (dir && e.shiftKey) {
         spin = tilt = 0; camAnim = null; moved();
@@ -668,7 +766,7 @@
       return {dist: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]};
     };
     function pan(dx, dy) {
-      const scale = cam.d / f, w = toWorld(-dx * scale, dy * scale, 0);
+      const scale = (flying ? fitD * 0.3 : cam.d) / f, w = toWorld(-dx * scale, dy * scale, 0);
       cam.x += w[0]; cam.y += w[1]; cam.z += w[2];
     }
     function onDown(e) {
@@ -702,7 +800,8 @@
         const now = pinch();
         if (gesture.pinch) {
           moved();
-          cam.d = limitD(cam.d * gesture.pinch.dist / now.dist);
+          if (flying) travel(0, 0, Math.log(now.dist / gesture.pinch.dist) * fitD * 0.38);
+          else cam.d = limitD(cam.d * gesture.pinch.dist / now.dist);
           pan(now.mid[0] - gesture.pinch.mid[0], now.mid[1] - gesture.pinch.mid[1]);
         }
         gesture.pinch = now;
@@ -712,8 +811,10 @@
         moved();
         if (gesture.pan) pan(dx, dy);
         else {
+          hover = -1;
           spin = -dx * 0.007; tilt = dy * 0.007;
           cam.yaw += spin; cam.pitch = clamp(cam.pitch + tilt, -PITCH, PITCH);
+          if (flying) spin = tilt = 0;
         }
         gesture.last = e.timeStamp;
       }
@@ -732,14 +833,16 @@
         if (h >= 0) activate(h);
         return;
       }
-      if (reduced || g.pan || e.timeStamp - g.last > 80) spin = tilt = 0;
+      if (flying || reduced || g.pan || e.timeStamp - g.last > 80) spin = tilt = 0;
       if (spin || tilt) schedule();
     }
     function onLeave() { if (hover >= 0 && !gesture) { hover = -1; canvas.style.cursor = 'grab'; render(); } }
     function onWheel(e) {
       e.preventDefault();
       camAnim = null; spin = tilt = 0; moved();
-      cam.d = limitD(cam.d * Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.04 : e.deltaMode === 2 ? 0.8 : 0.0015)));
+      const delta = e.deltaY * (e.deltaMode === 1 ? 0.04 : e.deltaMode === 2 ? 0.8 : 0.0015);
+      if (flying) travel(0, 0, -clamp(delta, -0.5, 0.5) * fitD * 0.32);
+      else cam.d = limitD(cam.d * Math.exp(delta));
       render();
     }
     const noMenu = e => e.preventDefault();
@@ -752,6 +855,8 @@
     canvas.addEventListener('wheel', onWheel, {passive: false});
     canvas.addEventListener('contextmenu', noMenu);
     canvas.addEventListener('keydown', onKey);
+    canvas.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+    canvas.addEventListener('blur', () => keys.clear());
     const resizer = new ResizeObserver(resize);
     resizer.observe(container);
     const retheme = () => { readTheme(); render(); };
@@ -843,6 +948,8 @@
         if (raw == null || raw.id == null || byId.has(String(raw.id))) continue;
         const id = String(raw.id), node = {id, i: nodes.length, data: raw, label: String(raw.label || id).replace(/\s+/g, ' ').trim(),
           adj: [], s: {}, fog: 0};
+        const at = Date.parse(raw.at);
+        if (Number.isFinite(at)) node.day = date.format(at);
         if (finite(raw.count) && Number(raw.count) >= 0) node.count = Math.round(Number(raw.count));
         byId.set(id, node.i); nodes.push(node);
       }
@@ -858,7 +965,8 @@
         seen.add(key); pairs.push(a, b); nodes[a].adj.push(b); nodes[b].adj.push(a);
       }
       const wasFlat = flat;
-      flat = nodes.length > 0 && !edges.length;
+      flat = nodes.length > 0 && (!!data.grouped || nodes.length === 1);
+      if (flat || !nodes.length) stopFlight();
       pose = flat ? FLAT_POSE : LINKED_POSE;
       // Size: by count where the data gives one (area follows the number), otherwise by links and weight.
       const anyCount = nodes.some(node => node.count !== undefined), maxCount = Math.max(1, ...nodes.map(node => node.count || 0));
@@ -880,8 +988,16 @@
       if (memo.size > 4000) for (const id of [...memo.keys()]) if (!byId.has(id)) memo.delete(id);
       const room = margins(), aspect = W > 2 && H > 2 ? Math.max(1, W - room.l - room.r) / Math.max(1, H - room.t - room.b) : 1.6;
       if (flat) arrange();
-      else {
-        // Lay out the linked memories; unlinked ones join an orbit around them.
+      else if (!edges.length) {
+        // With no links there is no central cluster to reserve space for.
+        const spread = K * Math.cbrt(nodes.length);
+        for (const node of nodes) {
+          const rnd = seeded(hash(node.id));
+          node.to = memo.get(node.id) || Array.from({length:3}, () => (rnd() * 2 - 1) * spread);
+          memo.set(node.id, node.to);
+        }
+      } else {
+        // Group cards use a separate layout. Individual memories occupy the volume.
         const linked = nodes.filter(node => node.adj.length || memo.has(node.id)), at = new Map(linked.map((node, k) => [node.i, k]));
         const sub = [];
         for (let p = 0; p < pairs.length; p++) sub.push(at.get(pairs[p]));
@@ -905,7 +1021,10 @@
       const fresh = first || wasFlat !== flat;
       if (fresh) Object.assign(cam, home, {d: fitD * 1.25}, pose);
       aim = -1;
-      if (focus >= 0 && !fresh) {
+      if (flying) {
+        moved();
+        flyTo(eyeAt(focus >= 0 ? nodes[focus].to : center, fitD * (focus >= 0 ? 0.28 : 0.48)), 550);
+      } else if (focus >= 0 && !fresh) {
         const p = nodes[focus].to;
         fitted = false; aim = focus;
         flyTo({x: p[0], y: p[1], z: p[2], d: fitAround(p)}, 800);
@@ -923,12 +1042,19 @@
 
     function reset() {
       if (dead) return;
+      stopFlight();
+      hover = cursor = -1;
       fitted = true; aim = -1;
       flyTo(Object.assign({}, home, {d: fitD}, pose), 700);
     }
     function zoom(factor) {
       if (dead || !(factor > 0)) return;
       moved();
+      if (flying) {
+        travel(0, 0, Math.log(factor) * fitD * 0.2);
+        render();
+        return;
+      }
       const to = camAnim ? camAnim.to : {};
       flyTo(Object.assign({}, to, {d: limitD((to.d !== undefined ? to.d : cam.d) / factor)}), 300);
     }
@@ -945,6 +1071,6 @@
 
     readTheme();
     resize();
-    return {update, reset, zoom, destroy};
+    return {update, reset, zoom, setFlight, destroy};
   };
 })();

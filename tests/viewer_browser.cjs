@@ -112,8 +112,26 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
   assert.equal(await page.inputValue('#collection'),'connections');
   await page.click('[data-mode=explore]');
   await page.waitForFunction(() => !!explorer && state.data.edges.length === 59);
+  const canvas = page.locator('#canvas canvas');
+  const frame = () => canvas.evaluate(c => c.toDataURL());
+  await page.click('[data-flight=fly]');
+  assert(await page.locator('#flight-hint').isVisible());
+  assert(await canvas.evaluate(c => c === document.activeElement));
+  const entry = await frame();
+  await canvas.press('w');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert((await frame()) !== entry, 'moving changes the view');
+  await canvas.press('Escape');
+  assert.equal(await page.getAttribute('[data-flight=orbit]', 'aria-pressed'), 'true');
+  assert(await page.locator('#flight-hint').isHidden());
+  await page.click('[data-flight=fly]');
+  await page.click('#zoom-fit');
+  assert.equal(await page.getAttribute('[data-flight=orbit]', 'aria-pressed'), 'true');
+  await page.click('[data-flight=fly]');
   await page.selectOption('#collection','library');
   await page.waitForFunction(() => state.data?.total === 90408);
+  assert(await page.locator('#flight').isHidden());
+  assert(await page.locator('#flight-hint').isHidden());
   await page.click('[data-mode=list]');
   await page.locator('.memories li').first().click();
   await page.locator('.memories li').first().click();
@@ -124,4 +142,26 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
   await page.click('#back');
   await page.waitForFunction(() => state.data?.total === 90408);
   assert.deepEqual(errors, []);
+});
+
+test('a hub has stable neighbors throughout its volume', () => {
+  // Exercise the actual layout without exposing private coordinates in the viewer API.
+  const source = require('node:fs').readFileSync(path.join(__dirname, '../src/memento/ui/explore.js'), 'utf8');
+  const sandbox = {window:{}};
+  require('node:vm').runInNewContext(source.replace('window.createExplorer =', 'window.layout = layout; window.createExplorer ='), sandbox);
+  for (const count of [30, 100, 200]) {
+    const nodes = Array.from({length:count+1}, (_, i) => ({id:'test'+i}));
+    const pairs = [], adj = nodes.map(() => []), memo = new Map();
+    for (let i=1; i<=count; i++) {
+      adj[0].push(i); adj[i].push(0); pairs.push(0,i);
+    }
+    sandbox.window.layout(nodes, pairs, adj, memo, 1);
+    const coords = nodes.map(n => [...n.to]);
+    const radii = coords.slice(1).map(p => Math.hypot(...p.map((x,k) => x-coords[0][k]))).sort((a,b) => a-b);
+    assert(radii[Math.floor(count * 0.1)] < radii.at(-1) * 0.65, 'missing inner neighbors');
+    assert(radii[Math.floor(count * 0.8)] > radii.at(-1) * 0.8, 'missing outer neighbors');
+    assert(coords.some(p => p[2] > coords[0][2]) && coords.some(p => p[2] < coords[0][2]));
+    sandbox.window.layout(nodes, pairs, adj, memo, 1.6);
+    assert.deepEqual(nodes.map(n => [...n.to]), coords);
+  }
 });
