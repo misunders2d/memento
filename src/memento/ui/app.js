@@ -422,11 +422,11 @@ function toolsForView() {
   $('older').hidden = !state.data?.next;
   $('newer').hidden = !browse.cursors.length || !!browse.trail.length || !!browse.end;
   $('path').hidden = !!state.data?.grouped;
-  $('path').textContent = browse.picking ? 'Cancel connection' : 'Find connection';
+  $('path').textContent = browse.picking ? 'Cancel path search' : 'Find path';
   $('path').setAttribute('aria-pressed', String(browse.picking));
   const crumbs = browse.trail.map(item => item.label);
-  $('trail').textContent = browse.picking ? (browse.start ? 'Choose destination from search or the list' : 'Choose a starting memory')
-    : crumbs.length ? crumbs.slice(-3).join('  ›  ') : browse.end ? 'Shortest connection'
+  $('trail').textContent = browse.picking ? (browse.start ? 'Choose a destination memory' : 'Choose a starting memory')
+    : crumbs.length ? crumbs.slice(-3).join('  ›  ') : browse.end ? 'Shortest path'
     : browse.anchor ? 'Linked to ' + browse.anchor.label : '';
   $('trail').title = browse.picking && browse.start ? browse.start.label : crumbs.join(' › ');
 }
@@ -887,7 +887,7 @@ function nodePanel(detail, history) {
   if (title !== detail.text) parts.push(el('details', {}, el('summary', {}, 'Original filename'), el('code', {}, detail.text)));
   if (!state.legacy) {
     const item = {id:detail.id, label:title.slice(0,70)};
-    parts.push(el('div', {class:'actions'}, [['explore','Explore 3D'], ['path','Connect to…'], ['revisit','Rediscover related']].map(
+    parts.push(el('div', {class:'actions'}, [['explore','Explore 3D'], ['path','Find path to…'], ['revisit','Rediscover related']].map(
       ([key, text]) => el('button', {type:'button', onclick:() => followFrom(item,key)}, text))));
   }
   if (detail.type === 'decision') parts.push(history);
@@ -1437,6 +1437,22 @@ function resetCollection() {
   loadGraph();
 }
 $('collection').addEventListener('change', resetCollection);
+$('overview').addEventListener('click', () => {
+  const home = state.mode === 'list' ? 'notes' : 'connections';
+  const atHome = browse.kind === home && !browse.cursors.length && state.data?.page;
+  clearSearch();
+  resetBrowse();
+  browse.kind = home;
+  if (!atHome) {
+    // A fresh overview must not inherit a neighborhood's camera or pinned positions.
+    dropRenderer();
+    return loadGraph();
+  }
+  select(null);
+  toolsForView();
+  $('list-view').scrollTop = 0;
+  explorer?.reset();
+});
 const DAY = 86400000;
 const today = Math.floor(Date.now() / DAY);
 const dayString = day => new Date(day * DAY).toISOString().slice(0,10);
