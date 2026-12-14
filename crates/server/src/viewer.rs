@@ -15,6 +15,7 @@ pub const STATIC_FILES: &[&str] = &[
     "app.js",
     "explore.js",
     "app.css",
+    "memento.png",
     "layout-worker.js",
     "vendor/graphology.umd.min.js",
     "vendor/sigma.min.js",

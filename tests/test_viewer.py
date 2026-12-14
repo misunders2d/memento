@@ -187,6 +187,10 @@ def test_host_check_headers_and_static_allowlist(seeded):
     for name in ('app.js', 'explore.js', 'app.css', 'layout-worker.js', 'vendor/sigma.min.js'):
         response = client.get(f'/ui/static/{name}')
         assert response.status_code == 200 and 'content-security-policy' in response.headers
+    logo = client.get('/ui/static/memento.png')
+    assert logo.status_code == 200 and logo.headers['content-type'] == 'image/png'
+    assert logo.content.startswith(b'\x89PNG\r\n\x1a\n') and 'content-security-policy' in logo.headers
+    assert 'href="static/memento.png"' in page.text and 'src="static/memento.png"' in page.text
     assert client.get('/ui/static/../viewer.py').status_code == 404
     assert client.get('/ui/static/index.html').status_code == 404
     api = client.get('/ui/api/graph', headers={'accept-encoding': 'gzip'})

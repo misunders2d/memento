@@ -98,6 +98,10 @@ impl ClientAssets {
                 "text/css; charset=utf-8",
                 include_bytes!("../../../src/memento/ui/app.css"),
             )),
+            "memento.png" => Some((
+                "image/png",
+                include_bytes!("../../../src/memento/ui/memento.png"),
+            )),
             "layout-worker.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_bytes!("../../../src/memento/ui/layout-worker.js"),

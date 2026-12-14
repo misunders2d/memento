@@ -16,7 +16,7 @@ from .loops import responsibilities, responsibility as loop_responsibility, visi
 from .raw_text import RawTextUnavailable
 
 UI = Path(__file__).with_name('ui')
-STATIC = frozenset(('app.js', 'explore.js', 'app.css', 'layout-worker.js', 'vendor/graphology.umd.min.js',
+STATIC = frozenset(('app.js', 'explore.js', 'app.css', 'memento.png', 'layout-worker.js', 'vendor/graphology.umd.min.js',
                     'vendor/sigma.min.js', 'vendor/forceatlas2.min.js'))
 TOP_WEIGHT, TOP_RECENT, MAX_NODES = 200, 100, 50_000
 LOOPBACK = frozenset(('localhost', '127.0.0.1', '::1'))

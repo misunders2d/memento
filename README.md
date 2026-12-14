@@ -1,3 +1,5 @@
+<img src="src/memento/ui/memento.png" alt="Memento logo" width="96" height="96">
+
 # Memento
 
 ### Shared memory for the agents you already use.

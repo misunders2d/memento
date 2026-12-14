@@ -203,7 +203,7 @@ blockquote { margin: 6px 0; padding: 4px 10px; border-left: 3px solid var(--line
 [hidden] { display:none !important; }
 header { display:grid; grid-template-columns:auto minmax(180px, 1fr) auto; gap:10px 24px; padding:12px 24px 0; }
 .brand { display:flex; align-items:center; gap:7px; font-size:18px; letter-spacing:-.6px; }
-.mark { color:var(--accent); font-size:26px; line-height:1; }
+.mark { display:block; width:28px; height:28px; flex:none; border-radius:6px; }
 #search { grid-column:2; grid-row:1; }
 #search input { padding:9px 14px; border-radius:9px; }
 #mode { grid-column:3; grid-row:1; justify-self:end; border-radius:9px; background:var(--bg); }
@@ -254,7 +254,7 @@ header { display:grid; grid-template-columns:auto minmax(180px, 1fr) auto; gap:1
 @media (max-width:760px) {
   header { grid-template-columns:auto minmax(0,1fr) auto; padding:8px 10px; gap:6px; }
   .brand { font-size:15px; }
-  .mark { display:none; }
+  .mark { width:24px; height:24px; }
   #search input { padding-inline:8px; }
   #mode { grid-column:1 / -1; grid-row:3; width:100%; }
   #mode button { flex:1; padding:6px 8px; font-size:14px; }
@@ -270,6 +270,10 @@ header { display:grid; grid-template-columns:auto minmax(180px, 1fr) auto; gap:1
   .listing #status { padding:9px 12px; font-size:13px; }
   .list-inner .memories li:not(.day) { display:flex; flex-direction:column; padding:12px; }
   .list-inner .memories .meta { margin-top:2px; }
+}
+@media (max-width:420px) {
+  .brand { font-size:0; gap:0; }
+  .mark { width:30px; height:30px; }
 }
 @media (max-height:510px) {
   header { max-height:30dvh; overflow:auto; }

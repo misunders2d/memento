@@ -1179,6 +1179,24 @@ async fn configured_bare_mcp_hosts_accept_valid_ports_and_reject_host_origin_con
                 .is_empty()
         );
     }
+    let logo = router(state.clone())
+        .oneshot(
+            Request::get("/ui/static/memento.png")
+                .header("host", "127.0.0.1:18775")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logo.status(), StatusCode::OK);
+    assert_eq!(logo.headers()["content-type"], "image/png");
+    assert!(logo.headers().contains_key("content-security-policy"));
+    assert!(
+        to_bytes(logo.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
     let response = router(state)
         .oneshot(
             Request::get("/client-release")
