@@ -6,6 +6,8 @@ For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–8) overrides t
 
 ## Service (local Linux storage only)
 
+Writes taking at least 250 ms emit `write_timing` after the writer is released. `wait_us` measures the local mutex wait, `apply_us` includes SQLite admission and the transaction body, and `commit_us` is null when commit was never attempted. File and line identify the source call site. These events contain no SQL or request data.
+
 Compose resource ceilings: `MEMENTO_CPUS`, `MEMENTO_MEMORY`, `MEMENTO_MEMORY_SWAP` in deployment's `.env` (defaults: 2 CPUs, 5 GiB RAM, 10 GiB combined RAM plus swap). All-CPU access: use host's logical CPU count. Preserve existing swap allowance when raising RAM; verify running container's effective limits separately from Compose config. Keep machine-specific settings private; do not raise every installation's defaults for local headroom request.
 
 Default production service = Rust: Compose selects `Dockerfile.native`, which builds daemon + native owner/import tools with pinned ONNX Runtime + media libraries. Run one service process per data dir. Python >=3.12 still required for portable stdlib runner/processor, not native daemon. Rust checks: use pinned native build environment (`cargo test --locked --workspace --all-features`; production image builds `legacy-import`); API contracts remain `http://127.0.0.1:8765/docs`. Python `Dockerfile`/`pyproject.toml` remain explicit comparison/development path: `uv sync --extra media --extra embedding --extra drive`, `MEMENTO_EMBEDDINGS=1 uv run memento --data-dir ./python-development-data`, `uv run pytest -q`. Never point that Python service at a native database.

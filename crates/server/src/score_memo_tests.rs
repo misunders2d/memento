@@ -5,6 +5,35 @@ fn fake_logit(text: &str) -> f32 {
 }
 
 #[test]
+fn automatic_batch_reuse_requires_every_byte_in_order_and_a_live_deadline() {
+    let cache = BatchScores::default();
+    let time = RecallTimings::default();
+    let later = Instant::now() + Duration::from_secs(5);
+    let docs = ["ab", "c"];
+    let score = || Ok(vec![2.5, -5.]);
+    let miss = || Err(Error::Unavailable("cache miss"));
+    assert!(cache.score("x", &docs, later, &time, miss).is_err());
+    cache.score("x", &docs, later, &time, || Ok(vec![2.5])).unwrap();
+    cache.score("x", &docs, later, &time, || Ok(vec![0., f32::NAN])).unwrap();
+    assert!(cache.score("x", &docs, later, &time, miss).is_err());
+    cache.score("x", &docs, later, &time, score).unwrap();
+    let hit = cache.score("x", &docs, later, &time, miss).unwrap();
+    assert_eq!(hit, vec![2.5, -5.]);
+    assert!(cache.score("X", &docs, later, &time, miss).is_err());
+    assert!(cache.score("x", &["c", "ab"], later, &time, miss).is_err());
+    assert!(cache.score("x", &["a", "bc"], later, &time, miss).is_err());
+    assert!(cache.score("x", &["ab"], later, &time, miss).is_err());
+    assert!(cache.score("x", &docs, Instant::now(), &time, miss).is_err());
+    let report = time.json(&RecallRequest::default(), Duration::ZERO);
+    assert_eq!(report["counts"]["scorer_batch_hits"], 2);
+    for i in 0..128 {
+        cache.score(&i.to_string(), &docs, later, &time, score).unwrap();
+    }
+    assert!(cache.score("x", &docs, later, &time, miss).is_err());
+    assert_eq!(cache.0.lock().unwrap().len(), 128);
+}
+
+#[test]
 fn archive_cut_reuses_hot_cut_passage_scores_and_returns_the_same_rows() {
     let mut f = Fixture::new();
     // Hot rows above the cosine floor, so both cuts shortlist them for scoring.

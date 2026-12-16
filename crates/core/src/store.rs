@@ -530,22 +530,47 @@ impl Store {
         db.execute_batch("ROLLBACK")?;
         result
     }
+    #[track_caller]
     pub fn write<T>(&self, apply: impl FnOnce(&WriteTxn<'_, '_>) -> Result<T>) -> Result<T> {
+        use std::{io::Write, time::Instant};
+        let start = Instant::now();
         let mut db = self
             .writer
             .lock()
             .map_err(|_| Error::Unavailable("Evidence writer requires recovery"))?;
-        let _clear = ClearPermits(Arc::clone(&self.permits));
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = apply(&WriteTxn {
-            sql: &tx,
-            directory: &self.directory,
-            generation: Cell::new(None),
-            permits: &self.permits,
-        })?;
-        tx.commit()?;
-        Ok(result)
+        let acquired = Instant::now();
+        let mut commit = None;
+        let result = (|| {
+            let _clear = ClearPermits(Arc::clone(&self.permits));
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = apply(&WriteTxn {
+                sql: &tx,
+                directory: &self.directory,
+                generation: Cell::new(None),
+                permits: &self.permits,
+            })?;
+            commit = Some(Instant::now());
+            tx.commit()?;
+            Ok(result)
+        })();
+        drop(db);
+        // The serving probe waits 250 ms. Distinguish work holding the writer
+        // from a caller queued behind it. Log only code locations and timings.
+        let end = Instant::now();
+        if (end - start).as_millis() >= 250 {
+            let site = std::panic::Location::caller();
+            let _ = writeln!(std::io::stderr(), "{}", json!({
+                "event":"write_timing",
+                "file":site.file().rsplit('/').next(), "line":site.line(),
+                "wait_us":(acquired - start).as_micros(),
+                "apply_us":(commit.unwrap_or(end) - acquired).as_micros(),
+                "commit_us":commit.map(|at| (end - at).as_micros()),
+                "ok":result.is_ok()
+            }));
+        }
+        result
     }
+    #[track_caller]
     pub fn command(
         &self,
         context: &CommandContext,

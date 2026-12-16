@@ -1,4 +1,5 @@
 //! Relevance-first native recall. All index/payload/hydration reads share one authority cut.
+mod union;
 use crate::{
     Recall, RecallRequest, anchors,
     period::{self, Eligible, Period},
@@ -18,8 +19,8 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 const TEXT_FLOOR: f64 = 0.685;
@@ -335,12 +336,61 @@ impl QueryVectorCache {
     }
 }
 
+/// One pinned scorer. Reuse only the pure inference on the entire ordered
+/// input, never selected rows or a decision. In particular, a different
+/// neighbour can change a passage's padding and invalidates the whole batch.
+#[derive(Default)]
+struct BatchScores(Mutex<VecDeque<([u8; 32], Vec<f32>)>>);
+
+impl BatchScores {
+    fn score(
+        &self,
+        query: &str,
+        documents: &[&str],
+        deadline: Instant,
+        timings: &RecallTimings,
+        run: impl FnOnce() -> Result<Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        use sha2::{Digest, Sha256};
+        if documents.is_empty() || Instant::now() >= deadline {
+            return run();
+        }
+        // Length prefixes distinguish ["ab", "c"] from ["a", "bc"].
+        let mut hash = Sha256::new();
+        for text in std::iter::once(query).chain(documents.iter().copied()) {
+            hash.update(text.len().to_le_bytes());
+            hash.update(text.as_bytes());
+        }
+        let key: [u8; 32] = hash.finalize().into();
+        if let Ok(cache) = self.0.lock()
+            && let Some((_, scores)) = cache.iter().find(|(k, _)| *k == key)
+        {
+            check(deadline)?;
+            timings.count(Count::ScorerBatchHits, scores.len());
+            return Ok(scores.clone());
+        }
+        let scores = run()?;
+        if scores.len() == documents.len()
+            && scores.iter().all(|s| s.is_finite())
+            && Instant::now() < deadline
+            && let Ok(mut cache) = self.0.lock()
+        {
+            if cache.len() == 128 {
+                cache.pop_front();
+            }
+            cache.push_back((key, scores.clone()));
+        }
+        Ok(scores)
+    }
+}
+
 pub struct Retrieval {
     pub store: Arc<Store>,
     pub projection: Arc<Projection>,
     pub model: EmbeddingModel,
     pub text_reranker: Arc<TextReranker>,
     query_cache: std::sync::Mutex<QueryVectorCache>,
+    batch_scores: BatchScores,
 }
 impl Retrieval {
     pub fn new(
@@ -355,6 +405,7 @@ impl Retrieval {
             model,
             text_reranker,
             query_cache: std::sync::Mutex::new(QueryVectorCache::default()),
+            batch_scores: BatchScores::default(),
         }
     }
     fn cached_query(&self, text: &str) -> Option<(usize, [f32; 768])> {
@@ -457,12 +508,17 @@ impl Retrieval {
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
         let score = |documents: &[&str], until: Instant| {
-            let mut waited = Duration::ZERO;
-            let logits = self
-                .text_reranker
-                .score(query, documents, until, &mut waited);
-            timings.add(Stage::ScorerLockWait, waited);
-            logits
+            let run = || {
+                let mut waited = Duration::ZERO;
+                let logits = self.text_reranker.score(query, documents, until, &mut waited);
+                timings.add(Stage::ScorerLockWait, waited);
+                logits
+            };
+            if request.automatic {
+                self.batch_scores.score(query, documents, until, timings, run)
+            } else {
+                run()
+            }
         };
         Self::passes(&self.projection, request, vector, deadline, &score, timings)
     }
@@ -1175,7 +1231,14 @@ impl Retrieval {
         } else {
             k
         };
-        let or_rows = keyword_ids(tx, &or_query, or_limit, scope, allowed)?;
+        let or_rows = keyword_rows(
+            tx,
+            &or_query,
+            or_limit,
+            scope,
+            allowed,
+            request.automatic.then_some(inputs.deadline),
+        )?;
         let first_k = |rows: &[(String, String, i64)]| -> Vec<(String, String, i64)> {
             let mut counts = HashMap::<&str, usize>::new();
             rows.iter()
@@ -2666,13 +2729,7 @@ fn keyword_ids(
     scope: Option<&str>,
     allowed: Option<&str>,
 ) -> Result<Vec<(String, String, i64)>> {
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let at = Instant::now();
-    let out = keyword_rows(tx, query, limit, scope, allowed);
-    KEYWORD_SQL.with(|t| t.set(t.get() + at.elapsed()));
-    out
+    keyword_rows(tx, query, limit, scope, allowed, None)
 }
 thread_local! {
     // FTS keyword SQL time on this request thread since the last `take_keyword_sql`.
@@ -2687,10 +2744,13 @@ fn keyword_rows(
     limit: usize,
     scope: Option<&str>,
     allowed: Option<&str>,
+    automatic_or: Option<Instant>,
 ) -> Result<Vec<(String, String, i64)>> {
-    if limit == 0 {
+    if limit == 0 || query.is_empty() {
         return Ok(Vec::new());
     }
+    let at = Instant::now();
+    let union = automatic_or.and_then(|until| union::phrases(query).map(|parts| (parts, until)));
     let within = |column: &str| {
         allowed.map(|_| format!(" AND {column} IN (SELECT value FROM json_each(?3))"))
             .unwrap_or_default()
@@ -2699,55 +2759,97 @@ fn keyword_rows(
     // checks live eligibility only until the last admitted rank changes.
     // Sorting by both rank and ID in SQL forces all matches through the joins.
     let mut out = Vec::new();
-    let mut collect = |kind: &str, sql: String| -> Result<()> {
-        let mut statement = tx.sql().prepare_cached(&sql)?;
-        let mut rows = match allowed {
-            Some(ids) => statement.query(params![query, scope, ids])?,
-            None => statement.query(params![query, scope])?,
+    let mut collect = |kind: &str, columns: &str, joins: &str, filters: String| -> Result<()> {
+        let table = format!("{kind}_fts");
+        let ranked = match &union {
+            Some((phrases, until)) => union::ranked(tx.sql(), &table, phrases, *until)?,
+            None => None,
         };
+        let sql = if ranked.is_some() {
+            format!("SELECT {columns} FROM {table} {joins} WHERE {table}.rowid=?1 AND {filters}")
+        } else {
+            format!("SELECT {columns},{table}.rank FROM {table} {joins} WHERE {table} MATCH ?1 AND {filters} ORDER BY {table}.rank")
+        };
+        let mut statement = tx.sql().prepare_cached(&sql)?;
         let mut kept: Vec<(f64, String, i64)> = Vec::new();
-        while let Some(row) = rows.next()? {
-            let rank = row.get::<_, f64>(0)?;
-            if kept.len() == limit && rank > kept[limit - 1].0 {
-                break;
-            }
+        let mut accept = |rank: f64, row: &rusqlite::Row<'_>| -> Result<f64> {
             // Equal scores can straddle any fixed window. Consume the entire
             // boundary tie in ID order, retaining at most limit eligible rows.
-            let id = row.get::<_, String>(1)?;
+            let id = row.get::<_, String>(0)?;
             let pos = kept.partition_point(|(r, k, _)| *r < rank || (*r == rank && k <= &id));
             if pos < limit {
-                kept.insert(pos, (rank, id, row.get(2)?));
+                kept.insert(pos, (rank, id, row.get(1)?));
                 kept.truncate(limit);
+            }
+            Ok(kept.get(limit - 1).map_or(f64::INFINITY, |x| x.0))
+        };
+        let mut cutoff = f64::INFINITY;
+        if let Some(ranked) = ranked {
+            for (rowid, rank) in ranked {
+                if rank > cutoff {
+                    break;
+                }
+                let mut rows = match allowed {
+                    Some(ids) => statement.query(params![rowid, scope, ids])?,
+                    None => statement.query(params![rowid, scope])?,
+                };
+                if let Some(row) = rows.next()? {
+                    cutoff = accept(rank, row)?;
+                }
+            }
+        } else {
+            let mut rows = match allowed {
+                Some(ids) => statement.query(params![query, scope, ids])?,
+                None => statement.query(params![query, scope])?,
+            };
+            while let Some(row) = rows.next()? {
+                let rank = row.get::<_, f64>(2)?;
+                if rank > cutoff {
+                    break;
+                }
+                cutoff = accept(rank, row)?;
             }
         }
         out.extend(kept.into_iter().map(|(_, id, version)| (kind.to_owned(), id, version)));
         Ok(())
     };
-    collect("node", format!(
-        "SELECT node_fts.rank,n.id,n.version FROM node_fts CROSS JOIN node_versions n ON \
-        n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND \
-        n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
-        x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) \
-        AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} \
-        ORDER BY node_fts.rank",
-        visible_sql("n.id"), within("n.id")
-    ))?;
-    collect("candidate", format!(
-        "SELECT candidate_fts.rank,c.id,1 FROM candidate_fts CROSS JOIN candidates c ON \
-        c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND {ACTIVE_CANDIDATE} AND \
-        (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)){} \
-        ORDER BY candidate_fts.rank",
-        within("c.id")
-    ))?;
-    collect("segment", format!(
-        "SELECT segment_fts.rank,s.id,n.version FROM segment_fts CROSS JOIN segments s ON \
-        s.id=segment_fts.id CROSS JOIN media_files f ON f.node_id=s.node_id CROSS JOIN \
-        node_versions n ON n.id=s.node_id WHERE segment_fts MATCH ?1 AND n.state IS 'active' AND \
-        n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND NOT EXISTS\
-        (SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?2 IS NULL OR EXISTS\
-        (SELECT 1 FROM json_each(n.scope) WHERE value=?2)){} ORDER BY segment_fts.rank",
-        visible_sql("n.id"), within("n.id")
-    ))?;
+    let result = (|| {
+        collect(
+            "node",
+            "n.id,n.version",
+            "CROSS JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version",
+            format!(
+                "n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
+                x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) \
+                AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){}",
+                visible_sql("n.id"), within("n.id")
+            ),
+        )?;
+        collect(
+            "candidate",
+            "c.id,1",
+            "CROSS JOIN candidates c ON c.id=candidate_fts.id",
+            format!(
+                "{ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) \
+                WHERE value=?2)){}",
+                within("c.id")
+            ),
+        )?;
+        collect(
+            "segment",
+            "s.id,n.version",
+            "CROSS JOIN segments s ON s.id=segment_fts.id CROSS JOIN media_files f ON \
+            f.node_id=s.node_id CROSS JOIN node_versions n ON n.id=s.node_id",
+            format!(
+                "n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE \
+                x.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) \
+                AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)){}",
+                visible_sql("n.id"), within("n.id")
+            ),
+        )
+    })();
+    KEYWORD_SQL.with(|t| t.set(t.get() + at.elapsed()));
+    result?;
     Ok(out)
 }
 
@@ -2992,7 +3094,7 @@ mod tests {
         }).unwrap();
         f.store.read(|tx| {
             let ids = |scope: Option<&str>, allowed: Option<&str>| -> Result<Vec<String>> {
-                Ok(keyword_rows(tx, "brass", 2, scope, allowed)?
+                Ok(keyword_rows(tx, "brass", 2, scope, allowed, None)?
                     .into_iter().map(|(_, id, _)| id).collect())
             };
             assert_eq!(ids(None, None)?, ["row399", "row003"]);

@@ -125,6 +125,8 @@ keys!(
     // deadline returns before inference but is still counted.
     ScorerCalls = "scorer_calls",
     ScoredPassages = "scored_passages",
+    // Subset of scored_passages served by an identical complete input batch.
+    ScorerBatchHits = "scorer_batch_hits",
     // Passages not sent to the scorer: scored earlier in this request, or a repeat of
     // another passage in the same batch.
     ScorerMemoHits = "scorer_memo_hits",
