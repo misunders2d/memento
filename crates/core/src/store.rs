@@ -110,17 +110,18 @@ fn reader_mmap_bytes() -> i64 {
         .unwrap_or(256 * 1024 * 1024)
 }
 
-// Upper bound on captures without a reference to an existing episode.
+// Upper bound on captures with a node but no reference to an existing episode.
 // Count once under the exclusive store lease. Episode IDs are immutable.
-// Losing a reference or changing a capture can add at most one exception.
 // The connection-local triggers only widen the bound, including on rollback.
 // Forgetting is checked separately on each pinned reader snapshot.
 fn media_exceptions(db: &Connection) -> Result<Arc<std::sync::atomic::AtomicI64>> {
     use std::sync::atomic::{AtomicI64, Ordering};
+    let missing_ref = |row: &str| format!(
+        "{row}.node_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM captured_media_refs r \
+         WHERE r.sha256={row}.sha256 AND EXISTS (SELECT 1 FROM episodes e WHERE e.id=r.episode_id))"
+    );
     let missing = db.query_row(
-        "SELECT count(*) FROM captured_media cm WHERE NOT EXISTS \
-         (SELECT 1 FROM captured_media_refs r WHERE r.sha256=cm.sha256 AND \
-          EXISTS (SELECT 1 FROM episodes e WHERE e.id=r.episode_id))",
+        &format!("SELECT count(*) FROM captured_media cm WHERE {}", missing_ref("cm")),
         [],
         |row| row.get(0),
     )?;
@@ -135,19 +136,29 @@ fn media_exceptions(db: &Connection) -> Result<Arc<std::sync::atomic::AtomicI64>
             Ok(0)
         },
     )?;
-    // A reference INSERT can also replace a different reference by rowid.
+    // Normal ingestion adds references before publishing a node. Neither
+    // step increases the bound when the published node has a live episode.
     for (id, operation) in [
         "INSERT ON captured_media",
-        "UPDATE OF sha256 ON captured_media",
-        "DELETE ON captured_media_refs",
-        "UPDATE OF sha256,episode_id ON captured_media_refs",
-        "INSERT ON captured_media_refs",
+        "UPDATE OF sha256,node_id ON captured_media",
     ].iter().enumerate() {
         db.execute_batch(&format!(
-            "CREATE TEMP TRIGGER widen_media_{id} AFTER {operation} \
-             BEGIN SELECT widen_media_bound(); END"
+            "CREATE TEMP TRIGGER widen_media_{id} AFTER {operation} WHEN {} \
+             BEGIN SELECT widen_media_bound(); END", missing_ref("NEW")
         ))?;
     }
+    // Replacing the same (sha256, episode_id) preserves that reference.
+    // An explicit rowid collision can displace another reference. UPDATE
+    // can lose both its old reference and a displaced one.
+    db.execute_batch(
+        "CREATE TEMP TRIGGER widen_media_insert BEFORE INSERT ON captured_media_refs
+         WHEN EXISTS(SELECT 1 FROM captured_media_refs WHERE rowid=NEW.rowid)
+         BEGIN SELECT widen_media_bound(); END;
+         CREATE TEMP TRIGGER widen_media_delete AFTER DELETE ON captured_media_refs
+         BEGIN SELECT widen_media_bound(); END;
+         CREATE TEMP TRIGGER widen_media_update AFTER UPDATE ON captured_media_refs
+         BEGIN SELECT widen_media_bound(); SELECT widen_media_bound(); END;"
+    )?;
     Ok(bound)
 }
 

@@ -229,6 +229,19 @@ pub fn episode(
     let Some(episode) = tx.episode(id)? else {
         return Ok(None);
     };
+    episode_passage(tx, &episode, start, end, chunk, historical, focus)
+}
+
+fn episode_passage(
+    tx: &ReadTxn<'_>,
+    episode: &Value,
+    start: usize,
+    end: Option<usize>,
+    chunk: Option<&str>,
+    historical: bool,
+    focus: Option<usize>,
+) -> Result<Option<Value>> {
+    let id = episode["id"].as_str().unwrap();
     let source = episode["source"].as_str().unwrap();
     let event = episode["event_id"].as_str().unwrap();
     if tx.sql().query_row(
@@ -302,16 +315,19 @@ pub fn matched_passage(
     // Whole-episode FTS is discovery only: the focused excerpt can contain just
     // one query term. Semantic recall validates this passage with its scorer;
     // literal raw-evidence endpoints keep their existing source-text behavior.
-    let Some(source) = tx.original_text(id)? else {
+    // Reading the episode also restores its original text. Reuse that copy
+    // when building the evidence rather than decoding the same frame twice.
+    let Some(episode) = tx.episode(id)? else {
         return Ok(None);
     };
+    let source = episode["text"].as_str().unwrap();
     let mut hits = Vec::new();
     for term in query.split_whitespace() {
         let pattern = regex::RegexBuilder::new(&regex::escape(term))
             .case_insensitive(true)
             .build()
             .map_err(|_| Error::Validation("Invalid literal query"))?;
-        if let Some(found) = pattern.find(&source) {
+        if let Some(found) = pattern.find(source) {
             hits.push(source[..found.start()].chars().count());
         }
     }
@@ -323,9 +339,9 @@ pub fn matched_passage(
         params![id, position, position],
     )?;
     if let Some(chunk) = chunk {
-        return episode(
+        return episode_passage(
             tx,
-            id,
+            &episode,
             chunk["start"].as_u64().unwrap() as usize,
             Some(chunk["end"].as_u64().unwrap() as usize),
             chunk["id"].as_str(),
@@ -334,9 +350,9 @@ pub fn matched_passage(
         );
     }
     let start = position.saturating_sub(200);
-    episode(
+    episode_passage(
         tx,
-        id,
+        &episode,
         start,
         Some(source.chars().count().min(start + 1000)),
         None,

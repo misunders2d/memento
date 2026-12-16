@@ -125,10 +125,14 @@ fn relevance(v: &Value) -> f64 {
             }
     })
 }
-fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+// These two fields are final before source dates and other tie breakers load.
+fn primary_order(a: &Value, b: &Value) -> std::cmp::Ordering {
     relevance(b)
         .total_cmp(&relevance(a))
         .then_with(|| number(b, "score", 0.).total_cmp(&number(a, "score", 0.)))
+}
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    primary_order(a, b)
         .then_with(|| number(b, "decay", 1.).total_cmp(&number(a, "decay", 1.)))
         .then_with(|| number(b, "importance", 0.5).total_cmp(&number(a, "importance", 0.5)))
         .then_with(|| number(b, "_feedback", 0.).total_cmp(&number(a, "_feedback", 0.)))
@@ -891,13 +895,9 @@ impl Retrieval {
         };
         clock = timings.lap(Stage::Fallback, clock);
         fallback?;
-        let mut records = Self::finish_rows(&inputs, matches)?;
-        records.sort_by(order);
-        timings.count(Count::Finished, records.len());
-        clock = timings.lap(Stage::Finish, clock);
         let mut emit = Emitter::new(named);
-        let emitted = Self::emit_rows(&inputs, &mut emit, records, &and_targets, &or_only);
-        clock = timings.lap(Stage::Rows, clock);
+        let emitted = Self::finish_and_emit(&inputs, &mut emit, matches, &and_targets, &or_only, clock);
+        clock = Instant::now();
         timings.absorb_notes(false);
         emitted?;
         if period.is_none() {
@@ -1066,7 +1066,7 @@ impl Retrieval {
                 &or_extra,
                 request.explain,
             )?;
-            let mut records = Self::finish_rows(&inputs, extras)?;
+            let mut records = Self::finish_rows(&inputs, extras.into_values())?;
             records.sort_by(order);
             let before = emit.output.len();
             emit.contexts = contexts(&emit.output) + reserve;
@@ -1405,12 +1405,8 @@ impl Retrieval {
                 }
             }
         }
-        for episode in
-            tx.search_episodes(Some(&request.query), (limit * 4).min(100), None, None, None)?
-        {
-            if let Some(mut row) =
-                records::matched_passage(tx, key(&episode), &request.query, false)?
-            {
+        for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
+            if let Some(mut row) = records::matched_passage(tx, &id, &request.query, false)? {
                 let old = raw_matches.get(key(&row));
                 let cosine = old.and_then(|v| v["cosine"].as_f64());
                 records::merge(
@@ -1533,10 +1529,46 @@ impl Retrieval {
         }
         Ok(())
     }
+    // The emitter stops at limit. Complete all rows tied on the two primary
+    // keys, including the last tie, before ordering by decay and feedback.
+    // A hidden row, duplicate or full category never consumes an output slot.
+    fn finish_and_emit(
+        inputs: &PassInputs<'_, '_, '_>,
+        emit: &mut Emitter,
+        matches: BTreeMap<String, Value>,
+        and_targets: &HashSet<String>,
+        or_only: &HashSet<String>,
+        mut clock: Instant,
+    ) -> Result<()> {
+        let mut pending: Vec<_> = matches.into_values().collect();
+        // Best last so draining a tie doesn't shift the remaining rows.
+        pending.sort_by(|a, b| primary_order(b, a));
+        while emit.output.len() < inputs.limit {
+            let Some(best) = pending.last() else { break };
+            let start = pending.partition_point(|row| primary_order(row, best).is_gt());
+            let group = pending.drain(start..).filter(|row| {
+                // Automatic recall emits one file. A different blob can no
+                // longer be emitted or contribute duplicate evidence.
+                !inputs.request.automatic || emit.media == 0 || row["type"] != "media"
+                    || emit.output.iter().any(|v| {
+                        v["category"] == "media_reference"
+                            && v["sha256"].as_str().unwrap_or("") == row["sha256"].as_str().unwrap_or("")
+                    })
+            });
+            let mut records = Self::finish_rows(inputs, group)?;
+            records.sort_by(order);
+            inputs.timings.count(Count::Finished, records.len());
+            clock = inputs.timings.lap(Stage::Finish, clock);
+            let result = Self::emit_rows(inputs, emit, records, and_targets, or_only);
+            clock = inputs.timings.lap(Stage::Rows, clock);
+            result?;
+        }
+        Ok(())
+    }
     // Completes admitted rows: media sources, ranking fields, period gate and query feedback.
     fn finish_rows(
         inputs: &PassInputs<'_, '_, '_>,
-        matches: BTreeMap<String, Value>,
+        matches: impl IntoIterator<Item = Value>,
     ) -> Result<Vec<Value>> {
         let PassInputs {
             db,
@@ -1547,7 +1579,7 @@ impl Retrieval {
         } = *inputs;
         let qkey = (!request.automatic).then(|| importance::query_key(&request.query));
         let mut records = Vec::new();
-        for (_, mut row) in matches {
+        for mut row in matches {
             if !records::media_sources(db, &mut row)? {
                 continue;
             }
@@ -2130,13 +2162,11 @@ impl Retrieval {
             }
         }
         if keywords {
-            for row in tx.search_episodes(Some(query), (limit * 4).min(100), None, None, None)? {
-                let Some(historical) = Self::raw_fallback_state(tx, key(&row))? else {
+            for id in raw_keyword_ids(tx, query, (limit * 4).min(100))? {
+                let Some(historical) = Self::raw_fallback_state(tx, &id)? else {
                     continue;
                 };
-                if let Some(mut passage) =
-                    records::matched_passage(tx, key(&row), query, historical)?
-                {
+                if let Some(mut passage) = records::matched_passage(tx, &id, query, historical)? {
                     let cosine = found.get(key(&passage)).and_then(|v| v["cosine"].as_f64());
                     records::merge(
                         &mut passage,
@@ -2722,6 +2752,61 @@ fn current_vectors(
     }
     Ok(out)
 }
+// Discovery needs only IDs. Reuse the same BM25 boundary as the other FTS
+// tables, without joining every hit or making snippets that recall discards.
+fn raw_keyword_ids(tx: &ReadTxn<'_>, query: &str, limit: usize) -> Result<Vec<String>> {
+    if !(1..=100).contains(&limit)
+        || query.trim().is_empty()
+        || query.contains('\0')
+        || query.chars().count() > 4096
+    {
+        // Preserve the history endpoint's validation and empty-query order.
+        return Ok(tx
+            .search_episodes(Some(query), limit, None, None, None)?
+            .iter()
+            .map(|v| key(v).to_owned())
+            .collect());
+    }
+    let mut statement = tx.sql().prepare_cached(
+        "SELECT e.id,1,episodes_fts.rank FROM episodes_fts CROSS JOIN episodes e ON \
+         e.seq=episodes_fts.rowid WHERE episodes_fts MATCH ? AND NOT EXISTS(SELECT 1 FROM \
+         forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) \
+         ORDER BY episodes_fts.rank",
+    )?;
+    let rows = statement.query([literal(query, false)])?;
+    Ok(ranked_fts_rows(rows, limit)?.into_iter().map(|(_, id, _)| id).collect())
+}
+
+// Equal scores can straddle any fixed window. Consume the entire boundary
+// tie in ID order, retaining at most limit eligible rows.
+fn keep_ranked(
+    kept: &mut Vec<(f64, String, i64)>,
+    limit: usize,
+    rank: f64,
+    row: &rusqlite::Row<'_>,
+) -> Result<f64> {
+    let id = row.get::<_, String>(0)?;
+    let pos = kept.partition_point(|(r, k, _)| *r < rank || (*r == rank && k <= &id));
+    if pos < limit {
+        kept.insert(pos, (rank, id, row.get(1)?));
+        kept.truncate(limit);
+    }
+    Ok(kept.get(limit - 1).map_or(f64::INFINITY, |x| x.0))
+}
+
+fn ranked_fts_rows(mut rows: rusqlite::Rows<'_>, limit: usize) -> Result<Vec<(f64, String, i64)>> {
+    let mut kept = Vec::new();
+    let mut cutoff = f64::INFINITY;
+    while let Some(row) = rows.next()? {
+        let rank = row.get::<_, f64>(2)?;
+        if rank > cutoff {
+            break;
+        }
+        cutoff = keep_ranked(&mut kept, limit, rank, row)?;
+    }
+    Ok(kept)
+}
+
 fn keyword_ids(
     tx: &ReadTxn<'_>,
     query: &str,
@@ -2771,20 +2856,9 @@ fn keyword_rows(
             format!("SELECT {columns},{table}.rank FROM {table} {joins} WHERE {table} MATCH ?1 AND {filters} ORDER BY {table}.rank")
         };
         let mut statement = tx.sql().prepare_cached(&sql)?;
-        let mut kept: Vec<(f64, String, i64)> = Vec::new();
-        let mut accept = |rank: f64, row: &rusqlite::Row<'_>| -> Result<f64> {
-            // Equal scores can straddle any fixed window. Consume the entire
-            // boundary tie in ID order, retaining at most limit eligible rows.
-            let id = row.get::<_, String>(0)?;
-            let pos = kept.partition_point(|(r, k, _)| *r < rank || (*r == rank && k <= &id));
-            if pos < limit {
-                kept.insert(pos, (rank, id, row.get(1)?));
-                kept.truncate(limit);
-            }
-            Ok(kept.get(limit - 1).map_or(f64::INFINITY, |x| x.0))
-        };
-        let mut cutoff = f64::INFINITY;
-        if let Some(ranked) = ranked {
+        let kept = if let Some(ranked) = ranked {
+            let mut kept = Vec::new();
+            let mut cutoff = f64::INFINITY;
             for (rowid, rank) in ranked {
                 if rank > cutoff {
                     break;
@@ -2794,22 +2868,17 @@ fn keyword_rows(
                     None => statement.query(params![rowid, scope])?,
                 };
                 if let Some(row) = rows.next()? {
-                    cutoff = accept(rank, row)?;
+                    cutoff = keep_ranked(&mut kept, limit, rank, row)?;
                 }
             }
+            kept
         } else {
-            let mut rows = match allowed {
+            let rows = match allowed {
                 Some(ids) => statement.query(params![query, scope, ids])?,
                 None => statement.query(params![query, scope])?,
             };
-            while let Some(row) = rows.next()? {
-                let rank = row.get::<_, f64>(2)?;
-                if rank > cutoff {
-                    break;
-                }
-                cutoff = accept(rank, row)?;
-            }
-        }
+            ranked_fts_rows(rows, limit)?
+        };
         out.extend(kept.into_iter().map(|(_, id, version)| (kind.to_owned(), id, version)));
         Ok(())
     };

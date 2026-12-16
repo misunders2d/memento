@@ -2,7 +2,50 @@ struct RawPoint {
     episode: String,
     chunk: String,
 }
+
+#[test]
+fn raw_keyword_ids_match_history_across_ties_and_forgotten_sources() {
+    let f = Fixture::new();
+    for n in 0..40 {
+        let text = match n {
+            0 => "maple maple maple",
+            1..=36 => "maple Клен portable",
+            _ => "a longer maple branch with leaves",
+        };
+        let input = serde_json::from_value(json!({
+            "source":"synthetic:raw", "event_id":format!("e{n}"),
+            "conversation_id":"maples", "kind":"user", "text":text, "metadata":{}
+        })).unwrap();
+        f.store.capture(input).unwrap();
+    }
+    f.store.write(|tx| {
+        tx.sql().execute(
+            "INSERT INTO forgotten_sources VALUES ('synthetic:raw','e0','tree','fixture'), \
+             ('synthetic:raw','e3','tree','fixture')",
+            [],
+        )?;
+        Ok(())
+    }).unwrap();
+    f.store.read(|tx| {
+        for q in ["maple", "maple maple", "КЛЕН maple", "\"maple\"", "absent", "  "] {
+            for limit in [1, 3, 12, 36, 100] {
+                let reference = tx.search_episodes(Some(q), limit, None, None, None)?;
+                let expected: Vec<_> = reference.iter().map(key).collect();
+                assert_eq!(raw_keyword_ids(tx, q, limit)?, expected, "{q}/{limit}");
+            }
+        }
+        assert!(raw_keyword_ids(tx, "maple", 0).is_err());
+        assert!(raw_keyword_ids(tx, "a\0b", 5).is_err());
+        assert!(raw_keyword_ids(tx, &"x".repeat(4097), 5).is_err());
+        Ok(())
+    }).unwrap();
+}
+
 fn ranking_media_point(f: &Fixture, modality: &str, cosine: f32) -> String {
+    ranking_media_blob(f, modality, cosine, 9000, &"a".repeat(64))
+}
+
+fn ranking_media_blob(f: &Fixture, modality: &str, cosine: f32, seq: i64, sha: &str) -> String {
     let id = format!("ranking-{modality}");
     let segment = format!("{id}-segment");
     let text = "Synthetic attachment provenance";
@@ -21,7 +64,6 @@ fn ranking_media_point(f: &Fixture, modality: &str, cosine: f32) -> String {
     let mut vector = [0.;768];
     vector[0] = cosine;
     vector[1] = (1.-cosine*cosine).sqrt();
-    let sha = "a".repeat(64);
     f.store.command(&context,&json!({"op":"fixture_media"}),|tx,commit|{
         tx.touch_target(&id)?;
         tx.sql().execute("INSERT INTO node_versions(id,version,commit_id,type,text,state,pinned,scope) \
@@ -29,10 +71,70 @@ fn ranking_media_point(f: &Fixture, modality: &str, cosine: f32) -> String {
         tx.sql().execute("INSERT INTO media_files VALUES(?,?,'synthetic.bin',?,?)",params![id,sha,modality,commit])?;
         tx.sql().execute("INSERT INTO graph_evidence VALUES(?,1,?,0,?,?)",params![id,source.id,text.chars().count() as i64,text])?;
         tx.sql().execute("INSERT INTO segments(id,node_id,modality,text,artifact_sha256) VALUES(?,?,?,'',?)",params![segment,id,modality,sha])?;
-        tx.put_vector(&VectorWrite{seq:9000,target:segment.clone(),kind:VectorKind::Segment,version:1,current:true,tier:Tier::Hot,embedding:F32Blob::from_values(&vector)?})?;
+        tx.put_vector(&VectorWrite{seq,target:segment.clone(),kind:VectorKind::Segment,version:1,current:true,tier:Tier::Hot,embedding:F32Blob::from_values(&vector)?})?;
         Ok(json!({"id":id}))
     }).unwrap();
     id
+}
+
+#[test]
+fn finish_only_needed_ranks_keeps_every_tie_and_duplicate_evidence() {
+    let mut f = Fixture::new();
+    let media = [
+        ranking_media_blob(&f, "image", 0.98, 9000, &"a".repeat(64)),
+        ranking_media_blob(&f, "audio", 0.95, 9001, &"b".repeat(64)),
+        ranking_media_blob(&f, "text", 0.91, 9002, &"a".repeat(64)),
+    ];
+    let nodes: Vec<_> = (0..12).map(|i| {
+        let date = format!("2022-02-{:02}T00:00:00Z", i + 1);
+        f.add(&format!("Orchard record {i}"), "knowledge", &date, 0.6, 0.8, "personal")
+    }).collect();
+    f.store.read(|tx| {
+        let mut matches = BTreeMap::new();
+        for (id, cosine) in media.iter().zip([0.98, 0.95, 0.91]) {
+            let mut row = records::segment(tx.sql(), &format!("{id}-segment"))?.unwrap();
+            records::merge(&mut row, json!({"score":cosine,"cosine":cosine,"match":"semantic"}));
+            matches.insert(id.clone(), row);
+        }
+        for (i, id) in nodes.iter().enumerate() {
+            let mut row = records::node(tx.sql(), id, 1)?.unwrap();
+            let cosine = if i < 7 { 0.88 } else { 0.70 };
+            records::merge(&mut row, json!({"score":cosine,"cosine":cosine,"match":"semantic"}));
+            matches.insert(id.clone(), row);
+        }
+        for automatic in [true, false] {
+            for limit in [1, 2, 4, 6, 20] {
+                let request = RecallRequest {
+                    query: "orchard".into(), effort: "cheap".into(), automatic, limit,
+                    explain: true, ..Default::default()
+                };
+                let timings = RecallTimings::default();
+                let inputs = PassInputs {
+                    tx, db: tx.sql(), request: &request, scope: None, period: &None,
+                    limit, vector: &[0.; 768], archive: false, at: Utc::now(),
+                    deadline: Instant::now() + Duration::from_secs(10), score: None,
+                    timings: &timings, hydrated: &Hydrations::default(),
+                };
+                let none = HashSet::new();
+                let mut all = Retrieval::finish_rows(&inputs, matches.values().cloned())?;
+                all.sort_by(order);
+                let mut expected = Emitter::new(vec![]);
+                Retrieval::emit_rows(&inputs, &mut expected, all, &none, &none)?;
+                let mut actual = Emitter::new(vec![]);
+                Retrieval::finish_and_emit(&inputs, &mut actual, matches.clone(), &none, &none, Instant::now())?;
+                assert_eq!(actual.output, expected.output);
+                assert_eq!(actual.facts, expected.facts);
+                if limit == 1 {
+                    assert_eq!(timings.json(&request, Duration::ZERO)["counts"]["finished"], 1);
+                }
+                if automatic && limit == 2 {
+                    assert_eq!(actual.output[0]["duplicate_ids"], json!([media[2]]));
+                    assert_eq!(actual.output[1]["id"], nodes[6]);
+                }
+            }
+        }
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

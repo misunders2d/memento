@@ -2,9 +2,12 @@
 //! Call before destructive joins vanish and after moved/replaced associations as applicable.
 use crate::{EventFence, Result, WriteTxn};
 fn targets(ids: &str) -> String {
+    // Every extracted window and changed target passes here under the writer.
+    // Start at the affected parents, then probe their segment vectors by ID.
+    // Otherwise SQLite can walk every media vector for each unrelated update.
     format!(
         "SELECT i.seq FROM vector_items i WHERE i.target IN({ids}) UNION SELECT i.seq FROM \
-        vector_items i JOIN segments s ON s.id=i.target WHERE i.kind='segment' AND s.node_id \
+        segments s CROSS JOIN vector_items i ON s.id=i.target WHERE i.kind='segment' AND s.node_id \
         IN({ids})"
     )
 }
@@ -14,6 +17,7 @@ fn sha(expression: &str) -> String {
         media_files WHERE sha256={expression}"
     ))
 }
+
 fn episodes(ids: &str) -> String {
     format!(
         "SELECT i.seq FROM vector_items i JOIN episode_chunks x ON x.id=i.target WHERE \
@@ -78,5 +82,41 @@ impl WriteTxn<'_, '_> {
                 node_id=?1)")),
             [id],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    #[test]
+    fn target_and_run_only_visit_their_own_media_vectors() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(temp.path().join("data")).unwrap();
+        store.write(|tx| {
+            tx.sql().execute_batch(
+                "INSERT INTO segments VALUES('part','parent','text','abc','sha',NULL,NULL,NULL,NULL,NULL,'sha');
+                 INSERT INTO candidates VALUES('parent','run','memory','knowledge','abc','',NULL,NULL,1,NULL,NULL,'[]');
+                 INSERT INTO vector_items VALUES(1,'parent','node',1),(2,'part','segment',1),
+                    (3,'part','segment',2),(4,'part','node',1);
+                 WITH RECURSIVE k(i) AS (VALUES(5) UNION ALL SELECT i+1 FROM k WHERE i<10000)
+                 INSERT INTO vector_items SELECT i,'other-'||i,'segment',1 FROM k;"
+            )?;
+            for (selector, key) in [
+                ("SELECT ?1", "parent"),
+                ("SELECT id FROM candidates WHERE run_id=?1", "run"),
+            ] {
+                let mut query = tx.sql().prepare(&targets(selector))?;
+                let rows = query.query_map([key], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(rows, [1, 2, 3]);
+                assert!(query.get_status(StatementStatus::VmStep) < 1000);
+            }
+            assert_eq!(tx.touch_target("parent")?.len(), 6);
+            assert_eq!(tx.touch_run("run")?.len(), 6);
+            assert!(tx.touch_target("missing")?.is_empty());
+            Ok(())
+        }).unwrap();
     }
 }

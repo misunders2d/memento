@@ -324,6 +324,25 @@ fn population_bounds(db: &Connection, scope: Option<&str>) -> Result<PopulationB
                     |r| r.get(0),
                 )?;
                 hidden_max = hidden_max.min(base.saturating_add(lost));
+                // A small set of tombstones often hides no current node.
+                // Only probe their keys when proving this could avoid a full
+                // media scan at a name-frequency boundary.
+                if missing == 0 && lost == 0 && (1..=128).contains(&forgotten)
+                    && hidden_max > counted % 100
+                {
+                    let unaffected: bool = db.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM forgotten_targets f CROSS JOIN node_versions n \
+                         ON n.id=f.target WHERE n.state IS 'active' AND n.version=(SELECT max(x.version) \
+                         FROM node_versions x WHERE x.id=n.id)) AND NOT EXISTS(SELECT 1 FROM \
+                         forgotten_targets f CROSS JOIN media_files m ON m.node_id=f.target \
+                         CROSS JOIN captured_media cm ON cm.sha256=m.sha256 WHERE cm.node_id IS NOT NULL)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if unaffected {
+                        hidden_max = 0;
+                    }
+                }
             }
         }
     }
@@ -529,6 +548,39 @@ fn population_store(nodes: &[(&str, i64)]) -> (tempfile::TempDir, std::sync::Arc
         .unwrap();
     (dir, store, live)
 }
+#[cfg(test)]
+#[test]
+fn normal_media_ingestion_preserves_the_zero_exception_bound_until_a_reference_is_lost() {
+    let (_dir, store, live) = population_store(&[("[]", 2000)]);
+    store.write(|tx| {
+        tx.sql().execute_batch(
+            "INSERT INTO forgotten_targets VALUES('already-retired','c0','node');
+             INSERT INTO captured_media SELECT id,'image','f','waiting',NULL,NULL,NULL \
+             FROM node_versions WHERE rowid<=200;"
+        )?;
+        tx.sql().execute("INSERT INTO captured_media_refs SELECT sha256,?1,0,1,'x' FROM captured_media", [&live])?;
+        tx.sql().execute_batch("UPDATE captured_media SET node_id=sha256,state='indexed'")?;
+        Ok(())
+    }).unwrap();
+    let bound = || store.read(|tx| {
+        let b = population_bounds(tx.sql(), None)?;
+        let actual = b.counted - full_population(tx.sql(), None);
+        assert!(actual <= b.hidden_max, "{actual} > {}", b.hidden_max);
+        Ok((actual, b.hidden_max))
+    }).unwrap();
+    assert_eq!(bound(), (0, 0));
+    store.write(|tx| {
+        tx.sql().execute_batch(
+            "INSERT OR REPLACE INTO captured_media_refs(rowid,sha256,episode_id,start,end,quote) \
+             VALUES (1,'other','missing',0,1,'x');
+             INSERT INTO captured_media VALUES('pending','image','f','waiting',NULL,NULL,NULL);
+             UPDATE captured_media SET node_id='[]-201' WHERE sha256='pending';"
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(bound().0, 2);
+}
+
 #[cfg(test)]
 #[test]
 fn population_bound_survives_reopen_forgetting_and_lost_references() {

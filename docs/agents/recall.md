@@ -2,7 +2,9 @@
 
 Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is binding.
 
-Name rarity uses a conservative bound on hidden media. Store open counts captures lacking an existing episode reference. Writer-local temporary triggers widen that count as media changes. Readers also bound losses from forgotten targets, shared blobs and forgotten-source references on their own snapshot. Ambiguous cases still use the exact visibility query.
+Name rarity uses a conservative bound on hidden media. Store open counts indexed captures lacking an existing episode reference. Writer-local temporary triggers widen the bound on publication without a source or possible reference loss, including replacement by rowid. Readers check forgotten targets, shared blobs and forgotten-source references on their own snapshot. Ambiguous cases still use the exact visibility query.
+
+Raw passage discovery uses FTS5 rank and episode ID, then reads the original evidence once for each selected passage. The history endpoint keeps its own excerpts. Recall loads source dates, decay and feedback in groups tied on relevance and score. Each tie is complete before ordering by the remaining fields. After the response fills, lower groups need no details. The timing count `finished` reflects rows actually completed.
 
 Automatic literal OR searches with 96 or more terms sum FTS5 BM25 contributions in query order, including repeats. This assumes the default SQLite rank and quoted whitespace-free terms. Each source still applies live eligibility and resolves the entire boundary tie by ID. Large sparse rowids fall back to the original SQL stream.
 
