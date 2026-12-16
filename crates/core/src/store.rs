@@ -110,10 +110,52 @@ fn reader_mmap_bytes() -> i64 {
         .unwrap_or(256 * 1024 * 1024)
 }
 
+// Upper bound on captures without a reference to an existing episode.
+// Count once under the exclusive store lease. Episode IDs are immutable.
+// Losing a reference or changing a capture can add at most one exception.
+// The connection-local triggers only widen the bound, including on rollback.
+// Forgetting is checked separately on each pinned reader snapshot.
+fn media_exceptions(db: &Connection) -> Result<Arc<std::sync::atomic::AtomicI64>> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let missing = db.query_row(
+        "SELECT count(*) FROM captured_media cm WHERE NOT EXISTS \
+         (SELECT 1 FROM captured_media_refs r WHERE r.sha256=cm.sha256 AND \
+          EXISTS (SELECT 1 FROM episodes e WHERE e.id=r.episode_id))",
+        [],
+        |row| row.get(0),
+    )?;
+    let bound = Arc::new(AtomicI64::new(missing));
+    let changed = bound.clone();
+    db.create_scalar_function(
+        "widen_media_bound",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            changed.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        },
+    )?;
+    // A reference INSERT can also replace a different reference by rowid.
+    for (id, operation) in [
+        "INSERT ON captured_media",
+        "UPDATE OF sha256 ON captured_media",
+        "DELETE ON captured_media_refs",
+        "UPDATE OF sha256,episode_id ON captured_media_refs",
+        "INSERT ON captured_media_refs",
+    ].iter().enumerate() {
+        db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER widen_media_{id} AFTER {operation} \
+             BEGIN SELECT widen_media_bound(); END"
+        ))?;
+    }
+    Ok(bound)
+}
+
 pub struct Store {
     directory: PathBuf,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    media_exceptions: Arc<std::sync::atomic::AtomicI64>,
     pub(crate) raw_cursor: Mutex<i64>,
     _lease: File,
     permits: raw::FramePermits,
@@ -322,6 +364,7 @@ impl Store {
         Ok(Arc::new(Self {
             blobs,
             directory,
+            media_exceptions: media_exceptions(&db)?,
             writer: Mutex::new(db),
             readers: Mutex::new(Vec::new()),
             raw_cursor: Mutex::new(0),
@@ -374,6 +417,13 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         raw::register(&db, Arc::new(Mutex::new(Default::default())))?;
+        let bound = self.media_exceptions.clone();
+        db.create_scalar_function(
+            "media_exception_bound",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(bound.load(std::sync::atomic::Ordering::SeqCst)),
+        )?;
         // Each lock wait lasts at most 2 s and never past the time left on this thread's
         // wait deadline, read at that wait (recheck2-B 7f), not once per connection.
         db.busy_handler(Some(busy_wait))?;

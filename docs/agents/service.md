@@ -2,6 +2,8 @@
 
 Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is binding.
 
+For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–8) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
+
 ## Service (local Linux storage only)
 
 Compose resource ceilings: `MEMENTO_CPUS`, `MEMENTO_MEMORY`, `MEMENTO_MEMORY_SWAP` in deployment's `.env` (defaults: 2 CPUs, 5 GiB RAM, 10 GiB combined RAM plus swap). All-CPU access: use host's logical CPU count. Preserve existing swap allowance when raising RAM; verify running container's effective limits separately from Compose config. Keep machine-specific settings private; do not raise every installation's defaults for local headroom request.

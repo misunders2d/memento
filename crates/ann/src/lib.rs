@@ -54,6 +54,24 @@ fn memory_for(tier: Tier) -> Memory {
         Tier::Cold => parse_memory(std::env::var("MEMENTO_SEARCH_COLD_MEMORY").ok(), Memory::Cold),
     }
 }
+fn cold_threads(tier: Tier) -> Option<usize> {
+    if tier != Tier::Cold {
+        return None;
+    }
+    std::env::var("MEMENTO_COLD_SEARCH_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+}
+
+// Only override the archive's segment pool. Keep stored vectors, filters,
+// graph parameters, WAL and optimizer settings exactly as they were.
+fn pool_override(threads: Option<usize>) -> Option<EdgeConfig> {
+    threads.map(|n| EdgeConfig {
+        max_search_threads: Some(n),
+        ..Default::default()
+    })
+}
 fn search_threads() -> usize {
     std::env::var("MEMENTO_SEARCH_THREADS")
         .ok()
@@ -108,7 +126,7 @@ fn config_for(tier: Tier) -> EdgeConfig {
             prevent_unoptimized: Some(false),
             ..Default::default()
         })
-        .max_search_threads(search_threads())
+        .max_search_threads(cold_threads(tier).unwrap_or_else(search_threads))
         .wal_enabled(true)
         .wal_options(WalOptions {
             segment_capacity: 1024 * 1024,
@@ -351,13 +369,15 @@ fn persist(path: &Path, checkpoint: &Checkpoint) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
-fn shard(path: PathBuf) -> Result<Shard> {
+fn shard(path: PathBuf, tier: Tier) -> Result<Shard> {
     let checkpoint = load_checkpoint(&path)?;
     let loaded = if checkpoint
         .as_ref()
         .is_some_and(|c| c.format == PROJECTION_FORMAT)
     {
-        EdgeShard::load(&path.join("edge"), None).ok().map(Arc::new)
+        EdgeShard::load(&path.join("edge"), pool_override(cold_threads(tier)))
+            .ok()
+            .map(Arc::new)
     } else {
         None
     };
@@ -611,8 +631,8 @@ impl Projection {
         let projection = Arc::new(Self {
             store,
             signature,
-            hot: shard(root.join("hot"))?,
-            cold: shard(root.join("cold"))?,
+            hot: shard(root.join("hot"), Tier::Hot)?,
+            cold: shard(root.join("cold"), Tier::Cold)?,
         });
         let loaded = start.elapsed();
         let scan = projection.needs_raw_reconciliation()?;
@@ -1659,6 +1679,27 @@ mod recovery_tests {
         ));
         assert_eq!(top(&index).unwrap(), "new");
     }
+    #[test]
+    fn archive_pool_override_preserves_every_other_shard_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edge");
+        let config = config_for(Tier::Cold);
+        let native = EdgeShard::new(&path, config).unwrap();
+        native.flush().unwrap();
+        drop(native);
+        let saved = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path.join("edge_config.json")).unwrap()).unwrap()
+        };
+        let mut expected = saved();
+        let native = EdgeShard::load(&path, pool_override(Some(6))).unwrap();
+        native.flush().unwrap();
+        drop(native);
+        expected["max_search_threads"] = json!(6);
+        assert_eq!(saved(), expected);
+        assert!(pool_override(cold_threads(Tier::Hot)).is_none());
+        assert!(pool_override(None).is_none());
+    }
+
     #[test]
     fn below_threshold_bulk_build_flushes_before_ready_checkpoint_without_wal_replay() {
         fn disk_version(path: &Path) -> u64 {

@@ -220,6 +220,67 @@ impl SourceLabels {
         }
     }
 }
+// Continuous claims start at row zero. Keep a small superset of undecided
+// rowids outside the writer. Both source tables are append-only. The writer
+// unions in every later candidate and every later decision (including a
+// reopening), then applies all original predicates on its own snapshot.
+#[derive(Default)]
+pub(crate) struct PendingCut {
+    candidates: i64,
+    decisions: i64,
+    positions: String,
+}
+
+const CHANGED: &str = "c.rowid IN (SELECT value FROM json_each(?6) UNION ALL \
+    SELECT rowid FROM candidates WHERE rowid>?7 UNION ALL \
+    SELECT a.rowid FROM candidate_decisions d CROSS JOIN candidates a \
+    WHERE d.rowid>?8 AND a.id=d.candidate_id)";
+
+impl PendingCut {
+    pub(crate) fn advance(&self, db: &Connection) -> Result<Option<Self>> {
+        let (candidates, decisions): (i64, i64) = db.query_row(
+            "SELECT coalesce((SELECT max(rowid) FROM candidates),0), \
+             coalesce((SELECT max(rowid) FROM candidate_decisions),0)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if (self.candidates, self.decisions) != (0, 0)
+            && candidates - self.candidates < 512
+            && decisions - self.decisions < 512
+        {
+            return Ok(None);
+        }
+        // No FTS dependency. A missing posting must never hide work.
+        let filter = if self.positions.is_empty() { "1" } else { CHANGED };
+        let mut stmt = db.prepare(&format!(
+            "SELECT c.rowid FROM candidates c WHERE {filter} AND NOT EXISTS \
+             (SELECT 1 FROM candidate_decisions d WHERE d.rowid=(SELECT max(x.rowid) \
+             FROM candidate_decisions x WHERE x.candidate_id=c.id) \
+             AND d.decision IN ('promote','reject')) LIMIT 8193"
+        ))?;
+        if !self.positions.is_empty() {
+            stmt.raw_bind_parameter(6, &self.positions)?;
+            stmt.raw_bind_parameter(7, self.candidates)?;
+            stmt.raw_bind_parameter(8, self.decisions)?;
+        }
+        let mut rows = stmt.raw_query();
+        let mut positions = Vec::new();
+        while let Some(row) = rows.next()? {
+            positions.push(row.get::<_, i64>(0)?);
+        }
+        // Large unprocessed imports keep the original streaming query.
+        Ok(Some(Self {
+            candidates,
+            decisions,
+            positions: if positions.len() > 8192 {
+                String::new()
+            } else {
+                serde_json::to_string(&positions)?
+            },
+        }))
+    }
+}
+
 pub fn pending_in(
     db: &Connection,
     limit: usize,
@@ -227,27 +288,37 @@ pub fn pending_in(
     through: i64,
     unreserved: bool,
 ) -> Result<Vec<Value>> {
-    rows(
-        db,
-        &format!(
+    pending_at(db, limit, after, through, unreserved, None)
+}
+
+pub(crate) fn pending_at(
+    db: &Connection,
+    limit: usize,
+    after: i64,
+    through: i64,
+    unreserved: bool,
+    cut: Option<&PendingCut>,
+) -> Result<Vec<Value>> {
+    let cut = cut.filter(|cut| !cut.positions.is_empty());
+    let filter = if cut.is_some() { CHANGED } else { "1" };
+    let sql = format!(
             "SELECT c.*,c.rowid AS position,r.recorded_at AS extracted_at,(SELECT d.id FROM \
             candidate_decisions d WHERE d.candidate_id=c.id ORDER BY d.rowid DESC LIMIT 1) AS \
-            decision_id FROM candidates c JOIN extraction_runs r ON r.id=c.run_id WHERE \
+            decision_id FROM candidates c JOIN extraction_runs r ON r.id=c.run_id WHERE {filter} AND \
             {ACTIVE_CANDIDATE} AND {ELIGIBLE} AND {UNPARKED} AND c.rowid>?1 AND c.rowid<=?2 AND (?5=0 \
             OR NOT EXISTS (SELECT 1 FROM jobs j,json_each(j.payload,'$.candidate_ids') held WHERE \
             j.kind='consolidate' AND j.state IN ('pending','leased') AND held.value=c.id)) AND NOT \
             EXISTS (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT \
             max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id) AND {AWAITING}) ORDER BY \
             c.rowid LIMIT ?4"
-        ),
-        params![
-            after,
-            through,
-            crate::jobs::timestamp(),
-            limit as i64,
-            i64::from(unreserved)
-        ],
-    )
+    );
+    let now = crate::jobs::timestamp();
+    if let Some(cut) = cut {
+        rows(db, &sql, params![after, through, now, limit as i64,
+            i64::from(unreserved), cut.positions, cut.candidates, cut.decisions])
+    } else {
+        rows(db, &sql, params![after, through, now, limit as i64, i64::from(unreserved)])
+    }
 }
 pub fn ineligible(db: &Connection, ids: &[String]) -> Result<Vec<String>> {
     if ids.is_empty() {

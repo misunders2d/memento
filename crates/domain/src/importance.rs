@@ -266,7 +266,17 @@ struct Score {
 }
 
 fn publish_current(tx: &WriteTxn, cut: i64, scores: &[Score]) -> Result<bool> {
-    if watermark(tx.sql())? != cut {
+    // Media ingestion only inserts fresh nodes with default stats and no
+    // edges. Its writes commute with publishing this snapshot: the result
+    // is exactly refresh-then-ingest. Keep the old cut so the next pass
+    // includes those nodes. All other commands (including cites) fence us.
+    let changed: bool = tx.sql().query_row(
+        "SELECT EXISTS(SELECT 1 FROM graph_commits WHERE rowid>? AND \
+         (command_id NOT GLOB 'job/*' OR json_extract(request,'$.command.op') IS NOT 'media_ingest'))",
+        [cut],
+        |row| row.get(0),
+    )?;
+    if changed {
         return Ok(false);
     }
     publish(tx, scores)?;
@@ -392,4 +402,34 @@ fn continuous_refresh_allows_concurrent_citation_and_discards_stale_scores() {
     f.remember("new", "New belief", "new");
     gate.run(graph, instant).unwrap();
     assert!(crate::work_timing::take().contains_key("importance_publish"));
+}
+
+#[test]
+fn media_ingest_during_refresh_keeps_its_defaults_and_does_not_starve_publication() {
+    let f = crate::tests::Fixture::new();
+    f.remember("before", "Old belief", "old");
+    let store = &f.graph.store;
+    let (cut, scores) = store.read(|tx| {
+        Ok((watermark(tx.sql())?, calculate(tx.sql(), Utc::now())?))
+    }).unwrap();
+    store.command(
+        &context("job/fixture".into(), "fixture".into(), "media".into()),
+        &json!({"op":"media_ingest"}),
+        |tx, _| {
+            tx.sql().execute("INSERT INTO node_stats(node_id) VALUES('new-media')", [])?;
+            Ok(json!({}))
+        },
+    ).unwrap();
+    store.write(|tx| {
+        assert!(publish_current(tx, cut, &scores)?);
+        let values: (f64, f64) = tx.sql().query_row(
+            "SELECT a.importance,b.importance FROM node_stats a,node_stats b \
+             WHERE a.node_id=? AND b.node_id='new-media'",
+            [&scores[0].id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(values, (scores[0].importance, 0.5));
+        assert_ne!(cut, watermark(tx.sql())?);
+        Ok(())
+    }).unwrap();
 }

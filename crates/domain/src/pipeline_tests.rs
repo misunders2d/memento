@@ -826,6 +826,52 @@ fn admit(f: &Fixture, conversation: &str, event: &str, count: usize) {
         0
     );
 }
+#[test]
+fn continuous_cut_keeps_new_reopened_and_deferred_rows_in_exact_order() {
+    use crate::consolidation::{PendingCut, pending_at, pending_in};
+    let f = Fixture::new();
+    admit(&f, "original", "1", 5);
+    let decide = |position: i64, decision: &str, until: Option<f64>| {
+        f.graph.store.write(|tx| {
+            tx.sql().execute(
+                "INSERT INTO candidate_decisions SELECT ?,id,'fixture',?,NULL,? \
+                 FROM candidates WHERE rowid=?",
+                params![util::id(), decision, until, position],
+            )?;
+            Ok(())
+        }).unwrap();
+    };
+    decide(1, "reject", None);
+    decide(2, "defer", Some(1e12));
+    let cut = f.graph.store.read(|tx| PendingCut::default().advance(tx.sql())).unwrap().unwrap();
+    admit(&f, "later", "2", 2);
+    decide(1, "defer", None);
+    decide(3, "promote", None);
+    // Force incremental refresh across a decision watermark.
+    f.graph.store.write(|tx| {
+        tx.sql().execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<512)
+             INSERT INTO candidate_decisions SELECT 'again-'||i,c.id,'fixture','defer',NULL,NULL
+             FROM seq CROSS JOIN candidates c WHERE c.rowid=4;"
+        )?;
+        Ok(())
+    }).unwrap();
+    f.graph.store.read(|tx| {
+        let next = cut.advance(tx.sql())?.unwrap();
+        for (limit, after, through) in [(2, 0, 7), (8, 0, 7), (3, 1, 5)] {
+            let full = pending_in(tx.sql(), limit, after, through, true)?;
+            let fast = pending_at(tx.sql(), limit, after, through, true, Some(&cut))?;
+            assert_eq!(full, fast);
+            assert_eq!(full, pending_at(tx.sql(), limit, after, through, true, Some(&next))?);
+            if limit == 8 {
+                let positions: Vec<_> = fast.iter().map(|v| v["position"].as_i64().unwrap()).collect();
+                assert_eq!(positions, [1, 4, 5, 6, 7]);
+            }
+        }
+        Ok(())
+    }).unwrap();
+}
+
 /// Claims one consolidation batch; returns the job, its candidates' conversations in
 /// payload order and the stored payload.
 fn admitted(f: &Fixture, continuous: bool, size: usize) -> (Value, Vec<String>, Value) {

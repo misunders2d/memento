@@ -164,6 +164,7 @@ pub struct Processing {
     pub extractor: Extractor,
     pub consolidator: Consolidator,
     refresh: Arc<importance::ContinuousRefresh>,
+    pending: Arc<std::sync::Mutex<Arc<consolidation::PendingCut>>>,
 }
 /// Failing preparations one claim may set aside before it stops claiming (recheck-B #5).
 pub const PREP_FAILURES_PER_CLAIM: usize = 4;
@@ -398,6 +399,7 @@ impl Processing {
             extractor: Extractor::new(graph.clone()),
             consolidator: Consolidator::new(graph.clone()),
             refresh: Arc::default(),
+            pending: Arc::default(),
             graph,
         }
     }
@@ -567,6 +569,17 @@ impl Processing {
         if let Some(compaction) = command.compaction.clone() {
             self.compact(compaction)?;
         }
+        let cut = if command.continuous {
+            let mut lap = std::time::Instant::now();
+            let mut current = self.pending.lock().map_err(|_| Error::Unavailable("Pending scan failed"))?;
+            if let Some(next) = self.graph.store.read(|tx| current.advance(tx.sql()))? {
+                *current = Arc::new(next);
+            }
+            crate::work_timing::lap("claim_candidates", &mut lap);
+            Some(current.clone())
+        } else {
+            None
+        };
         let schedule = || -> Result<bool> {
             let mut lap = std::time::Instant::now();
             let mut refresh = false;
@@ -583,6 +596,7 @@ impl Processing {
                     command.continuous,
                     command.batch_size,
                     &mut refresh,
+                    cut.as_deref(),
                 )
             })?;
             crate::work_timing::lap("claim_schedule", &mut lap);
@@ -1350,6 +1364,7 @@ fn enqueue_night(
     continuous: bool,
     batch_size: usize,
     defer_refresh: &mut bool,
+    cut: Option<&consolidation::PendingCut>,
 ) -> Result<bool> {
     let local = instant.with_timezone(&zone);
     let minute = local.hour() * 60 + local.minute();
@@ -1464,7 +1479,9 @@ fn enqueue_night(
     } else {
         batch_size
     };
-    let mut candidates = consolidation::pending_in(tx.sql(), fetch, cursor, through, true)?;
+    let mut lap = std::time::Instant::now();
+    let mut candidates = consolidation::pending_at(tx.sql(), fetch, cursor, through, true, cut)?;
+    crate::work_timing::lap("claim_pending", &mut lap);
     // A native agent selects the batch size. Fill it with whole conversations in
     // rowid order: the first always (at most batch_size of it), each following one
     // only when all its pending rows inside the lookahead fit the remaining room.

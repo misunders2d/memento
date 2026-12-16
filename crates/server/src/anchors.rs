@@ -306,7 +306,28 @@ fn population_bounds(db: &Connection, scope: Option<&str>) -> Result<PopulationB
         return Ok(PopulationBounds { counted, hidden_min: 0, hidden_max: 0 });
     }
     let (forgotten, media): (i64, i64) = db.query_row(EXCEPTION_BOUND_SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(PopulationBounds { counted, hidden_min: 0, hidden_max: forgotten.saturating_add(media).min(counted) })
+    let mut hidden_max = forgotten.saturating_add(media).min(counted);
+    // Each forgotten target can hide its own node and at most one shared
+    // capture (media_files.node_id and captured_media.sha256 are unique).
+    // Every other hidden capture either lacks an existing episode or has a
+    // reference on the forgotten-source list. Count these references by key.
+    // Standalone comparison connections have no store hint.
+    if media > 0 {
+        if let Ok(missing) = db.query_row("SELECT media_exception_bound()", [], |r| r.get::<_, i64>(0)) {
+            let base = forgotten.saturating_mul(2).saturating_add(missing);
+            if base < hidden_max {
+                let lost: i64 = db.query_row(
+                    "SELECT count(*) FROM forgotten_sources f CROSS JOIN episodes e \
+                     ON e.source=f.source AND e.event_id=f.event_id CROSS JOIN captured_media_refs r \
+                     ON r.episode_id=e.id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                hidden_max = hidden_max.min(base.saturating_add(lost));
+            }
+        }
+    }
+    Ok(PopulationBounds { counted, hidden_min: 0, hidden_max })
 }
 /// The exact eligible node population on this read snapshot (MEL-740): nodes whose latest
 /// version is active, in `scope` if given, visible (captured media) and not forgotten.
@@ -508,6 +529,45 @@ fn population_store(nodes: &[(&str, i64)]) -> (tempfile::TempDir, std::sync::Arc
         .unwrap();
     (dir, store, live)
 }
+#[cfg(test)]
+#[test]
+fn population_bound_survives_reopen_forgetting_and_lost_references() {
+    let (dir, store, live) = population_store(&[("[]", 3000)]);
+    store.write(|tx| {
+        tx.sql().execute_batch(
+            "INSERT INTO captured_media SELECT id,'image','f','indexed',NULL,id,NULL \
+             FROM node_versions WHERE rowid<=500;"
+        )?;
+        tx.sql().execute("INSERT INTO captured_media_refs SELECT sha256,?1,0,1,'x' FROM captured_media", [&live])?;
+        Ok(())
+    }).unwrap();
+    drop(store);
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    let check = || store.read(|tx| {
+        let b = population_bounds(tx.sql(), None)?;
+        let actual = b.counted - full_population(tx.sql(), None);
+        assert!(actual <= b.hidden_max, "{actual} > {}", b.hidden_max);
+        Ok((actual, b.hidden_max))
+    }).unwrap();
+    assert_eq!(check(), (0, 0));
+    store.write(|tx| {
+        tx.sql().execute_batch(
+            "DELETE FROM captured_media_refs WHERE rowid=1;
+             UPDATE captured_media_refs SET episode_id='absent' WHERE rowid=2;
+             INSERT INTO captured_media VALUES('new','image','f','indexed',NULL,'[]-501',NULL);
+             INSERT INTO media_files VALUES('owner','[]-3','f','image','c0');
+             INSERT INTO forgotten_targets VALUES('owner','c0','node');"
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(check().0, 4);
+    store.write(|tx| {
+        tx.sql().execute("INSERT INTO forgotten_sources SELECT source,event_id,'t','c0' FROM episodes WHERE id=?1", [&live])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(check().0, 501);
+}
+
 // The full predicate the counter replaces, with the counter's scope matching (text that is
 // not JSON carries no scope value instead of failing the read).
 #[cfg(test)]
