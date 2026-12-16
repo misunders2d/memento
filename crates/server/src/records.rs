@@ -7,7 +7,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 pub const NODE_SUMMARY: &str = "n.id,n.version,n.type,substr(n.text,1,240) AS \
     text,n.state,n.valid_from,n.valid_to,n.pinned,n.superseded_by,n.commit_id,n.scope,(SELECT \
-    c.recorded_at FROM node_versions v JOIN graph_commits c ON c.id=v.commit_id WHERE v.id=n.id \
+    c.recorded_at FROM node_versions v JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 \
+    ON c.id=v.commit_id WHERE v.id=n.id \
     ORDER BY v.version LIMIT 1) AS created_at,coalesce((SELECT importance FROM node_stats WHERE \
     node_id=n.id),0.5) AS importance,coalesce((SELECT decay FROM node_stats WHERE \
     node_id=n.id),1) AS decay,coalesce((SELECT archived FROM node_stats WHERE node_id=n.id),0) \
@@ -15,7 +16,8 @@ pub const NODE_SUMMARY: &str = "n.id,n.version,n.type,substr(n.text,1,240) AS \
     access_count,(SELECT last_cited_at FROM node_stats WHERE node_id=n.id) AS last_cited_at";
 pub const NODE_SUMMARY_STATS: &str = "n.id,n.version,n.type,substr(n.text,1,240) AS \
     text,n.state,n.valid_from,n.valid_to,n.pinned,n.superseded_by,n.commit_id,n.scope,(SELECT \
-    c.recorded_at FROM node_versions v JOIN graph_commits c ON c.id=v.commit_id WHERE v.id=n.id \
+    c.recorded_at FROM node_versions v JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 \
+    ON c.id=v.commit_id WHERE v.id=n.id \
     ORDER BY v.version LIMIT 1) AS created_at,coalesce(ns.importance,0.5) AS importance,\
     coalesce(ns.decay,1) AS decay,coalesce(ns.archived,0) AS archived,\
     coalesce(ns.access_count,0) AS access_count,ns.last_cited_at AS last_cited_at";

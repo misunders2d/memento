@@ -9,13 +9,13 @@ const TEXT: &str = "a🧠б\r\nc old new repeat repeat aaa. Vega Incorporated an
 fn parse<T: DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
-struct Fixture {
+pub(super) struct Fixture {
     _dir: tempfile::TempDir,
-    graph: Graph,
+    pub(super) graph: Graph,
     episode: String,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -50,7 +50,7 @@ impl Fixture {
             "evidence":[{"episode_id":self.episode,"quote":quote}]
         })
     }
-    fn remember(&self, key: &str, text: &str, quote: &str) -> Value {
+    pub(super) fn remember(&self, key: &str, text: &str, quote: &str) -> Value {
         self.graph
             .remember(parse(self.command(key, text, quote)))
             .unwrap()

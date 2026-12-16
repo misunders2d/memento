@@ -206,6 +206,7 @@ pub struct AppState {
     index_counts: Arc<index_counts::IndexCounts>,
     /// Viewer reads share two blocking workers so browsing cannot crowd out recall.
     viewer_admission: Arc<tokio::sync::Semaphore>,
+    explicit_recall: Arc<tokio::sync::Semaphore>,
     recall_repairs: Arc<std::sync::Mutex<std::collections::HashSet<Vec<String>>>>,
 }
 impl AppState {
@@ -223,6 +224,7 @@ impl AppState {
             status_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             index_counts: Arc::new(index_counts::IndexCounts::default()),
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
+            explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         })
     }
@@ -862,6 +864,28 @@ async fn history(
     }
     Ok(Json(json!({"versions":versions})))
 }
+// Native index calls can return late. Bound explicit callers while keeping
+// the permit until the blocking work actually stops. Automatic requests have
+// their own partial-result contract and never queue behind explicit reads.
+async fn recall_blocking<T: Send + 'static>(
+    admission: Option<Arc<tokio::sync::Semaphore>>,
+    deadline: Instant,
+    apply: impl FnOnce() -> Result<T> + Send + 'static,
+) -> std::result::Result<T, ApiError> {
+    let Some(admission) = admission else {
+        return blocking(apply).await;
+    };
+    let pending = query_api::admitted_blocking(admission, move || {
+        if Instant::now() >= deadline {
+            return Err(Error::Unavailable("Semantic search deadline expired"));
+        }
+        apply()
+    });
+    tokio::time::timeout_at(deadline.into(), pending)
+        .await
+        .map_err(|_| ApiError(Error::Unavailable("Semantic search deadline expired")))?
+}
+
 async fn recall(
     State(state): State<AppState>,
     query: std::result::Result<Query<RecallRequest>, axum::extract::rejection::QueryRejection>,
@@ -870,7 +894,8 @@ async fn recall(
     let revision = state.assets.revision.clone();
     let started = Instant::now();
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
-    let memories = blocking(move || {
+    let admission = (!query.automatic).then(|| state.explicit_recall.clone());
+    let memories = recall_blocking(admission, deadline, move || {
         let timings = RecallTimings::default();
         timings.lap(recall_timings::Stage::Queue, started);
         timings.count(

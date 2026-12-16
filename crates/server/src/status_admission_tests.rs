@@ -395,3 +395,23 @@ async fn viewer_deadline_bounds_the_admission_wait_and_keeps_permits() {
     assert!(seen);
     assert_eq!(admission.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn explicit_recall_timeout_keeps_permit_until_native_work_exits() {
+    let admission = Arc::new(Semaphore::new(1));
+    let gate = Gate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    let result = crate::recall_blocking(
+        Some(admission.clone()),
+        Instant::now() + Duration::from_millis(150),
+        move || {
+            gate.wait();
+            Ok(())
+        },
+    ).await;
+    assert!(matches!(result, Err(ApiError(Error::Unavailable("Semantic search deadline expired")))));
+    assert_eq!(admission.available_permits(), 0);
+    drop(release);
+    let permit = tokio::time::timeout(Duration::from_secs(2), admission.acquire_owned()).await;
+    assert!(matches!(permit, Ok(Ok(_))));
+}

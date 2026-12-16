@@ -1534,6 +1534,31 @@ fn failed_consolidation_preparation_never_leaves_a_blocking_lease() {
 }
 
 #[test]
+fn empty_continuous_claim_refreshes_once_per_interval() {
+    let f = Fixture::new();
+    let claim = |minute| {
+        crate::work_timing::take();
+        let output = f.processing.claim_at(Claim {
+            agent: "fixture".into(),
+            timezone_name: "UTC".into(),
+            compaction: None,
+            exclude: vec![],
+            consolidate_now: false,
+            kinds: Some(vec!["consolidate".into()]),
+            consolidation_start: Some("01:00".into()),
+            consolidation_end: Some("05:00".into()),
+            continuous: true,
+            batch_size: 16,
+        }, crate::util::parse_time(&format!("2026-12-15T02:{minute:02}:00Z")).unwrap()).unwrap();
+        assert_eq!(output["work"], json!([]));
+        crate::work_timing::take().contains_key("importance_publish")
+    };
+    assert!(claim(0));
+    assert!(!claim(1));
+    assert!(claim(5));
+}
+
+#[test]
 fn scheduled_continuous_claim_rebuilds_a_batch_whose_job_already_ended() {
     let f = Fixture::new();
     f.seed();

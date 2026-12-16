@@ -24,6 +24,9 @@ use std::{
 };
 const TEXT_FLOOR: f64 = 0.685;
 const AUTO_FLOOR: f64 = 0.66;
+const AUDIO_FLOOR: f64 = 0.645;
+// Conservative across modalities until the record has been read.
+const MIN_FLOOR: f64 = AUDIO_FLOOR.min(AUTO_FLOOR).min(TEXT_FLOOR).min(0.67);
 // Fixed narrow text-passage validation decision. Behavior/media/entity contexts
 // are separate routes; this is not a universal semantic relevance probability.
 const SEMANTIC_TEXT_LOGIT_FLOOR: f64 = -3.63973325;
@@ -89,7 +92,7 @@ fn floor(v: &Value, automatic: bool) -> f64 {
     }
     match v["modality"].as_str() {
         Some("image") => 0.67,
-        Some("audio") => 0.645,
+        Some("audio") => AUDIO_FLOOR,
         Some("text") => TEXT_FLOOR,
         _ => 1.0,
     }
@@ -1109,14 +1112,9 @@ impl Retrieval {
                 continue;
             }
             let mut best: Option<(i64, f32)> = None;
-            for (seq, blob, flags) in current_vectors(tx, &kind, &id, version)? {
-                if flags["automatic"] != true {
-                    continue;
-                }
-                if let Some(cosine) = cosine(&blob, vector) {
-                    if best.is_none_or(|(_, b)| cosine > b) {
-                        best = Some((seq, cosine));
-                    }
+            for (seq, similarity) in current_vectors(tx, &kind, &id, version, vector)? {
+                if best.is_none_or(|(_, b)| similarity > b) {
+                    best = Some((seq, similarity));
                 }
             }
             let Some((seq, cosine)) = best else { continue };
@@ -1238,6 +1236,10 @@ impl Retrieval {
             &mut discoveries,
         )?;
         for hit in &discoveries {
+            // Keep the hit for the later keyword exception, but it cannot add provenance.
+            if f64::from(hit.cosine) < MIN_FLOOR {
+                continue;
+            }
             if let Some(record) = inputs.hydrated.current(tx, hit)? {
                 if hit.cosine as f64 >= floor(&record, request.automatic) {
                     keyword_targets.insert(key(&record).to_owned());
@@ -1266,6 +1268,14 @@ impl Retrieval {
         } = *inputs;
         for hit in hits {
             check(deadline)?;
+            // Node and candidate keys are their targets. Media segments can map
+            // to a different keyword target, so resolve those before testing it.
+            if f64::from(hit.cosine) < MIN_FLOOR
+                && matches!(hit.kind.as_str(), "node" | "candidate")
+                && !keyword_targets.contains(&hit.target)
+            {
+                continue;
+            }
             let Some(mut record) = inputs.hydrated.current(tx, &hit)? else {
                 continue;
             };
@@ -2602,13 +2612,15 @@ fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option
 /// (J3): the existing posting maximum of an ordinary lexical read, so the bound per
 /// request is no larger than an ordinary request already reads.
 const AUTOMATIC_LEXICAL_SCAN: usize = 100;
-/// Current vector rows of one lexical target with their query-independent eligibility flags.
+/// J3 requires both the automatic floor and live eligibility, even for lexical hits.
+/// Reject impossible scores before doing any eligibility joins.
 fn current_vectors(
     tx: &ReadTxn<'_>,
     kind: &str,
     id: &str,
     version: i64,
-) -> Result<Vec<(i64, F32Blob, Value)>> {
+    vector: &[f32; 768],
+) -> Result<Vec<(i64, f32)>> {
     let mut statement = tx.sql().prepare_cached(
         "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
         b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
@@ -2625,6 +2637,10 @@ fn current_vectors(
     let mut out = Vec::new();
     for (seq, bytes, generation) in rows {
         let blob = F32Blob::from_bytes(bytes)?;
+        let Some(similarity) = cosine(&blob, vector) else { continue };
+        if f64::from(similarity) < MIN_FLOOR {
+            continue;
+        }
         let flags = eligibility::payload(
             tx.sql(),
             &memento_ann::ProjectionRow {
@@ -2632,12 +2648,14 @@ fn current_vectors(
                 target: id.to_owned(),
                 kind: kind.to_owned(),
                 version,
-                embedding: blob.clone(),
+                embedding: blob,
                 current: true,
                 generation,
             },
         )?;
-        out.push((seq, blob, flags));
+        if flags["automatic"] == true {
+            out.push((seq, similarity));
+        }
     }
     Ok(out)
 }

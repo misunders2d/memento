@@ -216,40 +216,113 @@ pub fn query_recency_at(
     }))
 }
 
+// Only continuous, empty passes can repeat indefinitely. Frozen nights still
+// publish atomically with finished_at, and explicit refreshes bypass this gate.
+#[derive(Default)]
+pub(crate) struct ContinuousRefresh {
+    last: std::sync::Mutex<Option<(i64, chrono::DateTime<Utc>)>>,
+}
+
+fn watermark(db: &Connection) -> Result<i64> {
+    // Graph commands, including citations, append a commit in the same transaction.
+    Ok(db.query_row("SELECT coalesce(max(rowid),0) FROM graph_commits", [], |r| r.get(0))?)
+}
+
+impl ContinuousRefresh {
+    pub(crate) fn run(&self, graph: &Graph, instant: chrono::DateTime<Utc>) -> Result<()> {
+        let Ok(mut last) = self.last.try_lock() else {
+            return Ok(());
+        };
+        let mut lap = std::time::Instant::now();
+        let pending = graph.store.read(|tx| {
+            let cut = watermark(tx.sql())?;
+            if last.is_some_and(|(prev, at)| {
+                prev == cut && at <= instant && instant - at < chrono::Duration::minutes(5)
+            }) {
+                return Ok(None);
+            }
+            Ok(Some((cut, calculate(tx.sql(), instant)?)))
+        })?;
+        let Some((cut, scores)) = pending else {
+            return Ok(());
+        };
+        crate::work_timing::lap("importance_read", &mut lap);
+        let applied = graph.store.write(|tx| publish_current(tx, cut, &scores))?;
+        crate::work_timing::lap("importance_publish", &mut lap);
+        if applied {
+            *last = Some((cut, instant));
+        } else {
+            crate::work_timing::count("importance_stale", 1);
+        }
+        Ok(())
+    }
+}
+
+struct Score {
+    rowid: i64,
+    id: String,
+    importance: f64,
+    decay: f64,
+}
+
+fn publish_current(tx: &WriteTxn, cut: i64, scores: &[Score]) -> Result<bool> {
+    if watermark(tx.sql())? != cut {
+        return Ok(false);
+    }
+    publish(tx, scores)?;
+    Ok(true)
+}
+
+fn publish(tx: &WriteTxn, scores: &[Score]) -> Result<()> {
+    let mut stmt = tx.sql().prepare_cached(
+        "UPDATE node_stats SET importance=?,decay=?,archived=0 WHERE rowid=? AND node_id=?",
+    )?;
+    for score in scores {
+        stmt.execute(params![score.importance, score.decay, score.rowid, score.id])?;
+    }
+    Ok(())
+}
+
 pub fn refresh(tx: &WriteTxn, instant: Option<chrono::DateTime<Utc>>) -> Result<usize> {
-    let instant = instant.unwrap_or_else(Utc::now);
-    let records = rows(
-        tx.sql(),
-        "WITH current_nodes AS (SELECT n.* FROM node_versions n WHERE n.state='active' AND \
+    let scores = calculate(tx.sql(), instant.unwrap_or_else(Utc::now))?;
+    publish(tx, &scores)?;
+    Ok(scores.len())
+}
+
+fn calculate(db: &Connection, instant: chrono::DateTime<Utc>) -> Result<Vec<Score>> {
+    let mut stmt = db.prepare_cached(
+        "WITH current_nodes AS (SELECT n.id,n.version,n.type,n.pinned FROM node_versions n WHERE n.state='active' AND \
         n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id)),current_edges AS \
-        (SELECT e.* FROM edge_versions e WHERE e.state='active' AND e.version=(SELECT \
+        (SELECT e.src,e.dst FROM edge_versions e WHERE e.state='active' AND e.version=(SELECT \
         max(x.version) FROM edge_versions x WHERE x.id=e.id)),neighbors AS (SELECT src AS id,dst AS \
         neighbor FROM current_edges UNION SELECT dst,src FROM current_edges),degrees AS (SELECT \
         n.id,n.type,count(DISTINCT l.neighbor) AS degree FROM current_nodes n LEFT JOIN neighbors l \
         ON l.id=n.id GROUP BY n.id),norms AS (SELECT type,avg(degree) AS mean_degree FROM degrees \
         GROUP BY type) SELECT \
         n.id,n.pinned,s.access_count,s.last_cited_at,d.degree,t.mean_degree,(SELECT c.recorded_at \
-        FROM node_versions v JOIN graph_commits c ON c.id=v.commit_id WHERE v.id=n.id ORDER BY \
+        FROM node_versions v JOIN graph_commits c INDEXED BY graph_commits_viewer_recorded_v1 \
+        ON c.id=v.commit_id WHERE v.id=n.id ORDER BY \
         v.version LIMIT 1) AS created_at,(SELECT count(DISTINCT e.episode_id) FROM graph_evidence e \
-        WHERE e.target=n.id AND e.version=n.version) AS sources FROM current_nodes n JOIN \
+        WHERE e.target=n.id AND e.version=n.version) AS sources,s.rowid FROM current_nodes n JOIN \
         node_stats s ON s.node_id=n.id JOIN degrees d ON d.id=n.id JOIN norms t ON t.type=n.type",
-        [],
     )?;
-    for row in &records {
-        let mut base = row["created_at"]
-            .as_str()
+    let mut scores = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut base = row.get::<_, Option<String>>(6)?
+            .as_deref()
             .map(parse_time)
             .transpose()?
             .unwrap_or(instant);
-        if let Some(cited) = row["last_cited_at"].as_str() {
-            base = base.max(parse_time(cited)?);
+        if let Some(cited) = row.get::<_, Option<String>>(3)? {
+            base = base.max(parse_time(&cited)?);
         }
         let age = (instant - base).num_microseconds().unwrap_or(0) as f64 / 86400.0 / 1e6;
-        let degree = row["degree"].as_f64().unwrap_or(0.0);
-        let mean = row["mean_degree"].as_f64().unwrap_or(0.0);
-        let cited = row["access_count"].as_f64().unwrap_or(0.0);
-        let sources = row["sources"].as_f64().unwrap_or(0.0);
-        let pinned = row["pinned"].as_i64().unwrap_or(0) != 0;
+        let degree: f64 = row.get(4)?;
+        let mean: f64 = row.get(5)?;
+        let cited: f64 = row.get(2)?;
+        let sources: f64 = row.get(7)?;
+        let pinned: bool = row.get(1)?;
         let importance = if pinned {
             1.0
         } else {
@@ -264,10 +337,59 @@ pub fn refresh(tx: &WriteTxn, instant: Option<chrono::DateTime<Utc>>) -> Result<
         } else {
             (-age.max(0.0) / 90.0).exp2()
         };
-        tx.sql().execute(
-            "UPDATE node_stats SET importance=?,decay=?,archived=0 WHERE node_id=?",
-            params![importance, decay, row["id"].as_str()],
-        )?;
+        scores.push(Score {
+            rowid: row.get(8)?,
+            id: row.get(0)?,
+            importance,
+            decay,
+        });
     }
-    Ok(records.len())
+    scores.sort_unstable_by_key(|s| s.rowid);
+    Ok(scores)
+}
+
+#[test]
+fn continuous_refresh_allows_concurrent_citation_and_discards_stale_scores() {
+    let f = crate::tests::Fixture::new();
+    let id = f.remember("old", "Old belief", "old")["id"].as_str().unwrap().to_owned();
+    let graph = &f.graph;
+    let instant = Utc::now();
+    let (cut, scores) = graph.store.read(|tx| {
+        let cut = watermark(tx.sql())?;
+        let receipt = graph.cite(dto::Citation {
+            event_id: "mid-refresh".into(),
+            ids: vec![id.clone()],
+            shown: vec![],
+            query: None,
+        })?;
+        assert_eq!(receipt["cited"], json!([id]));
+        Ok((cut, calculate(tx.sql(), instant)?))
+    }).unwrap();
+    assert_eq!(scores.len(), 1);
+    graph.store.write(|tx| {
+        assert!(!publish_current(tx, cut, &scores)?);
+        let score: f64 = tx.sql().query_row(
+            "SELECT importance FROM node_stats WHERE node_id=?", [&id], |r| r.get(0),
+        )?;
+        assert_eq!(score, 0.55);
+        Ok(())
+    }).unwrap();
+
+    let gate = ContinuousRefresh::default();
+    crate::work_timing::take();
+    gate.run(graph, instant).unwrap();
+    assert!(crate::work_timing::take().contains_key("importance_publish"));
+    gate.run(graph, instant).unwrap();
+    assert!(!crate::work_timing::take().contains_key("importance_read"));
+    let expected = 0.30 + 0.30 / 4.0 + 0.15 / 4.0;
+    graph.store.read(|tx| {
+        let score: f64 = tx.sql().query_row(
+            "SELECT importance FROM node_stats WHERE node_id=?", [&id], |r| r.get(0),
+        )?;
+        assert_eq!(score, expected);
+        Ok(())
+    }).unwrap();
+    f.remember("new", "New belief", "new");
+    gate.run(graph, instant).unwrap();
+    assert!(crate::work_timing::take().contains_key("importance_publish"));
 }

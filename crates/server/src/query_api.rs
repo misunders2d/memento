@@ -139,7 +139,7 @@ fn static_asset(state: AppState, headers: HeaderMap, file: &str) -> Response {
         None => protect(StatusCode::NOT_FOUND.into_response(), "no-cache"),
     }
 }
-async fn admitted_blocking<T: Send + 'static>(
+pub(crate) async fn admitted_blocking<T: Send + 'static>(
     admission: Arc<Semaphore>,
     apply: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {

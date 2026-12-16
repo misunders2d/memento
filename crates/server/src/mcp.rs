@@ -187,7 +187,13 @@ pub async fn request(State(state): State<AppState>, request: Request) -> Respons
             let processing_tool = name == "work";
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             let queued = Instant::now();
-            let result = blocking(move || call(&state, &name, arguments, queued)).await;
+            let admission = (name == "recall").then(|| state.explicit_recall.clone());
+            let apply = move || call(&state, &name, arguments, queued);
+            let result = if admission.is_some() {
+                crate::recall_blocking(admission, queued + Duration::from_secs(30), apply).await
+            } else {
+                blocking(apply).await
+            };
             match result {
                 Ok((mut value, text)) => {
                     if processing_tool {
@@ -318,12 +324,11 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                 explain: false,
             };
             let period = request.memory_since.is_some() || request.memory_until.is_some();
-            let started = Instant::now();
             let timings = RecallTimings::default();
             timings.lap(Stage::Queue, queued);
             timings.count(Count::QueryChars, request.query.chars().count());
             let memories =
-                state.recall_memories_timed(&request, started + Duration::from_secs(30), &timings);
+                state.recall_memories_timed(&request, queued + Duration::from_secs(30), &timings);
             timings.count(Count::Returned, memories.as_ref().map_or(0, Vec::len));
             let mut outcome =
                 timings.json_outcome(&request, queued.elapsed(), memories.as_ref().err());

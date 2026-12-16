@@ -163,6 +163,7 @@ pub struct Processing {
     pub queue: Queue,
     pub extractor: Extractor,
     pub consolidator: Consolidator,
+    refresh: Arc<importance::ContinuousRefresh>,
 }
 /// Failing preparations one claim may set aside before it stops claiming (recheck-B #5).
 pub const PREP_FAILURES_PER_CLAIM: usize = 4;
@@ -396,6 +397,7 @@ impl Processing {
             queue: Queue::new(graph.clone()),
             extractor: Extractor::new(graph.clone()),
             consolidator: Consolidator::new(graph.clone()),
+            refresh: Arc::default(),
             graph,
         }
     }
@@ -565,8 +567,10 @@ impl Processing {
         if let Some(compaction) = command.compaction.clone() {
             self.compact(compaction)?;
         }
-        let schedule = || {
-            self.graph.store.write(|tx| {
+        let schedule = || -> Result<bool> {
+            let mut lap = std::time::Instant::now();
+            let mut refresh = false;
+            let due = self.graph.store.write(|tx| {
                 enqueue_extract(tx, instant)?;
                 enqueue_night(
                     tx,
@@ -578,13 +582,18 @@ impl Processing {
                     &command.exclude,
                     command.continuous,
                     command.batch_size,
+                    &mut refresh,
                 )
-            })
+            })?;
+            crate::work_timing::lap("claim_schedule", &mut lap);
+            if refresh {
+                self.refresh.run(&self.graph, instant)?;
+            }
+            Ok(due)
         };
         crate::work_timing::count("claim_batch_size", command.batch_size as u64);
-        let mut lap = std::time::Instant::now();
         let night_due = schedule()?;
-        crate::work_timing::lap("claim_schedule", &mut lap);
+        let mut lap = std::time::Instant::now();
         let requested = command
             .kinds
             .clone()
@@ -1340,6 +1349,7 @@ fn enqueue_night(
     exclude: &[String],
     continuous: bool,
     batch_size: usize,
+    defer_refresh: &mut bool,
 ) -> Result<bool> {
     let local = instant.with_timezone(&zone);
     let minute = local.hour() * 60 + local.minute();
@@ -1509,7 +1519,11 @@ fn enqueue_night(
                 params![format_time(instant), night],
             )?;
         }
-        importance::refresh(tx, Some(instant))?;
+        if continuous && !force {
+            *defer_refresh = true;
+        } else {
+            importance::refresh(tx, Some(instant))?;
+        }
         return Ok(false);
     }
     let next = candidates
