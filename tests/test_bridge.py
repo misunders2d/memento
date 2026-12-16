@@ -947,6 +947,48 @@ def test_live_journal_then_import_preserves_conversation_and_events(tmp_path, ha
     spool.close()
 
 
+@pytest.mark.parametrize('deferred_import', [False, True])
+def test_codex_child_shared_session_keeps_reused_ordinals_separate(tmp_path, deferred_import):
+    spool = spool_at(tmp_path, preset='codex')
+    for thread in ('parent', 'child'):
+        path = tmp_path / (thread + '.jsonl')
+        meta = {'id': thread, 'session_id': 'parent'}
+        if thread == 'child':
+            meta['parent_thread_id'] = 'parent'
+        header = bridge.encode({'type': 'session_meta', 'ordinal': 1, 'payload': meta}) + b'\n'
+        item = bridge.encode({'type': 'response_item', 'ordinal': 2, 'payload': {
+            'type': 'message', 'role': 'assistant', 'content': thread}}) + b'\n'
+        path.write_bytes(header[:-1])
+        bridge.hook(spool, 'codex', {'session_id': 'parent', 'hook_event_name': 'SessionStart',
+                                     'transcript_path': str(path)})
+        assert spool.reconcile(str(path)) == 0
+        path.write_bytes(header + item)
+        if deferred_import:
+            assert bridge.import_history(spool, 'codex', [path])['conversations'] == [thread]
+        else:
+            assert spool.reconcile(str(path)) == 2
+        assert spool.db.execute('SELECT conversation FROM journals WHERE path=?',
+                                (str(path),)).fetchone() == (thread,)
+        assert bridge.import_history(spool, 'codex', [path])['records_added'] == 0
+    messages = [b for b in pending(spool) if b['kind'] == 'assistant']
+    assert [(b['conversation_id'], b['text']) for b in messages] == [('parent', 'parent'), ('child', 'child')]
+    assert len({b['event_id'] for b in messages}) == 2
+    assert {b['conversation_id'] for b in pending(spool, '/work/compaction')} == {'parent', 'child'}
+    spool.close()
+
+
+def test_codex_explicit_thread_wins_over_shared_session_before_transcript_exists(tmp_path):
+    spool = spool_at(tmp_path, preset='codex')
+    data = {'session_id': 'parent', 'thread_id': 'child', 'hook_event_name': 'SessionStart',
+            'transcript_path': str(tmp_path / 'child.jsonl')}
+    result = bridge.hook(spool, 'codex', data)
+    assert '"conversation_id":"child"' in result['hookSpecificOutput']['additionalContext']
+    assert pending(spool)[0]['conversation_id'] == 'child'
+    assert spool.db.execute('SELECT conversation FROM journals').fetchone() == ('child',)
+    assert bridge.hook_conversation('claude', data) == 'parent'
+    spool.close()
+
+
 def test_compact_spool_upgrades_existing_database_and_keeps_queued_rows(tmp_path, capfd):
     from memento.__main__ import main
 

@@ -682,6 +682,14 @@ class Spool:
                 current = encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
                 first = stream.readline()
                 actual_prefix = digest(first)
+                # Codex children share a session but restart their ordinal sequence.
+                # Resolve from the transcript before deriving any record keys, even
+                # when a deferred hook registered only the parent session ID.
+                if harness == 'codex' and first.endswith(b'\n') and (not offset or actual_prefix != prefix):
+                    thread = codex_journal_thread(first, conversation)
+                    if thread != conversation:
+                        self.db.execute('UPDATE journals SET conversation=? WHERE path=?', (thread, path))
+                        conversation = thread
                 # A bounded read part-way through a generation compares against that
                 # generation, not the last end-of-file marker, so it resumes at its cursor.
                 marker = progress or fingerprint
@@ -1879,6 +1887,26 @@ def native(spool, data, *, recall=automatic):
     return {'context': '', 'shown': []}
 
 
+def codex_journal_thread(first, registered):
+    try:
+        record = json.loads(first)
+    except (UnicodeDecodeError, ValueError):
+        return registered
+    if isinstance(record, dict) and record.get('type') == 'session_meta':
+        meta = record.get('payload')
+        if isinstance(meta, dict) and registered in (meta.get('session_id'), meta.get('parent_thread_id')):
+            thread = meta.get('id')
+            if isinstance(thread, str) and thread:
+                return thread
+    return registered
+
+
+def hook_conversation(harness, data):
+    if harness == 'codex' and data.get('thread_id'):
+        return str(data['thread_id'])
+    return str(data.get('session_id') or data.get('thread_id') or 'unknown')
+
+
 def codex_turn(data):
     turn = data.get('turn_id')
     return 'codex:' + turn if isinstance(turn, str) and 0 < len(turn) <= 256 else None
@@ -1902,7 +1930,7 @@ def step_hook_event(harness, data):
 
 def step_hook(spool, harness, data):
     """Local scheduling/claim only. Never return native execution decisions."""
-    conversation = str(data.get('session_id') or data.get('thread_id') or 'unknown')
+    conversation = hook_conversation(harness, data)
     turn, event = hook_turn(harness, data), data.get('hook_event_name')
     if not turn or conversation == 'unknown' or data.get('agent_id') or data.get('subagent_id'):
         return {}
@@ -1926,7 +1954,7 @@ def step_hook(spool, harness, data):
 def codex_late(spool, data):
     """Join this native event's existing request, without starting another."""
     turn = codex_turn(data)
-    conversation = str(data.get('session_id') or data.get('thread_id') or 'unknown')
+    conversation = hook_conversation('codex', data)
     if not turn or conversation == 'unknown' or data.get('hook_event_name') != 'UserPromptSubmit':
         return {}
     until = time.monotonic() + RECALL_LIFETIME
@@ -1970,7 +1998,7 @@ def defer_hook_capture(harness, data):
 
 
 def hook(spool, harness, data, *, recall=automatic):
-    conversation = str(data.get('session_id') or data.get('thread_id') or 'unknown')
+    conversation = hook_conversation(harness, data)
     event = data.get('hook_event_name', '')
     if step_hook_event(harness, data):
         return step_hook(spool, harness, data)
@@ -2159,11 +2187,13 @@ def import_history(spool, harness, paths, *, artifact_roots=(), progress=None):
         if not conversation:
             conversation = 'import:' + digest(str(path).encode('utf-8'))
         conversation = str(conversation)
-        conversations.add(conversation)
         # Explicit history replay starts at zero; stable record/event identities,
         # not an existing live cursor, make repeated imports idempotent.
         spool.db.execute('UPDATE journals SET offset=0 WHERE path=?', (str(path),))
         added += spool.journal(path, harness, conversation, force=True)
+        # A deferred Codex registration can be resolved by the first complete header.
+        conversations.add(spool.db.execute('SELECT conversation FROM journals WHERE path=?',
+                                           (str(path),)).fetchone()[0])
         spool.commit()
         if progress:
             progress({'files_done': file_index, 'files_total': len(files), 'records_added': added})
