@@ -9,6 +9,7 @@ pub mod indexing;
 mod legacy_text;
 pub mod mcp;
 mod media_input;
+mod memory_log;
 mod name_index;
 pub mod operational_status;
 mod period;
@@ -527,10 +528,20 @@ async fn json_body<T: DeserializeOwned>(request: Request) -> std::result::Result
 pub(crate) async fn blocking<T: Send + 'static>(
     apply: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {
-    tokio::task::spawn_blocking(apply)
-        .await
-        .map_err(|_| ApiError(Error::Unavailable("Service worker is unavailable")))?
-        .map_err(ApiError)
+    let carried = memory_log::carried();
+    tokio::task::spawn_blocking(move || {
+        let _carried = carried;
+        apply()
+    })
+    .await
+    .map_err(|_| ApiError(Error::Unavailable("Service worker is unavailable")))?
+    .map_err(ApiError)
+}
+/// Names a running request by method and route template for the memory log.
+async fn named(request: Request, next: Next) -> Response {
+    let route = request.extensions().get::<axum::extract::MatchedPath>();
+    let name = format!("{} {}", request.method(), route.map_or("unmatched", |route| route.as_str()));
+    memory_log::request(name, next.run(request)).await
 }
 async fn limits(request: Request, next: Next) -> Response {
     let maximum = if request.uri().path() == "/blobs" {
@@ -646,6 +657,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(mcp::unsupported),
         )
         .layer(middleware::from_fn(limits))
+        .layer(middleware::from_fn(named))
         .layer(middleware::from_fn_with_state(state.clone(), admission))
         .with_state(state)
 }
@@ -992,7 +1004,9 @@ async fn upload_blob(
     memento_core::blobs::normalize_mime(&mime)?;
     let (sender, receiver) = tokio::sync::mpsc::channel(2);
     let blobs = state.store.blobs().clone();
+    let carried = memory_log::carried();
     let writer = tokio::task::spawn_blocking(move || {
+        let _carried = carried;
         blobs.put(
             &mut ChannelReader {
                 receiver,
@@ -1070,7 +1084,9 @@ async fn get_blob(
     })
     .await?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(2);
+    let carried = memory_log::carried();
     tokio::task::spawn_blocking(move || {
+        let _carried = carried;
         let mut reader = reader;
         loop {
             let mut chunk = vec![0; 1024 * 1024];

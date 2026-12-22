@@ -49,6 +49,8 @@ struct PassInputs<'a, 't, 's> {
     tx: &'a ReadTxn<'t>,
     db: &'a rusqlite::Connection,
     request: &'a RecallRequest,
+    // The text keyword search reads: the message, or its bounded form on the early pass.
+    keywords: &'a str,
     scope: Option<&'a str>,
     period: &'a Option<(Period, Eligible)>,
     limit: usize,
@@ -446,7 +448,7 @@ impl Retrieval {
         // A busy foreground lane is waited for only until the request deadline.
         let vector = if request.automatic && request.early {
             // Names-first early pass: a prompt longer than the bounded query is encoded
-            // bounded (names and keyword paths still read the whole prompt); the semantic
+            // bounded (names still read the whole prompt, keyword search its bounded form); the semantic
             // route on the full prompt stays pending for the client's own later request.
             // A prompt that already fits is today's request, complete as usual.
             match bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS) {
@@ -503,10 +505,12 @@ impl Retrieval {
         }
     }
     /// `query` is the text the vector encodes; the passage scorer reads the same text.
+    /// `keywords` is the text keyword search reads; names always read the whole message.
     pub fn recall_vector(
         &self,
         request: &RecallRequest,
         query: &str,
+        keywords: &str,
         vector: &[f32; 768],
         deadline: Instant,
         timings: &RecallTimings,
@@ -524,11 +528,23 @@ impl Retrieval {
                 run()
             }
         };
-        Self::passes(&self.projection, request, vector, deadline, &score, timings)
+        Self::passes_with(&self.projection, request, keywords, vector, deadline, &score, timings)
     }
+    #[cfg(test)]
     fn passes(
         projection: &Projection,
         request: &RecallRequest,
+        vector: &[f32; 768],
+        deadline: Instant,
+        scorer: &TextScore<'_>,
+        timings: &RecallTimings,
+    ) -> Result<Vec<Value>> {
+        Self::passes_with(projection, request, &request.query, vector, deadline, scorer, timings)
+    }
+    fn passes_with(
+        projection: &Projection,
+        request: &RecallRequest,
+        keywords: &str,
         vector: &[f32; 768],
         deadline: Instant,
         scorer: &TextScore<'_>,
@@ -590,6 +606,7 @@ impl Retrieval {
                         hot,
                         |n, pool| cold.search(vector, n, "episode", pool, None, None),
                         request,
+                        keywords,
                         vector,
                         archive,
                         deadline,
@@ -746,6 +763,7 @@ impl Retrieval {
             hot,
             |n, pool| view.search(Tier::Cold, vector, n, "episode", pool, None, None),
             request,
+            &request.query,
             vector,
             archive,
             deadline,
@@ -758,6 +776,7 @@ impl Retrieval {
         hot: HotPreview,
         cold_search: impl FnOnce(usize, Pool) -> Result<Vec<SearchHit>>,
         request: &RecallRequest,
+        keywords: &str,
         vector: &[f32; 768],
         archive: bool,
         deadline: Instant,
@@ -809,6 +828,7 @@ impl Retrieval {
             tx,
             db,
             request,
+            keywords,
             scope,
             period: &period,
             limit,
@@ -963,8 +983,8 @@ impl Retrieval {
             None => 0,
         };
         // A Hot result the archive cut replaces gets no additions (they would only spend the
-        // archive cut's time).
-        if additive_enabled() && !(need_archive && !archive) {
+        // archive cut's time). Nor does the early pass: the full request that follows makes them.
+        if additive_enabled() && !timings.is_early() && !(need_archive && !archive) {
             Self::additive(&inputs, allowed, &mut emit, &found, &or_only, cached_or.as_deref(), reserve);
             timings.lap(Stage::Additive, clock);
             timings.absorb_notes(false);
@@ -1111,8 +1131,8 @@ impl Retrieval {
         skip: &HashSet<String>,
         cached_or: Option<&[(String, String, i64)]>,
     ) -> Result<BTreeMap<String, Value>> {
-        let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
-        let query = literal(&request.query, true);
+        let PassInputs { tx, keywords, scope, limit, vector, deadline, timings, .. } = *inputs;
+        let query = literal(keywords, true);
         let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip, cached_or);
         timings.add(Stage::KeywordSql, take_keyword_sql());
         let (rows, capped) = found?;
@@ -1221,12 +1241,13 @@ impl Retrieval {
             ..
         } = *inputs;
         let k = (limit * 4).min(100);
-        let and_query = literal(&request.query, false);
-        let or_query = literal(&request.query, true);
+        let and_query = literal(inputs.keywords, false);
+        let or_query = literal(inputs.keywords, true);
         let same_query = and_query == or_query;
         // For automatic recall with additive enabled, fetch up to AUTOMATIC_LEXICAL_SCAN (100)
         // once so J3's `discover_beyond` reuses the exact same OR FTS scan without re-running it.
-        let or_limit = if request.automatic && additive_enabled() {
+        let additive = request.automatic && additive_enabled() && !inputs.timings.is_early();
+        let or_limit = if additive {
             AUTOMATIC_LEXICAL_SCAN.max(k)
         } else {
             k
@@ -1312,7 +1333,7 @@ impl Retrieval {
                 }
             }
         }
-        let cached_or = (request.automatic && additive_enabled()).then_some(or_rows);
+        let cached_or = additive.then_some(or_rows);
         Ok((and_targets, or_only, discoveries, cached_or))
     }
     // Hydrates each hit and admits it into `matches` by its floor or keyword provenance.
@@ -2369,7 +2390,15 @@ impl Recall for Retrieval {
         let (vector, query) = encoded?;
         let deadline = if timings.is_early() { early_deadline } else { deadline };
         check(deadline)?;
-        self.recall_vector(request, &query, &vector, deadline, timings)
+        // The early pass has seconds, and an FTS query costs time per word: a long message is
+        // searched for the words of its bounded form. The full request reads every word.
+        let bounded = if timings.is_early() {
+            bounded_automatic_query(&self.model, &request.query, "", AUTO_QUERY_TOKENS)
+                .map_err(|_| Error::Unavailable("Native query encoding failed"))?
+        } else {
+            request.query.clone()
+        };
+        self.recall_vector(request, &query, &bounded, &vector, deadline, timings)
     }
     fn ready(&self) -> bool {
         self.projection.ready(Tier::Hot)

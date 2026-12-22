@@ -187,7 +187,8 @@ impl NameIndex {
     /// Source rows whose whole name appears as a contiguous token window anywhere in
     /// `prompt`; no token cap, no ranking before containment.
     /// Walks the token trie in O(prompt_len * matched_depth) instead of scanning first-token buckets.
-    fn lookup(&self, prompt: &[String], until: Instant) -> Result<Vec<(Kind, i64)>> {
+    /// Names of fewer than `shortest` tokens are left out.
+    fn lookup(&self, prompt: &[String], shortest: usize, until: Instant) -> Result<Vec<(Kind, i64)>> {
         let expired = || {
             (Instant::now() >= until)
                 .then_some(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE))
@@ -199,11 +200,14 @@ impl NameIndex {
                 return Err(error);
             }
             let mut node = &self.root;
-            for token in &prompt[start..] {
+            for (depth, token) in prompt[start..].iter().enumerate() {
                 let Some(next) = node.children.get(token) else {
                     break;
                 };
                 node = next;
+                if depth + 1 < shortest {
+                    continue;
+                }
                 work += 1 + node.rows.len();
                 if work >= 1024 {
                     work = 0;
@@ -450,8 +454,8 @@ impl Lookup {
 /// caller's cut. Rows newer than that cut may be proposed; the caller's live SQL simply
 /// does not find them. The index lock is waited for only until `until`, and the token
 /// match stops there too; catch-up SQL is bounded by the caller's progress handler.
-pub fn lookup(db: &Connection, prompt: &[String], until: Instant) -> Result<Lookup> {
-    Ok(match with_ready(db, until, |index| index.lookup(prompt, until))? {
+pub fn lookup(db: &Connection, prompt: &[String], shortest: usize, until: Instant) -> Result<Lookup> {
+    Ok(match with_ready(db, until, |index| index.lookup(prompt, shortest, until))? {
         Ok(found) => Lookup::Ready(found),
         Err(state) => state,
     })
@@ -579,7 +583,7 @@ pub fn build_now(store: &Store) {
 
 #[cfg(test)]
 pub fn propose(index: &NameIndex, prompt: &[String]) -> Vec<(Kind, i64)> {
-    index.lookup(prompt, Instant::now() + std::time::Duration::from_secs(3600)).unwrap()
+    index.lookup(prompt, 1, Instant::now() + std::time::Duration::from_secs(3600)).unwrap()
 }
 #[cfg(test)]
 pub fn rebuilt(db: &Connection) -> Result<NameIndex> {
@@ -640,7 +644,7 @@ mod admission_tests {
             });
             held.wait();
             let started = Instant::now();
-            let result = store.read(|tx| lookup(tx.sql(), &prompt, started + Duration::from_millis(30))).unwrap();
+            let result = store.read(|tx| lookup(tx.sql(), &prompt, 1, started + Duration::from_millis(30))).unwrap();
             let waited = started.elapsed();
             release.wait();
             assert_eq!(result, Lookup::Busy);
@@ -649,7 +653,7 @@ mod admission_tests {
         // Uncontended, an expired bound stops token matching as the read deadline.
         let mut index = NameIndex::default();
         store.read(|tx| index.catch_up(tx.sql(), None)).unwrap();
-        let expired = index.lookup(&prompt, Instant::now() - Duration::from_millis(1));
+        let expired = index.lookup(&prompt, 1, Instant::now() - Duration::from_millis(1));
         assert!(
             matches!(expired, Err(memento_core::Error::Unavailable(memento_core::store::READ_DEADLINE))),
             "{expired:?}"
@@ -682,7 +686,7 @@ mod typing_tests {
             if let Some(after) = after {
                 db.progress_handler(8, Some(move || calls.fetch_add(1, Ordering::Relaxed) >= after));
             }
-            let result = lookup(db, prompt, Instant::now() + Duration::from_secs(60));
+            let result = lookup(db, prompt, 1, Instant::now() + Duration::from_secs(60));
             db.progress_handler(0, None::<fn() -> bool>);
             result
         })
@@ -732,10 +736,10 @@ mod typing_tests {
                         db.query_row("SELECT count(*) FROM node_versions", [], |r| r.get::<_, i64>(0))?;
                         pinned.wait();
                         caught.wait();
-                        let during = lookup(db, &prompt, Instant::now() + Duration::from_secs(60))?;
+                        let during = lookup(db, &prompt, 1, Instant::now() + Duration::from_secs(60))?;
                         released.wait();
                         finished.wait();
-                        let after = lookup(db, &prompt, Instant::now() + Duration::from_secs(60))?;
+                        let after = lookup(db, &prompt, 1, Instant::now() + Duration::from_secs(60))?;
                         Ok((during, after))
                     })
                     .unwrap()
@@ -770,7 +774,7 @@ mod typing_tests {
             assert!(partial[0] < PADDING as i64, "{partial:?}");
             // The half-built replacement is declined, never served: a decline, not a hit lacking the
             // new type's rows.
-            let declined = store.read(|tx| lookup(tx.sql(), &prompt, Instant::now())).unwrap();
+            let declined = store.read(|tx| lookup(tx.sql(), &prompt, 1, Instant::now())).unwrap();
             assert_eq!(declined, Lookup::Building);
             assert_eq!(served(&store).1.map(|(_, marks)| marks), Some(partial));
             caught.wait();

@@ -110,7 +110,7 @@ fn finish_only_needed_ranks_keeps_every_tie_and_duplicate_evidence() {
                 };
                 let timings = RecallTimings::default();
                 let inputs = PassInputs {
-                    tx, db: tx.sql(), request: &request, scope: None, period: &None,
+                    tx, db: tx.sql(), request: &request, keywords: &request.query, scope: None, period: &None,
                     limit, vector: &[0.; 768], archive: false, at: Utc::now(),
                     deadline: Instant::now() + Duration::from_secs(10), score: None,
                     timings: &timings, hydrated: &Hydrations::default(),

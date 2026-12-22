@@ -8,7 +8,7 @@ use memento_domain::unicode::{name_contained as contained, name_tokens as tokens
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use crate::recall_timings::{Stage, note};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 /// Existing tokenizer, shared by full-name anchors and grounded one-hop subject admission.
 pub fn contains_name(name: &str, text: &str) -> bool {
@@ -876,6 +876,72 @@ fn common_name(
     if aliases.is_some_and(|spellings| spellings.iter().any(|alias| tokens(alias) != name)) {
         return Ok(false);
     }
+    let at = Instant::now();
+    let id = item["id"].as_str().unwrap_or("");
+    let common = common_word(db, id, token, scope, population);
+    note(Stage::NamesCommon, at);
+    common
+}
+// Verdicts of `common_word`, by database. One holds exactly as long as the rows it reads:
+// each table is append-only (or, for captured media, only gains rows and links), so their ends
+// identify the state. The early and the full request of one prompt share it.
+type CommonMark = [i64; 8];
+type CommonWords = (CommonMark, HashMap<(String, String, Option<String>), bool>);
+static COMMON_WORDS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, CommonWords>>> =
+    std::sync::LazyLock::new(Default::default);
+const COMMON_WORDS_MAX: usize = 4096;
+fn common_mark(db: &Connection) -> Result<(String, CommonMark)> {
+    let mut statement = db.prepare_cached(
+        "SELECT (SELECT db_uuid FROM runtime_state WHERE singleton=1),\
+         coalesce((SELECT max(rowid) FROM node_versions),0),coalesce((SELECT max(rowid) FROM edge_versions),0),\
+         coalesce((SELECT max(rowid) FROM forgotten_targets),0),coalesce((SELECT max(rowid) FROM forgotten_sources),0),\
+         coalesce((SELECT max(rowid) FROM captured_media),0),coalesce((SELECT max(rowid) FROM captured_media_refs),0),\
+         coalesce((SELECT max(rowid) FROM media_files),0),(SELECT count(*) FROM captured_media WHERE node_id IS NOT NULL)",
+    )?;
+    Ok(statement.query_row([], |r| {
+        let mut mark = CommonMark::default();
+        for (i, end) in mark.iter_mut().enumerate() {
+            *end = r.get(i + 1)?;
+        }
+        Ok((r.get(0)?, mark))
+    })?)
+}
+fn common_word(
+    db: &Connection,
+    id: &str,
+    token: &str,
+    scope: Option<&str>,
+    population: &mut NamePopulation,
+) -> Result<bool> {
+    let (uuid, mark) = common_mark(db)?;
+    let key = (id.to_owned(), token.to_owned(), scope.map(str::to_owned));
+    let words = || COMMON_WORDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(common) = words().get(&uuid).filter(|(held, _)| *held == mark).and_then(|(_, known)| known.get(&key)) {
+        return Ok(*common);
+    }
+    let common = read_common_word(db, id, token, scope, population)?;
+    let mut words = words();
+    let (held, known) = words.entry(uuid).or_default();
+    if *held != mark || known.len() >= COMMON_WORDS_MAX {
+        known.clear();
+        *held = mark;
+    }
+    known.insert(key, common);
+    Ok(common)
+}
+/// The verdict asked twice through the cache, then read fresh.
+#[cfg(test)]
+pub(crate) fn common_word_verdicts(db: &Connection, id: &str, token: &str, scope: Option<&str>) -> Result<(bool, bool, bool)> {
+    let ask = || common_word(db, id, token, scope, &mut NamePopulation::default());
+    Ok((ask()?, ask()?, read_common_word(db, id, token, scope, &mut NamePopulation::default())?))
+}
+fn read_common_word(
+    db: &Connection,
+    id: &str,
+    token: &str,
+    scope: Option<&str>,
+    population: &mut NamePopulation,
+) -> Result<bool> {
     let active = format!(
         "n.state IS 'active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
@@ -883,7 +949,6 @@ fn common_name(
     // Probe from each posting. Starting from the same high-degree anchor
     // for every spelling match scans its whole neighborhood repeatedly.
     let linked = "EXISTS(SELECT 1 FROM edge_versions e INDEXED BY edge_src WHERE e.src=n.id AND e.dst=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id)) OR EXISTS(SELECT 1 FROM edge_versions e INDEXED BY edge_dst WHERE e.dst=n.id AND e.src=?3 AND e.state='active' AND e.version=(SELECT max(x.version) FROM edge_versions x WHERE x.id=e.id))";
-    let id = item["id"].as_str().unwrap_or("");
     // Incidental df up to `cap`: folded FTS hits are read in one fixed window (`SCAN`, the same
     // for every threshold, review B3) and only exact-spelling rows count. Unrelated growth then
     // only raises the threshold and never changes the count, so it can only return a name to
@@ -898,7 +963,7 @@ fn common_name(
     let mut count = 0;
     let df = |cap: i64| -> Result<i64> {
         while let Some(row) = rows.next()? {
-            if tokens(&row.get::<_, String>(0)?).contains(token) {
+            if tokens(&row.get::<_, String>(0)?).iter().any(|t| t == token) {
                 count += 1;
                 if count >= cap {
                     break;
@@ -1042,13 +1107,16 @@ fn fill_in(
     automatic: bool,
 ) -> Result<(Vec<Value>, crate::name_index::Lookup)> {
     let request = tokens(query);
-    let lookup = crate::name_index::lookup(db, &request, until)?;
+    // The early offer takes no single words, so it never reads their (many) rows.
+    let shortest = if window_first { 2 } else { 1 };
+    let lookup = crate::name_index::lookup(db, &request, shortest, until)?;
     let mut found = BTreeMap::<String, (Value, bool)>::new();
     if let crate::name_index::Lookup::Ready(proposed) = &lookup {
         for (id, row) in resolve(db, &request, scope, proposed)? {
-            // Single words can be ordinary prose or ambiguous across aliases and types.
-            let spelling = row["alias"].as_str().or_else(|| row["text"].as_str()).unwrap_or("");
-            if !window_first || tokens(spelling).len() > 1 {
+            // Single words can be ordinary prose or ambiguous across aliases and types; an entry
+            // the prompt also names by its own single word is one.
+            let own = tokens(row["text"].as_str().unwrap_or(""));
+            if !window_first || own.len() > 1 || !own.iter().all(|token| request.contains(token)) {
                 found.insert(id, (row, true));
             }
         }
@@ -1197,7 +1265,7 @@ fn exact(
     // its >64-token boundary.
     let at = Instant::now();
     if let crate::name_index::Lookup::Ready(proposed) =
-        crate::name_index::lookup(db, request, until)?
+        crate::name_index::lookup(db, request, 1, until)?
     {
         note(Stage::NamesPosting, at);
         let at = Instant::now();
@@ -3877,7 +3945,7 @@ mod name_index_tests {
         let prompt = tokens(&format!("{filler} then ask Quill Ardent"));
         let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
         // First request before registration: not ready, and it neither builds nor registers.
-        let first = store.read(|tx| lookup(tx.sql(), &prompt, far)).unwrap();
+        let first = store.read(|tx| lookup(tx.sql(), &prompt, 1, far)).unwrap();
         assert_eq!(first, Lookup::Building, "a request built the index in the foreground");
         let uuid = register(&store).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3885,7 +3953,7 @@ mod name_index_tests {
         // Requests racing the real build see `Building` until the build publishes in full.
         let mut racing = 0;
         let rows = loop {
-            match store.read(|tx| lookup(tx.sql(), &prompt, far)).unwrap() {
+            match store.read(|tx| lookup(tx.sql(), &prompt, 1, far)).unwrap() {
                 Lookup::Building => racing += 1,
                 Lookup::Ready(rows) => break rows,
                 Lookup::Busy => panic!("an uncontended lookup reported busy"),

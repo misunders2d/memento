@@ -171,3 +171,71 @@ fn rb_b3_incomplete_alias_view_keeps_exact_priority() {
     assert_eq!(held("When does May open?"), 1, "control: common word held back");
     assert_eq!(held(&long), 0, "alias past the probed tokens: exact priority kept");
 }
+
+// The cached one-word verdict always equals a fresh read: each kind of row the verdict reads
+// ends the cached state when it changes, in both directions.
+#[test]
+fn common_word_cache_follows_every_change_the_verdict_reads() {
+    let mut f = Fixture::new();
+    let lantern = f.add("Lantern", "organization", "2020-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    let mut facts = Vec::new();
+    let verdict = |f: &Fixture, label: &str| {
+        let (first, second, fresh) = f.store.read(|tx| anchors::common_word_verdicts(tx.sql(), &lantern, "lantern", Some("personal"))).unwrap();
+        assert_eq!((first, second), (fresh, fresh), "{label}");
+        fresh
+    };
+    for i in 0..17 {
+        assert!(!verdict(&f, "rare"), "{i}");
+        facts.push(f.add(&format!("The lantern on shelf {i} needs oil"), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal"));
+    }
+    assert!(verdict(&f, "seventeen mentions"));
+    // A fact linked to the entity is not an incidental mention.
+    f.connect(&facts[0], &lantern);
+    assert!(!verdict(&f, "linked"));
+    f.add("Another lantern hangs outside", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal");
+    assert!(verdict(&f, "one more mention"));
+    f.store.write(|tx| {
+        let commit: String = tx.sql().query_row("SELECT id FROM graph_commits LIMIT 1", [], |r| r.get(0))?;
+        tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,?,'node')", params![facts[1], commit])?;
+        Ok(())
+    }).unwrap();
+    assert!(!verdict(&f, "forgotten"));
+    f.add("A paper lantern floats by", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.05, "personal");
+    assert!(verdict(&f, "before the capture"));
+    // Hidden once it is a capture without a live source.
+    f.store.write(|tx| {
+        tx.sql().execute("INSERT INTO captured_media VALUES('sha','image','x.png','waiting',NULL,NULL,NULL)", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(verdict(&f, "unlinked capture"));
+    f.store.write(|tx| {
+        tx.sql().execute("UPDATE captured_media SET node_id=?,state='indexed'", [&facts[2]])?;
+        Ok(())
+    }).unwrap();
+    assert!(!verdict(&f, "linked capture"));
+}
+
+// The early pass of a long message: keyword search reads the bounded text it is given, names
+// read the whole message, and the additive phase is left to the full request that follows.
+#[test]
+fn early_pass_searches_bounded_keywords_and_leaves_additions_to_the_full_request() {
+    let mut f = Fixture::new();
+    let person = f.add("Orla Venn", "person", "2020-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    f.add("The kiln rota changes on Monday", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+    gf_rebuild(&f, true);
+    let request = fp_automatic("Orla Venn asked who changes the kiln rota", 6);
+    let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+    let run = |keywords: &str, early: bool| {
+        let timings = RecallTimings::default();
+        if early {
+            timings.early();
+        }
+        let rows = Retrieval::passes_with(&f.projection, &request, keywords, &fp_vector(), Instant::now() + 5 * SECOND, &score, &timings).unwrap();
+        (rows, timings.json(&request, Duration::ZERO))
+    };
+    let (rows, narrow) = run("asked", true);
+    assert!(rows.iter().any(|r| r["id"] == person.as_str()), "{rows:?}");
+    assert_eq!((&narrow["counts"]["discovered"], &narrow["stages_us"]["additive"]), (&json!(0), &json!(0)), "{narrow}");
+    let (_, full) = run(&request.query, false);
+    assert!(full["stages_us"]["additive"].as_u64().unwrap() > 0, "{full}");
+}

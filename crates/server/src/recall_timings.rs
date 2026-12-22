@@ -60,6 +60,8 @@ keys!(
     NamesAlias = "names_alias",
     NamesLoad = "names_load",
     NamesRender = "names_render",
+    // Whether a one-word name is an ordinary word (its document frequency), unless cached.
+    NamesCommon = "names_common",
     // Inside `partial_anchors`: node/candidate postings, the alias merge-chain read, the
     // eligible-population count, the per-token df probes, the keyed vector reads, and
     // corroboration/placement/rendering.
@@ -82,6 +84,7 @@ const NESTED: &[Stage] = &[
     Stage::NamesAlias,
     Stage::NamesLoad,
     Stage::NamesRender,
+    Stage::NamesCommon,
     Stage::PartialPosting,
     Stage::PartialAlias,
     Stage::PartialPopulation,

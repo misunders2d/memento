@@ -1,7 +1,7 @@
 //! One native service owner. Capture/health remain independent of model/index startup.
 use crate::{
-    AppState, Recall, RecallRequest, indexing::Indexer, recall_timings::RecallTimings,
-    retrieval::Retrieval,
+    AppState, Recall, RecallRequest, indexing::Indexer, memory_log::active,
+    recall_timings::RecallTimings, retrieval::Retrieval,
 };
 use memento_ann::{Projection, discovery::Discovery};
 use memento_core::{Error, ModelSignature, Result, Store, Tier};
@@ -230,6 +230,11 @@ impl Application {
             threads: Mutex::new(Vec::new()),
             name_index: Mutex::new(None),
         });
+        services
+            .threads
+            .lock()
+            .map_err(|_| Error::Unavailable("Service lifecycle is unavailable"))?
+            .push(crate::memory_log::sample_in_background(services.stop.clone())?);
         state.services = Some(services.clone());
         state.allowed_hosts = Arc::new(config.allowed_hosts.clone());
         let transport = Arc::new(NativeTransport::new());
@@ -442,7 +447,14 @@ impl Application {
                                             None => local.reader(sha),
                                         }
                                     }));
-                            handlers.insert("media".into(), ingest.handler());
+                            let ingest = ingest.handler();
+                            handlers.insert(
+                                "media".into(),
+                                Arc::new(move |job| {
+                                    let _active = active("media_job");
+                                    ingest(job)
+                                }),
+                            );
                         }
                         let maintain_store = store.clone();
                         let captured = memento_media::captured::CapturedMedia::new(queue.clone());
@@ -450,7 +462,10 @@ impl Application {
                         // One pass per process; completion now clears new contexts.
                         let contexts = Mutex::new(Some(i64::MIN));
                         let maintain = Arc::new(move || {
+                            let step = active("raw_compression");
                             let raw = maintain_store.compress_raw_step();
+                            drop(step);
+                            let step = active("context_cleanup");
                             let cleared = match contexts.lock() {
                                 Ok(mut cursor) => match *cursor {
                                     Some(from) => {
@@ -471,8 +486,13 @@ impl Application {
                                     memento_domain::jobs::error_category(error)
                                 );
                             }
+                            drop(step);
+                            let step = active("indexing");
                             let indexed = indexer.run_once();
+                            drop(step);
+                            let step = active("captured_media");
                             let attachments = captured.step();
+                            drop(step);
                             if let Err(error) = &attachments {
                                 eprintln!(
                                     "Captured media maintenance failed ({}); data retained",
@@ -507,6 +527,7 @@ impl Application {
                             .spawn(move || {
                                 let _ = rebuild_until_ready(&cold_projection, Tier::Cold, &stop);
                                 while !stop.load(Ordering::Acquire) {
+                                    let step = active("cold_index_sync");
                                     if cold_projection.synchronize(Tier::Cold).is_err() {
                                         let _ = rebuild_until_ready(
                                             &cold_projection,
@@ -514,6 +535,7 @@ impl Application {
                                             &stop,
                                         );
                                     }
+                                    drop(step);
                                     pause(&stop, Duration::from_millis(250));
                                 }
                             })?;
@@ -523,6 +545,7 @@ impl Application {
                             .map_err(|_| Error::Unavailable("Search lifecycle is unavailable"))?
                             .push(cold_thread);
                         while !background_services.stop.load(Ordering::Acquire) {
+                            let step = active("hot_index_sync");
                             if projection.synchronize(Tier::Hot).is_err() {
                                 rebuild_until_ready(
                                     &projection,
@@ -530,6 +553,7 @@ impl Application {
                                     &background_services.stop,
                                 )?;
                             }
+                            drop(step);
                             pause(&background_services.stop, Duration::from_millis(100));
                         }
                         Ok(())

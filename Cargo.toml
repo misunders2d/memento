@@ -18,7 +18,7 @@ flate2 = "=1.1.10"
 libc = "=0.2.191"
 tempfile = "=3.27.0"
 chrono-tz = "=0.10.4"
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "original-uri"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "original-uri"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "signal", "time"] }
 futures-util = "=0.3.34"
 base64 = "=0.22.1"
