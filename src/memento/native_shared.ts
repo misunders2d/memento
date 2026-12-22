@@ -330,12 +330,13 @@ export function installNative(api: NativeAPI, Type: typeof SchemaType, harness: 
     capture(ctx);
     await refresh(ctx, typeof event.prompt === "string" ? event.prompt : textOf(event.message ?? {}));
   });
-  function startStep(event: NativeEvent, ctx: Context, failed = false): void {
+  // Only a failed tool result searches memory; ordinary steps never do.
+  function startStep(event: NativeEvent, ctx: Context): void {
     bind(ctx);
     if (!activeTurn || !loader || !event.toolName || /memento/i.test(event.toolName)) return;
     if (startingStep) {
       const epoch = stepEpoch;
-      if (failed) void startingStep.then(() => { if (epoch === stepEpoch) startStep(event, ctx, true); });
+      void startingStep.then(() => { if (epoch === stepEpoch) startStep(event, ctx); });
       return;
     }
     const turn = activeTurn, epoch = stepEpoch;
@@ -343,7 +344,7 @@ export function installNative(api: NativeAPI, Type: typeof SchemaType, harness: 
     // Start only local scheduling here. HTTP runs in the existing detached
     // worker, while the native tool proceeds with its original arguments.
     const request = bridge(loader, { ...envelope("step-recall", ctx), turn,
-      tool_name: event.toolName, arguments: event.input ?? {}, failed }, 1000).then(result => {
+      tool_name: event.toolName, arguments: event.input ?? {}, failed: true }, 1000).then(result => {
       if (epoch !== stepEpoch || turn !== activeTurn) return;
       if (typeof result.step_token === "string" && result.pending) {
         pendingStep = { token: result.step_token, deadline: Date.now() + 16000 };
@@ -353,8 +354,7 @@ export function installNative(api: NativeAPI, Type: typeof SchemaType, harness: 
     startingStep = request;
     void request.finally(() => { if (startingStep === request) startingStep = undefined; });
   }
-  api.on("tool_call", (event, ctx) => startStep(event, ctx));
-  api.on("tool_result", (event, ctx) => { if (event.isError) startStep(event, ctx, true); });
+  api.on("tool_result", (event, ctx) => { if (event.isError) startStep(event, ctx); });
   api.on("context", async (event, ctx) => {
     bind(ctx);
     if (pendingRecall && Date.now() >= pendingRecall.deadline) pendingRecall = undefined;

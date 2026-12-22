@@ -19,7 +19,7 @@ def begin(client, monkeypatch):
 
 def route(client, tool='Bash', command='cargo test | tail -40', identifier='lesson', version=1):
     arguments = {'command': command}
-    query = bridge.step_query(tool, arguments)
+    query = bridge.step_query(tool, arguments, True)
     client.routes[query] = None, {'memories': [dict(id=identifier, version=version,
         category='behavioral_suggestion', behavior=dict(applicability='When reporting piped test results.',
             conduct='Preserve the test process exit status with pipefail.',
@@ -42,7 +42,7 @@ def test_reminder_has_separate_budget_and_does_not_replace_human_cache(client, m
     turn, human = begin(client, monkeypatch)
     arguments, query = route(client)
     client.routes[query][1]['memories'].insert(0, dict(id='human', version=1, text='Original task context.'))
-    started = bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    started = bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     client.children[-1].wait(timeout=2)
     assert not receipts(client.spool)
     result = bridge.step_ready(client.spool, 's', turn, token=started['step_token'], harness='pi')
@@ -64,7 +64,7 @@ def test_human_request_keeps_priority_and_its_own_result_with_one_http_flight(cl
     wait_for(lambda: client.calls == ['human task'])
     turn = bridge.recall_state(client.spool, 's')['turn']
     arguments, query = route(client)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     assert len(client.children) == 1 and client.calls == ['human task']
     gate.set(); client.children[0].wait(timeout=2)
     assert client.calls == ['human task', query] and client.maximum == 1
@@ -77,7 +77,7 @@ def test_new_human_turn_fences_an_inflight_step_without_parallel_retrieval(clien
     arguments, query = route(client)
     gate = threading.Event(); client.gates.append(gate)
     client.routes[query] = gate, client.routes[query][1]
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     wait_for(lambda: query in client.calls)
     client.routes['new task'] = None, {'memories': [dict(id='new', text='New task only.')]}
     monkeypatch.setattr(bridge, 'RECALL_WAIT', .01)
@@ -96,19 +96,19 @@ def test_stop_discards_late_reminder_and_prevents_late_tool_callbacks(client, mo
     arguments, query = route(client)
     gate = threading.Event(); client.gates.append(gate)
     client.routes[query] = gate, client.routes[query][1]
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     wait_for(lambda: query in client.calls)
     bridge.end_step_recall(client.spool, 's', turn)
     gate.set(); client.children[-1].wait(timeout=2)
     assert bridge.step_ready(client.spool, 's', turn) == {'pending': False}
-    assert bridge.step_recall(client.spool, 's', turn, 'Bash', {'command': 'git push'}) == {'pending': False}
+    assert bridge.step_recall(client.spool, 's', turn, 'Bash', {'command': 'git push'}, failed=True) == {'pending': False}
     assert not receipts(client.spool)
 
 
 def test_expired_claim_rolls_back_receipt_seen_ids_and_ready_result(client, monkeypatch):
     turn, _ = begin(client, monkeypatch)
     arguments, _ = route(client)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     client.children[-1].wait(timeout=2)
     for deadline in (time.time() - 1, float('nan')):
         assert bridge.step_ready(client.spool, 's', turn, harness='pi', claim_before=deadline) == {'pending': True}
@@ -130,16 +130,16 @@ def test_expired_claim_rolls_back_receipt_seen_ids_and_ready_result(client, monk
 
 def test_same_action_is_not_refetched_and_new_versions_can_be_offered(client, monkeypatch):
     turn, _ = begin(client, monkeypatch)
-    monkeypatch.setattr(bridge, 'STEP_INTERVAL', 0)
+    monkeypatch.setattr(bridge, 'STEP_ERROR_INTERVAL', 0)
     arguments, query = route(client)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     client.children[-1].wait(timeout=2)
     assert bridge.step_ready(client.spool, 's', turn, harness='pi')['shown'] == ['lesson']
     children = len(client.children)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     assert len(client.children) == children
     route(client, command='cargo test --locked | tail -40', version=2)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', {'command': 'cargo test --locked | tail -40'})
+    bridge.step_recall(client.spool, 's', turn, 'Bash', {'command': 'cargo test --locked | tail -40'}, failed=True)
     client.children[-1].wait(timeout=2)
     assert bridge.step_ready(client.spool, 's', turn, harness='pi')['shown'] == ['lesson']
     assert [r['metadata']['exposure'] for r in receipts(client.spool)] == [[['lesson', 1]], [['lesson', 2]]]
@@ -149,7 +149,7 @@ def test_expired_step_warns_once_and_healthy_empty_clears_warning(client, monkey
     turn, _ = begin(client, monkeypatch)
     arguments, _ = route(client)
     monkeypatch.setattr(bridge, 'kick_recall', lambda *_: None)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     state = bridge.recall_state(client.spool, 's')
     state['deadline'] = time.time() - 1
     bridge.save_recall_state(client.spool, 's', state); client.spool.commit()
@@ -172,7 +172,13 @@ def test_native_tool_hooks_offer_once_under_exact_human_identity_without_executi
     client.children[-1].wait(timeout=2)
     arguments, _ = route(client)
     pre = dict(data, hook_event_name='PreToolUse', tool_name='Bash', tool_input=arguments)
+    children = len(client.children)
     assert bridge.hook(client.spool, harness, pre) == {}
+    assert bridge.hook(client.spool, harness, dict(pre, hook_event_name=delivery, tool_response={'exit_code': 0})) == {}
+    assert len(client.children) == children and len(client.calls) == 1  # An ordinary step never searches.
+    failure = dict(pre, hook_event_name='PostToolUseFailure') if harness == 'claude' else dict(
+        pre, hook_event_name='PostToolUse', tool_response={'exit_code': 1})
+    assert bridge.hook(client.spool, harness, failure) == {}
     client.children[-1].wait(timeout=2)
     assert bridge.hook(client.spool, harness, dict(data, **{key:'older'}, hook_event_name=delivery)) == {}
     result = bridge.hook(client.spool, harness, dict(data, hook_event_name=delivery))
@@ -190,13 +196,13 @@ def test_native_tool_hooks_offer_once_under_exact_human_identity_without_executi
 
 def test_equivalent_projected_actions_do_not_repeat_search_after_cooldown(client, monkeypatch):
     turn, _ = begin(client, monkeypatch)
-    monkeypatch.setattr(bridge, 'STEP_INTERVAL', 0)
+    monkeypatch.setattr(bridge, 'STEP_ERROR_INTERVAL', 0)
     arguments, _ = route(client, command='echo 1; sleep 0.5')
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     client.children[-1].wait(timeout=2)
     bridge.step_ready(client.spool, 's', turn, harness='pi')
     count = len(client.children)
-    bridge.step_recall(client.spool, 's', turn, 'Bash', {'command':'echo 2; sleep 0.5'})
+    bridge.step_recall(client.spool, 's', turn, 'Bash', {'command':'echo 2; sleep 0.5'}, failed=True)
     assert len(client.children) == count
 
 
@@ -210,7 +216,7 @@ def test_cached_foreground_offer_is_not_repeated_by_the_step_lookup(client, monk
     turn = bridge.recall_state(client.spool, 's')['turn']
     arguments, query = route(client)
     client.routes[query][1]['memories'].insert(0, dict(id='human', version=1, text='Original task context.'))
-    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments)
+    bridge.step_recall(client.spool, 's', turn, 'Bash', arguments, failed=True)
     gate.set(); client.children[-1].wait(timeout=2)
     assert bridge.step_ready(client.spool, 's', turn, harness='pi')['shown'] == ['lesson']
 
@@ -257,7 +263,10 @@ const ctx={cwd:process.cwd(),sessionManager:{getSessionId:()=>"s",getSessionFile
 await handlers.get("session_start")({},ctx);
 await handlers.get("before_agent_start")({prompt:"human task",messages:[]},ctx);
 const original=await handlers.get("context")({messages:[]},ctx);
-await handlers.get("tool_call")({toolName:"bash",input:{command:"cargo test"}},ctx);
+if(handlers.has("tool_call")) throw new Error("Ordinary step searched");
+await handlers.get("tool_result")({toolName:"bash",input:{command:"cargo test"},isError:false},ctx);
+if(JSON.stringify(await handlers.get("context")({messages:[]},ctx))!==JSON.stringify(original)) throw new Error("Successful step searched");
+await handlers.get("tool_result")({toolName:"bash",input:{command:"cargo test"},isError:true},ctx);
 const offered=await handlers.get("context")({messages:[]},ctx);
 if(!JSON.stringify(offered).includes("Mid-run advice.")) throw new Error("No autonomous reminder");
 if(!JSON.stringify(offered).includes("Human context.")) throw new Error("Human allowance replaced");

@@ -43,7 +43,6 @@ SPOOL_RECLAIM_BYTES = 16 * 1024 * 1024
 TERMINAL_HTTP = frozenset((400, 413, 415, 422))
 CONTEXT_BYTES = 1500  # A conservative byte ceiling, including framing and citations.
 STEP_CONTEXT_BYTES = 1500  # Separate, owner-authorized mid-run reminder allowance.
-STEP_INTERVAL = 30
 STEP_ERROR_INTERVAL = 10
 RECALL_WAIT = 3
 RECALL_LIFETIME = 15
@@ -1710,6 +1709,10 @@ def step_query(tool, arguments, failed=False):
 
 
 def step_recall(spool, conversation, turn, tool, arguments, *, failed=False):
+    # Owner decision 2026-12-22: ordinary tool steps never search. Their projection names
+    # only commands, and their load delayed human prompts. A failed step still does.
+    if not failed:
+        return {'pending': False}
     query = step_query(tool, arguments, failed)
     if not query or not turn or conversation == 'unknown':
         return {'pending': False}
@@ -1722,8 +1725,7 @@ def step_recall(spool, conversation, turn, tool, arguments, *, failed=False):
     now = time.time()
     step = state.get('step') or {'turn': turn, 'actions': []}
     fingerprint = digest(query)
-    interval = STEP_ERROR_INTERVAL if failed else STEP_INTERVAL
-    if fingerprint in step['actions'] or now - step.get('queried_at', 0) < interval:
+    if fingerprint in step['actions'] or now - step.get('queried_at', 0) < STEP_ERROR_INTERVAL:
         spool.commit()
         return {'pending': bool(state.get('owner')), 'step_token': step.get('latest', {}).get('token')}
     step['actions'] = (step['actions'] + [fingerprint])[-64:]
@@ -1934,9 +1936,10 @@ def step_hook(spool, harness, data):
     turn, event = hook_turn(harness, data), data.get('hook_event_name')
     if not turn or conversation == 'unknown' or data.get('agent_id') or data.get('subagent_id'):
         return {}
-    if event in ('PreToolUse', 'PostToolUseFailure'):
-        step_recall(spool, conversation, turn, data.get('tool_name'), data.get('tool_input'),
-                    failed=event == 'PostToolUseFailure')
+    if event == 'PreToolUse':
+        return {}
+    if event == 'PostToolUseFailure':
+        step_recall(spool, conversation, turn, data.get('tool_name'), data.get('tool_input'), failed=True)
         return {}
     if event == 'PostToolUse':
         response = data.get('tool_response')
