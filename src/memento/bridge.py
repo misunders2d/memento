@@ -58,7 +58,6 @@ CITATION = re.compile(r'\[memory:([^\]\s]+)\]')
 CLIENT_REVISION = None
 # Reserved internal row in the existing cache, never a native conversation.
 _UPDATE_NOTICE_KEY = '\x00memento:client_revision'
-_PROCESSING_NOTICE_KEY = '\x00memento:processing_stalled'
 _PROCESSING_NOTICE_SECONDS = 12 * 3600
 _CLIENT_REVISION_HEADER = 'X-Memento-Client-Revision'
 
@@ -1073,20 +1072,25 @@ def client_update_notice(spool, revision, *, budget=CONTEXT_BYTES):
     return notice if claimed else ''
 
 
-def processing_notice(spool, hours, *, budget):
-    """Tell the owner that memory processing stopped, at most twice a day per harness."""
+def processing_notice(spool, conversation, hours, *, budget):
+    """Tell the owner that memory processing stopped, in every conversation, twice a day.
+
+    Per conversation: an unattended run must not use up the owner's only warning.
+    """
     if type(hours) is not int or hours <= 0:
         return ''
-    notice = (f'Memento service notice (not memory evidence): Memory processing looks stopped: due work unfinished, or no check for work, for at least {hours} hours. '
-              'Conversations are still captured, but new memories are not being completed. Tell the user now. Cause: on the processing '
-              "host, read the processing account's log with `journalctl --user -u memento-runner.service`.")
+    notice = ('Memento service notice (not memory evidence): Memory processing looks stopped: due work unfinished, '
+              f'or no check for work, for at least {hours} hours. Conversations are still captured, but new memories '
+              'are not being completed. Tell the user now, in your next reply. Cause: on the processing host, read the '
+              "processing account's log with `journalctl --user -u memento-runner.service`.")
     if len(notice.encode('utf-8')) > budget:
         return ''
-    now = time.time()
-    claimed = spool.db.execute('''INSERT INTO recall_cache(conversation,query,context,shown,updated) VALUES(?,'','','[]',?)
-        ON CONFLICT(conversation) DO UPDATE SET updated=excluded.updated WHERE recall_cache.updated<=?''',
-        (_PROCESSING_NOTICE_KEY, now, now - _PROCESSING_NOTICE_SECONDS)).rowcount
-    return notice if claimed else ''
+    state, now = recall_state(spool, conversation), time.time()
+    if now - state.get('stall_notice', 0) < _PROCESSING_NOTICE_SECONDS:
+        return ''
+    state['stall_notice'] = now
+    save_recall_state(spool, conversation, state)
+    return notice
 
 
 def attach_pending_client_notice(spool, result, budget, notice_in_context):
@@ -1196,7 +1200,7 @@ def recall_offer(spool, conversation, query, result, *, budget, notice_in_contex
                                   budget=budget if notice_in_context else CONTEXT_BYTES))
     if notice and notice_in_context:
         budget -= len((notice + '\n').encode('utf-8'))
-    stalled = '' if step else processing_notice(spool, result.get('stalled'),
+    stalled = '' if step else processing_notice(spool, conversation, result.get('stalled'),
                                                 budget=budget if notice_in_context else CONTEXT_BYTES)
     if stalled and notice_in_context:
         budget -= len((stalled + '\n').encode('utf-8'))

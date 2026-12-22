@@ -373,13 +373,14 @@ def test_client_notice_is_local_once_per_offered_revision_and_never_memory_cache
     spool.close()
 
 
-def test_stalled_processing_warns_the_owner_at_most_twice_a_day(tmp_path, monkeypatch):
+def test_stalled_processing_warns_every_conversation_at_most_twice_a_day(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     response = {'memories': []}
     monkeypatch.setattr(bridge, 'http', lambda *_args, **_kwargs: response)
     now = [1_000_000.0]
     monkeypatch.setattr(bridge.time, 'time', lambda: now[0])
-    ask = lambda session: bridge.passive(spool, session, 'ordinary request ' + session).get('update_notice', '')
+    prompts = iter(range(1000))
+    ask = lambda session: bridge.passive(spool, session, f'ordinary request {next(prompts)}').get('update_notice', '')
     assert ask('healthy') == ''
     for malformed in (True, 0, -3, '7', None):
         response['processing_stalled_hours'] = malformed
@@ -387,10 +388,11 @@ def test_stalled_processing_warns_the_owner_at_most_twice_a_day(tmp_path, monkey
     response['processing_stalled_hours'] = 7
     first = ask('first')
     assert 'at least 7 hours' in first and 'Tell the user now' in first and 'journalctl' in first
-    assert ask('second') == ''
+    assert ask('first') == ''
+    assert 'at least 7 hours' in ask('unattended run does not use it up')
     now[0] += bridge._PROCESSING_NOTICE_SECONDS + 1
     response['processing_stalled_hours'] = 19
-    assert 'at least 19 hours' in ask('third')
+    assert 'at least 19 hours' in ask('first') and ask('first') == ''
     spool.close()
 
 

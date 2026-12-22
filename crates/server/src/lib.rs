@@ -215,6 +215,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
         let graph = Graph::new(store.clone());
+        let processing_watch = Arc::new(processing_watch::Watch::new(&store)?);
         Ok(Self {
             store,
             processing: Processing::new(graph.clone()),
@@ -229,7 +230,7 @@ impl AppState {
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            processing_watch: Arc::default(),
+            processing_watch,
         })
     }
     /// Tells the stall watch which kind of work was finished. The commit already succeeded,
@@ -243,7 +244,7 @@ impl AppState {
                 .optional()?)
         });
         if let Ok(Some(kind)) = kind {
-            self.processing_watch.finished(&kind);
+            self.processing_watch.finished(&kind, Instant::now());
         }
     }
     /// Hydrate cold opaque runs outside the SQL snapshot and retain leases while
