@@ -1,5 +1,5 @@
 //! Bounded background text indexing. Model and ANN hint work never hold the writer.
-use crate::records;
+use crate::{index_cleanup::Cleanup, records};
 use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE};
 use memento_core::{CharSpan, Error, F32Blob, Result, Store, Tier, VectorKind, VectorWrite, raw};
 use memento_domain::{self as domain, jobs::timestamp};
@@ -253,10 +253,9 @@ pub struct Indexer {
     /// Newest-first walk over message episodes: chunking happens when the walk
     /// reaches an episode, so new chunks never land behind the cursor.
     episodes: Mutex<Frontier>,
-    /// Retirement cursor over episode vector seqs; `None` once the pass is done.
-    retired: Mutex<Option<i64>>,
-    /// Then a cursor over chunk rowids removing excluded chunks the vector pass left vectorless.
-    unused: Mutex<Option<i64>>,
+    /// Retirement cursors: episode vector seqs, then chunk rowids removing excluded chunks
+    /// the vector pass left vectorless. Finished once per database, across restarts.
+    cleanup: Mutex<Cleanup>,
     timings: Mutex<IndexTimings>,
     #[cfg(test)]
     lines: Arc<Mutex<Vec<String>>>,
@@ -283,14 +282,14 @@ impl Indexer {
         model: Encoder,
         stop: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        let cleanup = Mutex::new(Cleanup::load(&store));
         Arc::new(Self {
             store,
             projection,
             model,
             cursors: Mutex::new([0; 2]),
             episodes: Mutex::new(Frontier::default()),
-            retired: Mutex::new(Some(i64::MIN)),
-            unused: Mutex::new(Some(i64::MIN)),
+            cleanup,
             timings: Mutex::new(IndexTimings::new(Instant::now())),
             #[cfg(test)]
             lines: Default::default(),
@@ -417,25 +416,22 @@ impl Indexer {
         }
     }
     fn retire_excluded(&self) -> Result<bool> {
-        let mut cursor = self
-            .retired
+        let mut cleanup = self
+            .cleanup
             .lock()
             .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
-        if let Some(from) = *cursor {
+        let (scanned, next) = if let Some(from) = cleanup.vectors {
             let (scanned, next) = retire_batch(&self.store, from)?;
-            *cursor = next;
-            return Ok(scanned > 0);
-        }
-        drop(cursor);
-        let mut cursor = self
-            .unused
-            .lock()
-            .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
-        let Some(from) = *cursor else {
+            cleanup.vectors = next;
+            (scanned, next)
+        } else if let Some(from) = cleanup.chunks {
+            let (scanned, next) = retire_chunks(&self.store, from)?;
+            cleanup.chunks = next;
+            (scanned, next)
+        } else {
             return Ok(false);
         };
-        let (scanned, next) = retire_chunks(&self.store, from)?;
-        *cursor = next;
+        cleanup.advanced(&self.store, next.is_none());
         Ok(scanned > 0)
     }
     fn pending(&self, tally: &Tally) -> Result<Option<Value>> {
@@ -772,8 +768,8 @@ fn retire_batch(store: &Store, from: i64) -> Result<(i64, Option<i64>)> {
     Ok((scanned, next))
 }
 /// One bounded batch from chunk rowid `from`: delete excluded episodes' chunk rows the
-/// vector pass left vectorless, with their index failures. Restarts rescan from the
-/// start; deleted rows are simply gone. Same cursor contract as `retire_batch`.
+/// vector pass left vectorless, with their index failures. Rescanning is harmless;
+/// deleted rows are simply gone. Same cursor contract as `retire_batch`.
 fn retire_chunks(store: &Store, from: i64) -> Result<(i64, Option<i64>)> {
     let (scanned, last, ids) = store.read(|tx| {
         let (scanned, last) =
@@ -1448,7 +1444,7 @@ mod tests {
         let (_, record) = only_line(&lines);
         assert_eq!(record["reason"], "shutdown");
         assert_eq!(record["counts"]["node"], 1);
-        // A restart over indexed data rescans retirement batches but encodes nothing.
+        // A restart over indexed data repeats no finished retirement and encodes nothing.
         let (_dir, _store, first) = timed();
         drain(&first);
         let indexer = Indexer::with_encoder(
@@ -1460,7 +1456,7 @@ mod tests {
         let lines = indexer.lines.clone();
         drain(&indexer);
         let retired = indexer.timings.lock().unwrap().counts[Count::RetireBatches as usize];
-        assert!(retired >= 1);
+        assert_eq!(retired, 0);
         indexer.flush(Instant::now() + TIMING_INTERVAL, false);
         drop(indexer);
         assert!(lines.lock().unwrap().is_empty());

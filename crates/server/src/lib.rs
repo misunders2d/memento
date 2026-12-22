@@ -4,6 +4,7 @@ pub mod assets;
 pub mod bootstrap;
 mod connect_guide;
 mod drive_api;
+mod index_cleanup;
 mod index_counts;
 mod status_counts;
 pub mod indexing;
