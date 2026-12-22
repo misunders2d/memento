@@ -159,13 +159,14 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, running) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(request("GET /test-detached".into(), async move {
-            let carried = carried();
-            let blocking = tokio::task::spawn_blocking(move || {
-                let _carried = carried;
+            // The path of an explicit recall, whose own deadline also abandons its work.
+            let admission = Arc::new(tokio::sync::Semaphore::new(1));
+            let _ = crate::query_api::admitted_blocking(admission, move || {
                 let _ = started.send(());
                 let _ = wait.recv();
-            });
-            let _ = blocking.await;
+                Ok(())
+            })
+            .await;
         }));
         running.await.unwrap();
         task.abort();

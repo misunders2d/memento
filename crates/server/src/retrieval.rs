@@ -2394,7 +2394,7 @@ impl Recall for Retrieval {
         // searched for the words of its bounded form. The full request reads every word.
         let bounded = if timings.is_early() {
             bounded_automatic_query(&self.model, &request.query, "", AUTO_QUERY_TOKENS)
-                .map_err(|_| Error::Unavailable("Native query encoding failed"))?
+                .unwrap_or_else(|_| request.query.clone())
         } else {
             request.query.clone()
         };
