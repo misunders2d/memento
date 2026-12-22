@@ -39,6 +39,10 @@ When session_boundary is true, stop immediately; the host continues in a fresh b
 '''
 
 
+# Fixed words from the adapter; login_rejected needs the owner to sign the processing account in again.
+FAILURE_CAUSES = ('login_rejected', 'usage_limit', 'rate_limited', 'input_too_large', 'provider_unavailable', 'other')
+
+
 def tick(api, config, compaction=None, *, consolidate_now=False):
     if config.get('mode') != 'server':
         raise api.RunnerError('client mode never claims model work; run tick on the server')
@@ -110,6 +114,7 @@ def tick(api, config, compaction=None, *, consolidate_now=False):
         qualified, rotating = False, False
         rotation_ack = False
         terminal_error = False
+        failure_cause = ''
         premature = 0
         turns_without_result = 0
         buffered = {}
@@ -252,6 +257,7 @@ def tick(api, config, compaction=None, *, consolidate_now=False):
                                     return int(bool(failures))
                             elif kind == 'memento_worker_model':
                                 terminal_error = event.get('stop_reason') in ('error','aborted')
+                                failure_cause = event.get('cause') if event.get('cause') in FAILURE_CAUSES else ''
                                 model_calls += 1
                                 turns_without_result += 1
                                 if turns_without_result > 6:
@@ -266,7 +272,8 @@ def tick(api, config, compaction=None, *, consolidate_now=False):
                                 if rotating:
                                     pass  # abort response proves native command handling is idle
                                 elif terminal_error:
-                                    raise api.RunnerError('native worker generation failed')
+                                    raise api.RunnerError('native worker generation failed' + (
+                                        ': ' + failure_cause if failure_cause else ''))
                                 elif premature < 2:
                                     premature += 1
                                     prompt()

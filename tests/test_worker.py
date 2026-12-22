@@ -33,6 +33,10 @@ def native(tmp_path,monkeypatch):
             message=json.loads(line)
             with open(os.environ['WORKER_TEST_TRACE'],'a') as file:file.write(json.dumps(dict(pid=os.getpid(),type=message['type']))+'\\n')
             if message['type']=='prompt':
+                if os.environ.get('FAIL_CAUSE'):
+                    emit(dict(type='memento_worker_model',model='synthetic',usage={},stop_reason='error',cause=os.environ['FAIL_CAUSE']),True)
+                    emit(dict(type='agent_settled',aborted=False))
+                    continue
                 if os.environ.get('BOUNDARY') and not boundary_sent:
                     boundary_sent=True
                     emit(dict(type='memento_worker_state',claimed=[dict(id='checkpoint',owner='lease-c',kind='consolidate')],lease_seconds=.12),True)
@@ -339,3 +343,15 @@ def test_reconciled_boundary_commit_still_rotates_once_without_abandoning_work(n
     assert [row['id'] for row in output if row.get('stage')=='worker_reconciled']==['checkpoint']
     assert output[-1]['stage']=='worker_done' and output[-1]['completed_jobs']==3
     assert not any(path=='/work/release' for path,_ in calls)
+
+
+@pytest.mark.parametrize('cause,reported', [
+    ('login_rejected', 'native worker generation failed: login_rejected'),
+    ('private provider text', 'native worker generation failed'),
+])
+def test_failed_generation_names_only_a_fixed_cause(native, monkeypatch, cause, reported):
+    config, _, _ = native
+    monkeypatch.setenv('FAIL_CAUSE', cause)
+    with pytest.raises(runner.RunnerError) as failure:
+        worker.tick(runner, config, consolidate_now=True)
+    assert str(failure.value) == reported

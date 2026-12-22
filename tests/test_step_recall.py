@@ -284,3 +284,41 @@ console.log(JSON.stringify({journalEntries:ctx.sessionManager.getEntries().lengt
                             capture_output=True, timeout=8)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {'journalEntries': 0}
+
+
+def test_claude_receives_its_late_prompt_result_once_after_a_tool_batch(client, monkeypatch):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .05)
+    gate = threading.Event(); client.gates.append(gate)
+    memories = [dict(id='late', version=1, text='Late prompt memory.')]
+    client.routes['human task'] = gate, {'memories': memories}
+    data = dict(session_id='s', prompt_id='one')
+    batch = dict(data, hook_event_name='PostToolBatch')
+    first = bridge.hook(client.spool, 'claude', dict(data, hook_event_name='UserPromptSubmit', prompt='human task'))
+    assert 'Late prompt memory.' not in first['hookSpecificOutput']['additionalContext']
+    assert bridge.hook(client.spool, 'claude', batch) == {}  # Still searching: never waits.
+    gate.set(); client.children[-1].wait(timeout=2)
+    assert bridge.hook(client.spool, 'claude', dict(batch, prompt_id='older')) == {}
+    assert bridge.hook(client.spool, 'claude', dict(batch, agent_id='child')) == {}
+    output = bridge.hook(client.spool, 'claude', batch)['hookSpecificOutput']
+    assert output['hookEventName'] == 'PostToolBatch' and 'Late prompt memory.' in output['additionalContext']
+    assert bridge.hook(client.spool, 'claude', batch) == {}
+    # A failed step of the same turn does not repeat it, and nor does the next prompt.
+    arguments, query = route(client)
+    client.routes[query][1]['memories'].insert(0, memories[0])
+    bridge.hook(client.spool, 'claude', dict(data, hook_event_name='PostToolUseFailure', tool_name='Bash', tool_input=arguments))
+    client.children[-1].wait(timeout=2)
+    reminder = bridge.hook(client.spool, 'claude', batch)['hookSpecificOutput']['additionalContext']
+    assert 'pipefail' in reminder and 'Late prompt memory.' not in reminder
+
+
+def test_claude_leaves_a_failed_prompt_lookup_to_the_next_prompt(client, monkeypatch):
+    monkeypatch.setattr(bridge, 'RECALL_WAIT', .5)
+    client.routes['human task'] = None, {'memories': []}
+    data = dict(session_id='s', prompt_id='one')
+    bridge.hook(client.spool, 'claude', dict(data, hook_event_name='UserPromptSubmit', prompt='human task'))
+    client.children[-1].wait(timeout=2)
+    state = bridge.recall_state(client.spool, 's')
+    state['ready'] = dict(error='recall_unavailable', query='human task', token=state['latest']['token'], fetched=time.time())
+    bridge.save_recall_state(client.spool, 's', state); client.spool.commit()
+    assert bridge.hook(client.spool, 'claude', dict(data, hook_event_name='PostToolBatch')) == {}
+    assert bridge.recall_state(client.spool, 's')['ready']['error']

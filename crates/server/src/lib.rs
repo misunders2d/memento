@@ -13,6 +13,7 @@ mod memory_log;
 mod name_index;
 pub mod operational_status;
 mod period;
+mod processing_watch;
 mod query_api;
 mod query_rows;
 pub mod recall_timings;
@@ -209,6 +210,7 @@ pub struct AppState {
     viewer_admission: Arc<tokio::sync::Semaphore>,
     explicit_recall: Arc<tokio::sync::Semaphore>,
     recall_repairs: Arc<std::sync::Mutex<std::collections::HashSet<Vec<String>>>>,
+    processing_watch: Arc<processing_watch::Watch>,
 }
 impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
@@ -227,7 +229,22 @@ impl AppState {
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            processing_watch: Arc::default(),
         })
+    }
+    /// Tells the stall watch which kind of work was finished. The commit already succeeded,
+    /// so a failed lookup only leaves the watch waiting for the next unit.
+    fn unit_finished(&self, id: &str) {
+        use rusqlite::OptionalExtension;
+        let kind = self.store.read(|tx| {
+            Ok(tx
+                .sql()
+                .query_row("SELECT kind FROM jobs WHERE id=?", [id], |row| row.get::<_, String>(0))
+                .optional()?)
+        });
+        if let Ok(Some(kind)) = kind {
+            self.processing_watch.finished(&kind);
+        }
     }
     /// Hydrate cold opaque runs outside the SQL snapshot and retain leases while
     /// the local-only raw decoder verifies the exact immutable bytes.
@@ -816,8 +833,34 @@ command!(supersede, dto::Supersede, graph, supersede);
 command!(reconcile, dto::Reconcile, graph, reconcile);
 command!(loop_command, dto::Loop, graph, loop_command);
 command!(usage, dto::Citation, graph, cite);
-command!(claim, processing::Claim, processing, claim);
-command!(pool, processing::Pool, processing, pool);
+async fn claim(
+    State(state): State<AppState>,
+    request: Request,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let command: processing::Claim = json_body(request).await?;
+    Ok(Json(
+        blocking(move || {
+            let result = state.processing.claim(command)?;
+            state.processing_watch.claimed(&result, Instant::now());
+            Ok(result)
+        })
+        .await?,
+    ))
+}
+async fn pool(
+    State(state): State<AppState>,
+    request: Request,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let command: processing::Pool = json_body(request).await?;
+    Ok(Json(
+        blocking(move || {
+            let result = state.processing.pool(command)?;
+            state.processing_watch.polled(&result, Instant::now());
+            Ok(result)
+        })
+        .await?,
+    ))
+}
 async fn work(
     State(state): State<AppState>,
     request: Request,
@@ -829,7 +872,16 @@ async fn work(
             let started = Instant::now();
             memento_domain::work_timing::take();
             memento_domain::work_timing::take_counts();
+            let unit = match action.as_str() {
+                "submit" => command.command["complete"]["id"].as_str(),
+                "complete" => command.command["id"].as_str(),
+                _ => None,
+            }
+            .map(str::to_owned);
             let result = state.processing.work(command);
+            if let (true, Some(unit)) = (result.is_ok(), unit) {
+                state.unit_finished(&unit);
+            }
             // One stderr line per request: action, stage microseconds and cheap counts only.
             let stages: serde_json::Map<String, Value> = memento_domain::work_timing::take()
                 .into_iter()
@@ -859,7 +911,21 @@ async fn work(
 }
 command!(compact, processing::Compaction, processing, compact);
 command!(renew, processing::Lease, processing, renew);
-command!(complete, processing::Complete, processing, complete);
+async fn complete(
+    State(state): State<AppState>,
+    request: Request,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let command: processing::Complete = json_body(request).await?;
+    Ok(Json(
+        blocking(move || {
+            let unit = command.id.clone();
+            let result = state.processing.complete(command)?;
+            state.unit_finished(&unit);
+            Ok(result)
+        })
+        .await?,
+    ))
+}
 command!(release, processing::Release, processing, release);
 command!(maintenance, processing::Maintenance, processing, maintain);
 async fn history(
@@ -905,6 +971,7 @@ async fn recall(
     let Query(query) = query.map_err(|_| ApiError(Error::Validation("Invalid recall query")))?;
     let revision = state.assets.revision.clone();
     let started = Instant::now();
+    let stalled = state.processing_watch.stalled_hours(started);
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
     let admission = (!query.automatic).then(|| state.explicit_recall.clone());
     let memories = recall_blocking(admission, deadline, move || {
@@ -953,6 +1020,10 @@ async fn recall(
     .await?;
     let (memories, timings, partial, coverage, early) = memories;
     let mut body = json!({"client_revision":revision,"memories":memories.map_err(ApiError)?});
+    // Additive: processing stopped finishing work; clients tell the owner.
+    if let Some(hours) = stalled {
+        body["processing_stalled_hours"] = json!(hours);
+    }
     // Additive: a knowingly partial result says so; clients must not present it as complete.
     if let Some((status, class)) = partial {
         body["recall_status"] = json!(status);

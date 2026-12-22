@@ -88,7 +88,8 @@ export default function worker(pi: any) {
       const numeric: any = {};
       for (const key of ["input","output","cacheRead","cacheWrite","totalTokens"])
         if (typeof usage?.[key] === "number") numeric[key] = usage[key];
-      emit({ type: "memento_worker_model", model, usage: numeric, stop_reason: event.message.stopReason });
+      emit({ type: "memento_worker_model", model, usage: numeric, stop_reason: event.message.stopReason,
+        ...(event.message.stopReason === "error" ? { cause: failureCause(event.message.errorMessage) } : {}) });
     }
   });
   pi.on("tool_call", (event: any) => {
@@ -235,4 +236,15 @@ export default function worker(pi: any) {
         }) };
       })] };
   });
+}
+
+// Fixed words only: provider error text can quote evidence and never reaches the journal.
+export function failureCause(message: unknown) {
+  const text = typeof message === "string" ? message.toLowerCase() : "";
+  if (/\b401\b|unauthori[sz]ed|authenticat|token.{0,40}(expired|invalid|revoked)|invalid.{0,20}(api key|token)|log ?in/.test(text)) return "login_rejected";
+  if (/usage.?limit|quota|insufficient|billing|credit/.test(text)) return "usage_limit";
+  if (/\b429\b|rate.?limit|too many requests/.test(text)) return "rate_limited";
+  if (/context.{0,20}(length|window)|too (long|large)/.test(text)) return "input_too_large";
+  if (/\b5\d\d\b|overloaded|unavailable|timed? ?out|network|fetch failed|connection/.test(text)) return "provider_unavailable";
+  return "other";
 }

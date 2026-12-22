@@ -38,6 +38,13 @@ import { load } from "./loader.mjs";
 await (await load(process.argv[2]))();
 '''
 
+CAUSES_RUN = r'''
+import "./loader.mjs";
+import { pathToFileURL } from "node:url";
+const { failureCause } = await import(pathToFileURL(process.argv[2]).href);
+console.log(JSON.stringify(JSON.parse(process.env.CAUSE_TEXTS).map(failureCause)));
+'''
+
 SCENARIOS = r'''
 import { load } from "./loader.mjs";
 const worker = await load(process.argv[2]);
@@ -474,3 +481,18 @@ def test_work_tool_is_registered_for_sequential_execution(observed):
     # Pi runs one assistant message's sibling calls of a sequential tool one after another
     # (tool_call, execute, tool_result each), so they cannot interleave on the shared state.
     assert observed['definition'] == {'executionMode': 'sequential'}
+
+
+def test_provider_errors_reduce_to_fixed_causes(tmp_path, monkeypatch):
+    texts = {
+        'Your authentication token has expired. Please try refreshing it.': 'login_rejected',
+        'You have hit your ChatGPT usage limit (plus plan). Try again in ~40 min.': 'usage_limit',
+        '429 Too Many Requests': 'rate_limited',
+        'Your input exceeds the context window of this model.': 'input_too_large',
+        '503 Service Unavailable': 'provider_unavailable',
+        'private evidence': 'other',
+    }
+    monkeypatch.setenv('CAUSE_TEXTS', json.dumps([*texts, None]))
+    result = node(tmp_path, CAUSES_RUN, ADAPTER)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [*texts.values(), 'other']
