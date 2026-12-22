@@ -49,8 +49,6 @@ struct PassInputs<'a, 't, 's> {
     tx: &'a ReadTxn<'t>,
     db: &'a rusqlite::Connection,
     request: &'a RecallRequest,
-    // The text keyword search reads: the message, or its bounded form on the early pass.
-    keywords: &'a str,
     scope: Option<&'a str>,
     period: &'a Option<(Period, Eligible)>,
     limit: usize,
@@ -428,7 +426,6 @@ impl Retrieval {
         &self,
         request: &RecallRequest,
         deadline: Instant,
-        early_deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<([f32; 768], String)> {
         let text = effective_query(request);
@@ -446,32 +443,7 @@ impl Retrieval {
             Some(Ok((vector, candidate.to_owned())))
         };
         // A busy foreground lane is waited for only until the request deadline.
-        let vector = if request.automatic && request.early {
-            // Names-first early pass: a prompt longer than the bounded query is encoded
-            // bounded (names still read the whole prompt, keyword search its bounded form); the semantic
-            // route on the full prompt stays pending for the client's own later request.
-            // A prompt that already fits is today's request, complete as usual.
-            match bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS) {
-                Ok(bounded) if bounded != text => {
-                    timings.early();
-                    if let Some(hit) = try_cached(&bounded, early_deadline) {
-                        return hit;
-                    }
-                    self.model
-                        .encode_query_until(&bounded, Some(early_deadline), &mut timing)
-                        .map(|vector| (vector, bounded))
-                }
-                Ok(_) => {
-                    if let Some(hit) = try_cached(&text, deadline) {
-                        return hit;
-                    }
-                    self.model
-                        .encode_query_until(&text, Some(deadline), &mut timing)
-                        .map(|vector| (vector, text))
-                }
-                Err(error) => Err(error),
-            }
-        } else if request.automatic {
+        let vector = if request.automatic && !request.early {
             if let Some(hit) = try_cached(&text, deadline) {
                 return hit;
             }
@@ -505,13 +477,12 @@ impl Retrieval {
         }
     }
     /// `query` is the text the vector encodes; the passage scorer reads the same text.
-    /// `keywords` is the text keyword search reads; names always read the whole message.
-    pub fn recall_vector(
+    fn recall_vector(
         &self,
         request: &RecallRequest,
         query: &str,
-        keywords: &str,
         vector: &[f32; 768],
+        keywords: Option<KeywordRows>,
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
@@ -528,7 +499,7 @@ impl Retrieval {
                 run()
             }
         };
-        Self::passes_with(&self.projection, request, keywords, vector, deadline, &score, timings)
+        Self::passes_with(&self.projection, request, vector, keywords, deadline, &score, timings)
     }
     #[cfg(test)]
     fn passes(
@@ -539,17 +510,19 @@ impl Retrieval {
         scorer: &TextScore<'_>,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
-        Self::passes_with(projection, request, &request.query, vector, deadline, scorer, timings)
+        Self::passes_with(projection, request, vector, None, deadline, scorer, timings)
     }
     fn passes_with(
         projection: &Projection,
         request: &RecallRequest,
-        keywords: &str,
         vector: &[f32; 768],
+        keywords: Option<KeywordRows>,
         deadline: Instant,
         scorer: &TextScore<'_>,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
+        // Read ahead for the first cut only; an archive cut reads its own.
+        let keywords = std::cell::Cell::new(keywords);
         // Every scorer call on either cut and the passages sent with it. A call past its
         // deadline (expired already, or while waiting for the scorer) returns before
         // inference but is still counted.
@@ -606,8 +579,8 @@ impl Retrieval {
                         hot,
                         |n, pool| cold.search(vector, n, "episode", pool, None, None),
                         request,
-                        keywords,
                         vector,
+                        keywords.take(),
                         archive,
                         deadline,
                         Some(&score),
@@ -763,8 +736,8 @@ impl Retrieval {
             hot,
             |n, pool| view.search(Tier::Cold, vector, n, "episode", pool, None, None),
             request,
-            &request.query,
             vector,
+            None,
             archive,
             deadline,
             score,
@@ -776,8 +749,8 @@ impl Retrieval {
         hot: HotPreview,
         cold_search: impl FnOnce(usize, Pool) -> Result<Vec<SearchHit>>,
         request: &RecallRequest,
-        keywords: &str,
         vector: &[f32; 768],
+        keywords: Option<KeywordRows>,
         archive: bool,
         deadline: Instant,
         score: Option<&TextScore<'_>>,
@@ -828,7 +801,6 @@ impl Retrieval {
             tx,
             db,
             request,
-            keywords,
             scope,
             period: &period,
             limit,
@@ -848,6 +820,7 @@ impl Retrieval {
         let lexical = Self::lexical_discovery(
             &inputs,
             allowed,
+            keywords,
             &curated_map,
             &mut matches,
             &mut keyword_targets,
@@ -983,8 +956,8 @@ impl Retrieval {
             None => 0,
         };
         // A Hot result the archive cut replaces gets no additions (they would only spend the
-        // archive cut's time). Nor does the early pass: the full request that follows makes them.
-        if additive_enabled() && !timings.is_early() && !(need_archive && !archive) {
+        // archive cut's time).
+        if additive_enabled() && !(need_archive && !archive) {
             Self::additive(&inputs, allowed, &mut emit, &found, &or_only, cached_or.as_deref(), reserve);
             timings.lap(Stage::Additive, clock);
             timings.absorb_notes(false);
@@ -1131,8 +1104,8 @@ impl Retrieval {
         skip: &HashSet<String>,
         cached_or: Option<&[(String, String, i64)]>,
     ) -> Result<BTreeMap<String, Value>> {
-        let PassInputs { tx, keywords, scope, limit, vector, deadline, timings, .. } = *inputs;
-        let query = literal(keywords, true);
+        let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
+        let query = literal(&request.query, true);
         let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip, cached_or);
         timings.add(Stage::KeywordSql, take_keyword_sql());
         let (rows, capped) = found?;
@@ -1223,6 +1196,7 @@ impl Retrieval {
     fn lexical_discovery(
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
+        keywords: Option<KeywordRows>,
         curated_map: &HashMap<(String, String, i64), SearchHit>,
         matches: &mut BTreeMap<String, Value>,
         keyword_targets: &mut HashSet<String>,
@@ -1235,31 +1209,15 @@ impl Retrieval {
         let PassInputs {
             tx,
             request,
-            scope,
             limit,
             vector,
             ..
         } = *inputs;
         let k = (limit * 4).min(100);
-        let and_query = literal(inputs.keywords, false);
-        let or_query = literal(inputs.keywords, true);
-        let same_query = and_query == or_query;
-        // For automatic recall with additive enabled, fetch up to AUTOMATIC_LEXICAL_SCAN (100)
-        // once so J3's `discover_beyond` reuses the exact same OR FTS scan without re-running it.
-        let additive = request.automatic && additive_enabled() && !inputs.timings.is_early();
-        let or_limit = if additive {
-            AUTOMATIC_LEXICAL_SCAN.max(k)
-        } else {
-            k
+        let KeywordRows { or_rows, and_rows, .. } = match keywords {
+            Some(rows) => rows,
+            None => KeywordRows::read(tx, request, limit, allowed, inputs.deadline)?,
         };
-        let or_rows = keyword_rows(
-            tx,
-            &or_query,
-            or_limit,
-            scope,
-            allowed,
-            request.automatic.then_some(inputs.deadline),
-        )?;
         let first_k = |rows: &[(String, String, i64)]| -> Vec<(String, String, i64)> {
             let mut counts = HashMap::<&str, usize>::new();
             rows.iter()
@@ -1271,31 +1229,19 @@ impl Retrieval {
                 .cloned()
                 .collect()
         };
-        let or_window = if or_limit > k {
-            first_k(&or_rows)
-        } else {
-            or_rows.clone()
-        };
+        let or_window = first_k(&or_rows);
+        // One word: the all-word and any-word searches are the same.
+        let and_rows = and_rows.unwrap_or_else(|| or_window.clone());
         if !request.automatic {
             // Existing all-term literal admission stays unchanged. Semantic-only OR discovery
             // below requires native cosine admission; a shared name token is not an identity anchor.
-            let and_rows = if same_query {
-                or_window.clone()
-            } else {
-                keyword_ids(tx, &and_query, k, scope, allowed)?
-            };
-            Self::keywords_from_rows(tx, and_rows, matches, keyword_targets)?;
+            Self::keywords_from_rows(tx, and_rows.clone(), matches, keyword_targets)?;
         }
         // Public hybrid scores combine literal and OR discovery provenance.
         // Preserve that wire shape, but only actual all-term FTS admission is
         // exempt from passage scoring. Automatic lookup records provenance only.
         let mut and_targets = keyword_targets.clone();
         if request.automatic {
-            let and_rows = if same_query {
-                or_window.clone()
-            } else {
-                keyword_ids(tx, &and_query, k, scope, allowed)?
-            };
             for (kind, target, version) in and_rows {
                 let hit = SearchHit {
                     seq: 0,
@@ -1333,7 +1279,7 @@ impl Retrieval {
                 }
             }
         }
-        let cached_or = additive.then_some(or_rows);
+        let cached_or = (request.automatic && additive_enabled()).then_some(or_rows);
         Ok((and_targets, or_only, discoveries, cached_or))
     }
     // Hydrates each hit and admits it into `matches` by its floor or keyword provenance.
@@ -2365,6 +2311,16 @@ impl Retrieval {
         }
     }
 }
+impl Retrieval {
+    /// A prompt longer than the bounded query cannot be searched inside the client's
+    /// three-second wait (2026-12: 5 of 167 such early searches delivered anything, the
+    /// others only delayed the full request by three seconds). Its early pass is the name
+    /// lookup alone; the full request that follows does the search.
+    fn too_long_for_early(&self, request: &RecallRequest) -> bool {
+        bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS)
+            .is_ok_and(|bounded| bounded != effective_query(request))
+    }
+}
 impl Recall for Retrieval {
     fn recall(&self, request: &RecallRequest, deadline: Instant) -> Result<Vec<Value>> {
         self.recall_timed(request, deadline, &RecallTimings::default())
@@ -2375,30 +2331,41 @@ impl Recall for Retrieval {
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
-        let at = Instant::now();
-        // The early pass is useful only inside the client's three-second wait.
-        let early_deadline = deadline.min(at + EARLY_DEADLINE);
-        if let Some(rows) = Self::early_names(&self.store, request, early_deadline, timings)? {
+        if let Some(rows) = Self::early_names(&self.store, request, deadline, timings)? {
             return Ok(rows);
         }
         if let Some(rows) = Self::explicit_names(&self.projection, request, deadline, timings)? {
             return Ok(rows);
         }
-        let at = Instant::now();
-        let encoded = self.encode(request, deadline, early_deadline, timings);
-        timings.lap(Stage::Embedding, at);
+        if request.automatic && request.early && self.too_long_for_early(request) {
+            timings.early();
+            return Ok(Vec::new());
+        }
+        let ahead = request.automatic
+            && request.since.is_none()
+            && request.source.is_none()
+            && Period::of(request)?.is_none();
+        let (encoded, keywords) = std::thread::scope(|scope| {
+            let keywords = ahead
+                .then(|| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, || KeywordRows::ahead(&self.store, request, deadline))
+                        .ok()
+                })
+                .flatten();
+            let at = Instant::now();
+            let encoded = self.encode(request, deadline, timings);
+            let at = timings.lap(Stage::Embedding, at);
+            let keywords = keywords.and_then(|search| search.join().ok().flatten());
+            timings.lap(Stage::Lexical, at);
+            (encoded, keywords)
+        });
+        if let Some(rows) = &keywords {
+            timings.add(Stage::KeywordSql, rows.took);
+        }
         let (vector, query) = encoded?;
-        let deadline = if timings.is_early() { early_deadline } else { deadline };
         check(deadline)?;
-        // The early pass has seconds, and an FTS query costs time per word: a long message is
-        // searched for the words of its bounded form. The full request reads every word.
-        let bounded = if timings.is_early() {
-            bounded_automatic_query(&self.model, &request.query, "", AUTO_QUERY_TOKENS)
-                .unwrap_or_else(|_| request.query.clone())
-        } else {
-            request.query.clone()
-        };
-        self.recall_vector(request, &query, &bounded, &vector, deadline, timings)
+        self.recall_vector(request, &query, &vector, keywords, deadline, timings)
     }
     fn ready(&self) -> bool {
         self.projection.ready(Tier::Hot)
@@ -2550,8 +2517,6 @@ fn follows_up(query: &str, context: &str) -> bool {
 }
 /// J1: EmbeddingGemma tokens of the bounded fallback query (task prefix excluded).
 const AUTO_QUERY_TOKENS: usize = 96;
-/// Deadline of a names-first early pass that encoded the bounded query.
-const EARLY_DEADLINE: Duration = Duration::from_secs(3);
 /// Exact names have their own small budget so a miss leaves time for ranking.
 const EARLY_NAMES_DEADLINE: Duration = Duration::from_millis(750);
 /// The most time the full request gives the first-name probe, and half of what is left of its
@@ -2851,6 +2816,52 @@ thread_local! {
 }
 fn take_keyword_sql() -> Duration {
     KEYWORD_SQL.with(|t| t.replace(Duration::ZERO))
+}
+/// The keyword search of one request, read inside its cut or ahead of it.
+struct KeywordRows {
+    /// Any-word rows by bm25; past the first `k` per kind they only feed the additive phase.
+    or_rows: Vec<(String, String, i64)>,
+    /// All-word rows, `None` when that is the same search.
+    and_rows: Option<Vec<(String, String, i64)>>,
+    took: Duration,
+}
+impl KeywordRows {
+    fn read(
+        tx: &ReadTxn<'_>,
+        request: &RecallRequest,
+        limit: usize,
+        allowed: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let scope = request.scope.as_deref();
+        let k = (limit * 4).min(100);
+        let and_query = literal(&request.query, false);
+        let or_query = literal(&request.query, true);
+        // For automatic recall with additive enabled, fetch up to AUTOMATIC_LEXICAL_SCAN (100)
+        // once so J3's `discover_beyond` reuses the exact same OR FTS scan without re-running it.
+        let or_limit = if request.automatic && additive_enabled() {
+            AUTOMATIC_LEXICAL_SCAN.max(k)
+        } else {
+            k
+        };
+        let until = request.automatic.then_some(deadline);
+        let or_rows = keyword_rows(tx, &or_query, or_limit, scope, allowed, until)?;
+        let and_rows = (and_query != or_query)
+            .then(|| keyword_ids(tx, &and_query, k, scope, allowed))
+            .transpose()?;
+        Ok(Self { or_rows, and_rows, took: Duration::ZERO })
+    }
+    /// Reads ahead in its own snapshot while the query is encoded, for the plain automatic
+    /// request. The rows are only names of what to look at: the cut reads each one's current
+    /// version, visibility and decisions live, so a row changed in between is dropped there.
+    /// `None` leaves the search to the cut.
+    fn ahead(store: &Store, request: &RecallRequest, deadline: Instant) -> Option<Self> {
+        let limit = request.limit.min(6);
+        take_keyword_sql();
+        let rows = store.read_until(deadline, |tx| Self::read(tx, request, limit, None, deadline));
+        let took = take_keyword_sql();
+        rows.ok().map(|rows| Self { took, ..rows })
+    }
 }
 fn keyword_rows(
     tx: &ReadTxn<'_>,

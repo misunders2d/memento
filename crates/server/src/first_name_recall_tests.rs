@@ -391,7 +391,7 @@ impl crate::Recall for FirstTurnRecall {
     }
     fn recall_timed(&self, request: &RecallRequest, deadline: Instant, timings: &RecallTimings) -> Result<Vec<Value>> {
         // `Retrieval::recall_timed` without the encoder: names first, then the ranking path.
-        if let Some(rows) = Retrieval::early_names(&self.0, request, deadline.min(Instant::now() + EARLY_DEADLINE), timings)? {
+        if let Some(rows) = Retrieval::early_names(&self.0, request, deadline, timings)? {
             return Ok(rows);
         }
         TimedRecall(self.1.clone()).recall_timed(request, deadline, timings)

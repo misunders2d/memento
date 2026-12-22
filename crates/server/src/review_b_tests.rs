@@ -215,27 +215,43 @@ fn common_word_cache_follows_every_change_the_verdict_reads() {
     assert!(!verdict(&f, "linked capture"));
 }
 
-// The early pass of a long message: keyword search reads the bounded text it is given, names
-// read the whole message, and the additive phase is left to the full request that follows.
+// Keyword rows read ahead of the cut, while the query is encoded, change nothing: the same
+// rows come back, and what was forgotten or replaced in between is dropped by the live reads.
 #[test]
-fn early_pass_searches_bounded_keywords_and_leaves_additions_to_the_full_request() {
+fn keywords_read_ahead_match_the_cut_and_never_deliver_a_row_changed_since() {
     let mut f = Fixture::new();
-    let person = f.add("Orla Venn", "person", "2020-01-01T00:00:00Z", 0.5, 0.1, "personal");
-    f.add("The kiln rota changes on Monday", "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.9, "personal");
+    f.add("Orla Venn", "person", "2020-01-01T00:00:00Z", 0.5, 0.1, "personal");
+    let ids: Vec<String> = (0..12)
+        .map(|i| f.add(&format!("The kiln rota changes on day {i}"), "knowledge", "2020-01-01T00:00:00Z", 0.5, 0.3 + 0.05 * i as f32, "personal"))
+        .collect();
     gf_rebuild(&f, true);
-    let request = fp_automatic("Orla Venn asked who changes the kiln rota", 6);
     let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
-    let run = |keywords: &str, early: bool| {
+    let run = |request: &RecallRequest, keywords: Option<KeywordRows>| {
         let timings = RecallTimings::default();
-        if early {
-            timings.early();
-        }
-        let rows = Retrieval::passes_with(&f.projection, &request, keywords, &fp_vector(), Instant::now() + 5 * SECOND, &score, &timings).unwrap();
-        (rows, timings.json(&request, Duration::ZERO))
+        let mut rows = Retrieval::passes_with(&f.projection, request, &fp_vector(), keywords, Instant::now() + 5 * SECOND, &score, &timings).unwrap();
+        // Follows the clock, not the search.
+        rows.iter_mut().for_each(|row| row["decay"] = Value::Null);
+        rows
     };
-    let (rows, narrow) = run("asked", true);
-    assert!(rows.iter().any(|r| r["id"] == person.as_str()), "{rows:?}");
-    assert_eq!((&narrow["counts"]["discovered"], &narrow["stages_us"]["additive"]), (&json!(0), &json!(0)), "{narrow}");
-    let (_, full) = run(&request.query, false);
-    assert!(full["stages_us"]["additive"].as_u64().unwrap() > 0, "{full}");
+    let ahead = |request: &RecallRequest| KeywordRows::ahead(&f.store, request, Instant::now() + 5 * SECOND).unwrap();
+    for query in ["Orla Venn asked who changes the kiln rota", "kiln"] {
+        let request = fp_automatic(query, 6);
+        let rows = ahead(&request);
+        assert!(!rows.or_rows.is_empty(), "{query}");
+        assert_eq!(run(&request, Some(rows)), run(&request, None), "{query}");
+    }
+    let request = fp_automatic("Orla Venn asked who changes the kiln rota", 6);
+    let before = ahead(&request);
+    let shown = run(&request, None);
+    let gone = ids.iter().find(|id| shown.iter().any(|r| r["id"] == id.as_str())).unwrap();
+    assert!(before.or_rows.iter().any(|(_, id, _)| id == gone));
+    f.store.write(|tx| {
+        let commit: String = tx.sql().query_row("SELECT id FROM graph_commits LIMIT 1", [], |r| r.get(0))?;
+        tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,?,'node')", params![gone, commit])?;
+        Ok(())
+    }).unwrap();
+    let after = run(&request, Some(before));
+    assert!(!after.is_empty() && after.iter().all(|r| r["id"] != gone.as_str()), "{after:?}");
+    // An expired read ahead leaves the search to the cut.
+    assert!(KeywordRows::ahead(&f.store, &request, Instant::now()).is_none());
 }
