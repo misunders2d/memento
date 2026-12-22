@@ -295,7 +295,8 @@ impl Store {
         // a healthy reopen leaves schema_version and authority untouched.
         let status_indexes_ready: bool = db.query_row(
             "SELECT count(*) FILTER (WHERE name IN ('vector_blobs_status_current_v1', \
-             'episodes_status_indexable_v2','episodes_status_raw_v1','node_versions_recall_population_v2'))=4 \
+             'episodes_status_indexable_v2','episodes_status_raw_v1','node_versions_recall_population_v2', \
+             'jobs_status_v1'))=5 \
              AND count(*) FILTER (WHERE name='node_versions_recall_population_v1')=0 \
              FROM sqlite_schema WHERE type='index'",
             [],

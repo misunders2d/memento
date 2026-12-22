@@ -5,6 +5,7 @@ pub mod bootstrap;
 mod connect_guide;
 mod drive_api;
 mod index_counts;
+mod status_counts;
 pub mod indexing;
 mod legacy_text;
 pub mod mcp;
@@ -206,6 +207,7 @@ pub struct AppState {
     pub services: Option<Arc<runtime::Services>>,
     status_admission: Arc<tokio::sync::Semaphore>,
     index_counts: Arc<index_counts::IndexCounts>,
+    status_counts: Arc<status_counts::StatusCounts>,
     /// Viewer reads share two blocking workers so browsing cannot crowd out recall.
     viewer_admission: Arc<tokio::sync::Semaphore>,
     explicit_recall: Arc<tokio::sync::Semaphore>,
@@ -227,6 +229,7 @@ impl AppState {
             services: None,
             status_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             index_counts: Arc::new(index_counts::IndexCounts::default()),
+            status_counts: Arc::new(status_counts::StatusCounts::default()),
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

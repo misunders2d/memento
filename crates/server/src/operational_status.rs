@@ -98,6 +98,9 @@ const CAPTURED_MEDIA: &str = "SELECT cm.state,j.state AS job_state,count(*) AS c
     jobs j ON j.id=cm.job_id WHERE (?1 IS NULL OR EXISTS(SELECT 1 FROM captured_media_refs r \
     CROSS JOIN episodes e WHERE r.sha256=cm.sha256 AND e.id=r.episode_id AND e.source=?1)) \
     GROUP BY cm.state,j.state";
+// `state IS NOT ''` holds for every job; it selects `jobs_status_v1`.
+const JOB_COUNTS: &str = "SELECT state,error,count(*) AS count FROM jobs WHERE kind=?1 AND state IS NOT '' \
+    GROUP BY state,error";
 fn jobs(db: &Connection, kind: &str, source: Option<&str>) -> Result<Value> {
     let origin = match kind {
         "extract" => "json_extract(j.payload,'$.source')=?2",
@@ -108,14 +111,18 @@ fn jobs(db: &Connection, kind: &str, source: Option<&str>) -> Result<Value> {
         }
         _ => return Err(Error::Validation("Invalid status work kind")),
     };
-    let records = rows(
-        db,
-        &format!(
-            "SELECT state,error,count(*) AS count FROM jobs j WHERE kind=?1 AND (?2 IS NULL OR {origin}) \
-        GROUP BY state,error"
-        ),
-        params![kind, source],
-    )?;
+    // Without a source, `jobs_status_v1` answers alone; naming the payload column at all
+    // would read every job's row.
+    let records = match source {
+        Some(source) => rows(
+            db,
+            &format!(
+                "SELECT state,error,count(*) AS count FROM jobs j WHERE kind=?1 AND {origin} GROUP BY state,error"
+            ),
+            params![kind, source],
+        )?,
+        None => rows(db, JOB_COUNTS, [kind])?,
+    };
     let mut result = json!({
         "available":true,
         "pending_jobs":0,
@@ -264,14 +271,22 @@ pub fn operational_status_timed(
     page: &ProgressPage,
     stages: &mut Vec<(&'static str, u128)>,
 ) -> Result<Value> {
+    let counts = stored_counts(db, source, now, stages)?;
+    live_status(db, source, runtime, page, Some(counts), stages)
+}
+/// The counts that read every stored row of their kind: minutes on a large store.
+/// `/status` takes them from `status_counts`; `live_status` adds the rest.
+pub fn stored_counts(
+    db: &Connection,
+    source: Option<&str>,
+    now: f64,
+    stages: &mut Vec<(&'static str, u128)>,
+) -> Result<Value> {
     let mut last = Instant::now();
     let mut lap = |name: &'static str| {
         stages.push((name, last.elapsed().as_micros()));
         last = Instant::now();
     };
-    if !runtime.indexing.is_object() || !runtime.indexing["available"].is_boolean() {
-        return Err(Error::Unavailable("Live indexing status is unavailable"));
-    }
     let source_where = if source.is_some() {
         " WHERE source=?1"
     } else {
@@ -335,8 +350,51 @@ pub fn operational_status_timed(
         "verified_remote":{"objects":objects["remote_objects"],"bytes":objects["remote_bytes"]}
     });
     lap("raw_frames_and_artifacts");
-    let mut extraction = jobs(db, "extract", source)?;
+    let extraction = jobs(db, "extract", source)?;
     lap("extraction_jobs");
+    let mut consolidation = jobs(db, "consolidate", source)?;
+    lap("consolidation_jobs");
+    consolidation
+        .as_object_mut()
+        .unwrap()
+        .extend(candidate_counts(db, source, now)?);
+    lap("candidates");
+    let mut media = jobs(db, "media", source)?;
+    lap("media_jobs");
+    media["captured_attachments"] = captured_media_status(db, source)?;
+    lap("captured_media");
+    Ok(json!({
+        "captured":captured,
+        "raw_storage":raw,
+        "artifact_storage":artifacts,
+        "extraction":extraction,
+        "consolidation":consolidation,
+        "media":media
+    }))
+}
+/// Status from the given stored counts plus everything read per request. Without
+/// counts (none completed yet) their fields are absent, never zero.
+pub fn live_status(
+    db: &Connection,
+    source: Option<&str>,
+    runtime: &RuntimeStatus,
+    page: &ProgressPage,
+    counts: Option<Value>,
+    stages: &mut Vec<(&'static str, u128)>,
+) -> Result<Value> {
+    if !runtime.indexing.is_object() || !runtime.indexing["available"].is_boolean() {
+        return Err(Error::Unavailable("Live indexing status is unavailable"));
+    }
+    let mut last = Instant::now();
+    let mut lap = |name: &'static str| {
+        stages.push((name, last.elapsed().as_micros()));
+        last = Instant::now();
+    };
+    let mut status = counts.unwrap_or_else(|| json!({"extraction":{},"consolidation":{}}));
+    status["source"] = json!(source);
+    status["indexing"] = runtime.indexing.clone();
+    status["drive"] = json!(runtime.drive);
+    let extraction = &mut status["extraction"];
     extraction["pending_conversations"] = json!(pending_conversations(db, source)?);
     lap("pending_conversations");
     extraction["parked_conversations"] = json!(parked_conversations(db, source)?);
@@ -377,34 +435,13 @@ pub fn operational_status_timed(
         extraction["progress_next"] = next;
     }
     lap("extraction_progress");
-    let mut consolidation = jobs(db, "consolidate", source)?;
-    lap("consolidation_jobs");
-    consolidation
-        .as_object_mut()
-        .unwrap()
-        .extend(candidate_counts(db, source, now)?);
-    lap("candidates");
-    consolidation["repair_groups"] = repair_groups(db)?;
+    status["consolidation"]["repair_groups"] = repair_groups(db)?;
     lap("repair_groups");
     let mut historical = historical_status(db)?;
-    lap("historical");
     historical["scope"] = json!("global");
-    let mut media = jobs(db, "media", source)?;
-    lap("media_jobs");
-    media["captured_attachments"] = captured_media_status(db, source)?;
-    lap("captured_media");
-    Ok(json!({
-        "source":source,
-        "captured":captured,
-        "raw_storage":raw,
-        "artifact_storage":artifacts,
-        "indexing":runtime.indexing,
-        "extraction":extraction,
-        "consolidation":consolidation,
-        "historical":historical,
-        "media":media,
-        "drive":runtime.drive
-    }))
+    status["historical"] = historical;
+    lap("historical");
+    Ok(status)
 }
 
 /// Pending conversations whose remaining extraction input is counted exactly per request.
@@ -614,8 +651,37 @@ mod plan_tests {
         assert_eq!(rest["progress"][0]["conversation_id"], "c");
         assert_eq!((rest["progress"].as_array().unwrap().len(), rest["progress_next"].clone()), (1, Value::Null));
         assert_eq!(first["pending_conversations"], full["pending_conversations"]);
+        // No completed count yet: live fields answer, counted fields are absent rather than zero.
+        let counting = store
+            .read(|tx| live_status(tx.sql(), None, &runtime, &ProgressPage::default(), None, &mut Vec::new()))
+            .unwrap();
+        assert_eq!(counting["extraction"]["pending_conversations"], full["pending_conversations"]);
+        assert_eq!(counting["extraction"]["progress"], full["progress"]);
+        assert!(counting["extraction"].get("completed_jobs").is_none() && counting.get("captured").is_none());
         let bad = StatusQuery { progress_after_source: Some("x".into()), ..Default::default() };
         assert!(bad.page().is_err());
+    }
+    #[test]
+    fn global_job_counts_read_only_their_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store
+            .read(|tx| {
+                let details = tx
+                    .sql()
+                    .prepare(&format!("EXPLAIN QUERY PLAN {JOB_COUNTS}"))?
+                    .query_map(["extract"], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(details, ["SEARCH jobs USING COVERING INDEX jobs_status_v1 (kind=?)"]);
+                let claim: String = tx.sql().query_row(
+                    "EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE kind='extract' AND state IN ('pending','leased')",
+                    [],
+                    |r| r.get(3),
+                )?;
+                assert!(claim.contains("jobs_ready"), "{claim}");
+                Ok(())
+            })
+            .unwrap();
     }
     // Source-filtered counts must probe each job/file's own rows, never range
     // over every episode of the source once per row.
@@ -625,8 +691,8 @@ mod plan_tests {
         let store = Store::open(dir.path().join("data")).unwrap();
         store
             .read(|tx| {
-                let consolidate = format!("SELECT state,error,count(*) AS count FROM jobs j WHERE kind=?1 AND (?2 IS NULL OR \
-                    {CONSOLIDATE_ORIGIN}) GROUP BY state,error");
+                let consolidate = format!("SELECT state,error,count(*) AS count FROM jobs j WHERE kind=?1 AND \
+                    {CONSOLIDATE_ORIGIN} GROUP BY state,error");
                 for (sql, params) in [(consolidate.as_str(), 2), (CAPTURED_MEDIA, 1)] {
                     let mut plan = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                     let values: Vec<Option<&str>> = vec![Some("consolidate"), Some("source")];

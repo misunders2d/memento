@@ -7,6 +7,9 @@ CREATE INDEX IF NOT EXISTS vector_blobs_status_current_v1 ON vector_blobs(seq,cu
 DROP INDEX IF EXISTS node_versions_recall_population_v1;
 CREATE INDEX IF NOT EXISTS node_versions_recall_population_v2
     ON node_versions(state,id,version,scope) WHERE state IS 'active';
+-- Job counts by kind and state; without it every count reads each job's payload pages.
+-- Only the count uses this always-true predicate, so claims keep their `jobs_ready` plans.
+CREATE INDEX IF NOT EXISTS jobs_status_v1 ON jobs(kind,state,error) WHERE state IS NOT '';
 -- Communicated user/assistant messages, the only raw episodes with vectors.
 -- WHERE text must match indexing.rs `message!` so lookups stay index-only.
 CREATE INDEX IF NOT EXISTS episodes_status_indexable_v2 ON episodes(id)

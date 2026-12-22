@@ -183,6 +183,10 @@ pub async fn status(
 ) -> std::result::Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError(Error::Validation("Invalid status query")))?;
     let page = query.page()?;
+    let counts = state
+        .status_counts
+        .get(&state.store, query.source.clone(), crate::status_counts::WAIT)
+        .await?;
     Ok(protect(
         Json(
             admitted_blocking(state.status_admission.clone(), move || {
@@ -222,30 +226,26 @@ pub async fn status(
                     );
                 }
                 stages.push(("indexing", indexing_started.elapsed().as_micros()));
-                let result = state.store.read(|tx| {
-                    operational_status::operational_status_timed(
+                let counting = counts.is_none();
+                let mut result = state.store.read(|tx| {
+                    operational_status::live_status(
                         tx.sql(),
                         query.source.as_deref(),
                         &runtime,
-                        memento_domain::jobs::timestamp(),
                         &page,
+                        counts,
                         &mut stages,
                     )
                 });
-                // One stderr line per request: section names and microseconds only.
-                let stages_us: serde_json::Map<String, Value> = stages
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), json!(v as u64)))
-                    .collect();
-                eprintln!(
-                    "{}",
-                    json!({
-                        "event":"status_timing",
-                        "ok":result.is_ok(),
-                        "source_filtered":query.source.is_some(),
-                        "total_us":started.elapsed().as_micros() as u64,
-                        "stages_us":stages_us
-                    })
+                if let (true, Ok(status)) = (counting, &mut result) {
+                    status["counting"] = json!(true);
+                }
+                crate::status_counts::log(
+                    "status_timing",
+                    result.is_ok(),
+                    query.source.is_some(),
+                    started,
+                    stages,
                 );
                 result
             })

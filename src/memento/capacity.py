@@ -18,7 +18,13 @@ TOKENS = ('input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens')
 
 def snapshot(url):
     with urllib.request.urlopen(url.rstrip('/') + '/status', timeout=120) as response:
-        return {'at': datetime.now(timezone.utc).isoformat(), 'status': json.load(response)}
+        status = json.load(response)
+    if status.get('counting'):
+        raise SystemExit('The service is still counting for the first time since it started; retry in 10 minutes.')
+    # A large store serves its latest background count, so stamp when it was taken.
+    counted = status.get('counted_at')
+    at = datetime.now(timezone.utc) if counted is None else datetime.fromtimestamp(counted, timezone.utc)
+    return {'at': at.isoformat(), 'status': status}
 
 
 def receipts(lines):

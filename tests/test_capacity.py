@@ -44,3 +44,16 @@ def test_growing_backlog_has_no_eta():
     before = dict(at='2026-10-29T15:00:00+00:00', status=status(100, 100, 1, 0, 0, 0, 0))
     after = dict(at='2026-10-29T16:00:00+00:00', status=status(150, 150, 1, 0, 0, 0, 0))
     assert capacity.summarize(before, after)['consolidation']['ready_candidates']['eta_hours'] is None
+
+
+def test_snapshot_is_stamped_with_the_time_of_a_background_count(monkeypatch):
+    import io
+    import pytest
+    served = {}
+    monkeypatch.setattr(capacity.urllib.request, 'urlopen', lambda *_, **__: io.StringIO(json.dumps(served)))
+    served.update(status(1, 1, 1, 1, 1, 1, 1), counted_at=1793286000)
+    assert capacity.snapshot('http://127.0.0.1')['at'] == '2026-10-29T15:00:00+00:00'
+    served.clear()
+    served.update(counting=True)
+    with pytest.raises(SystemExit):
+        capacity.snapshot('http://127.0.0.1')
