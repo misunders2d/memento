@@ -297,7 +297,7 @@ export default async function(api) {
         'XDG_DATA_HOME': str(home / '.local/share'), 'XDG_CACHE_HOME': str(home / '.cache'),
         'PI_CODING_AGENT_DIR': str(home / 'agent'), 'MEMENTO_VALIDATION_OUTPUT': str(output),
         'OPENAI_API_KEY': 'synthetic-never-used', 'OPENAI_BASE_URL': 'http://127.0.0.1:1/v1'}
-    result = subprocess.run([executable, '--mode', 'rpc', '--no-tools', '--no-lsp', '--no-rules',
+    result = subprocess.run([executable, '--mode', 'rpc', '--no-lsp', '--no-rules',
         '--no-title', '--no-extensions', '--no-skills', '--no-session', '--extension', str(observer)],
         input='{"id":"schema-regression","type":"get_state"}\n', text=True,
         capture_output=True, cwd=tmp_path, env=environment, timeout=45)

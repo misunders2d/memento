@@ -639,7 +639,10 @@ impl Projection {
         if scan {
             reconcile_raw_tiers(&projection.store)?;
         }
-        eprintln!(
+        // Never `eprintln!`: it panics on a closed stderr. A lost line is ignored.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "projection_startup load_ms={} raw_scan={} raw_ms={}",
             loaded.as_millis(),
             scan,

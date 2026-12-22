@@ -253,8 +253,8 @@ await handlers.get("session_shutdown")({},ctx);
                             env=environment, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stderr.count('Memento recall incomplete (archive_incomplete)') == 2, result.stderr
-    # recheck2-B #8: reduced coverage (status unchanged) is a warning, not incomplete.
-    assert result.stderr.count('Memento recall coverage reduced (name_index=building).') == 1, result.stderr
+    # Owner decision A3: reduced coverage (status unchanged) is metadata only, never a warning.
+    assert 'coverage reduced' not in result.stderr, result.stderr
     assert 'unavailable' not in result.stderr
 
 @pytest.mark.parametrize('harness', ['pi', 'omp'])
