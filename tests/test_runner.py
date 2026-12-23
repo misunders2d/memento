@@ -628,7 +628,7 @@ def test_drain_retries_same_failed_id_after_healthy_work_passes_retry_interval(m
     assert not active and not pending
 
 
-def test_only_claim_requests_get_the_longer_background_allowance(monkeypatch):
+def test_claims_and_saves_get_the_longer_background_allowance(monkeypatch):
     posts, created, lock = [], [], threading.Lock()
     items = overlap_items()
     claimed = []
@@ -654,11 +654,11 @@ def test_only_claim_requests_get_the_longer_background_allowance(monkeypatch):
     by_path = {}
     for timeout, path in posts:
         by_path.setdefault(path, set()).add(timeout)
-    assert runner.CLAIM_SECONDS == 60 and by_path['/work/claim'] == {60}
-    assert by_path['/work/complete'] == {15}
+    assert runner.CLAIM_SECONDS == 120 and by_path['/work/claim'] == {120}
+    assert runner.SAVE_SECONDS == 120 and by_path['/work/complete'] == {120}
     assert '/work/release' not in by_path
-    # Foreground, claim, one heartbeat per lane (min(15, 60 / (8 * 1 item))) and second-lane clients.
-    assert sorted(created) == [7.5, 7.5, 15, 15, 60]
+    # Saving, claim, one heartbeat per lane (min(15, 60 / (8 * 1 item))) and second-lane clients.
+    assert sorted(created) == [7.5, 7.5, 120, 120, 120]
 
 
 @pytest.mark.parametrize('failure,status,body,diagnostic', [
@@ -714,15 +714,17 @@ def test_failed_claim_reports_safe_cause_without_changing_exit(
                 runner.legacy_tick(runner.load_config(config))
         else:
             assert runner.main(['--config', str(config), 'tick']) == 1
-    # Exactly one claim attempt, with the claim allowance; no retry loop was added.
-    assert opened == [('http://127.0.0.1:1/work/claim', runner.CLAIM_SECONDS)]
+    # Only an unanswered claim is asked again, a bounded number of times.
+    attempts = runner.CLAIM_ATTEMPTS if diagnostic == {'cause': 'timeout'} else 1
+    assert opened == [('http://127.0.0.1:1/work/claim', runner.CLAIM_SECONDS)] * attempts
     captured = capsys.readouterr()
     assert captured.out == ''
     if diagnostic is None:
         assert captured.err == ''
     else:
-        receipt, exit_line = captured.err.splitlines()
-        assert json.loads(receipt) == {'stage': 'claim', 'error': 'service_rejected', **diagnostic}
+        *receipts, exit_line = captured.err.splitlines()
+        assert [json.loads(line) for line in receipts] == [
+            {'stage': 'claim', 'error': 'service_rejected', **diagnostic}] * attempts
         assert exit_line == 'memento-runner: service_rejected'
     assert 'secret' not in captured.out + captured.err
 
@@ -1602,6 +1604,61 @@ def test_claim_failure_or_interrupt_cancels_running_work_and_joins_everything(mo
     if interruption == 'claim_error':
         expected.insert(0, {'stage': 'claim', 'error': 'service_rejected', 'cause': 'unknown'})
     assert receipts == expected
+
+
+def unanswered():
+    error = runner.RunnerError('service_rejected')
+    error.__cause__ = TimeoutError()
+    return error
+
+
+def test_slow_claim_is_asked_again_without_stopping_running_work(monkeypatch, capsys):
+    server = lane_server(monkeypatch, {'extract-1': 'extract', 'consolidate-1': 'consolidate'})
+    original_post, slow, asked_again = server.post, [], threading.Event()
+
+    def post(path, value):
+        if path == '/work/claim' and value.get('kinds') == ['extract']:
+            if len(slow) < runner.CLAIM_ATTEMPTS - 1:
+                slow.append(path)
+                raise unanswered()
+            asked_again.set()
+        return original_post(path, value)
+    server.post = post
+
+    def generate(argv, payload, *, cancelled, **kwargs):
+        if runner.decode(payload)['input']['id'] == 'consolidate-1':
+            assert asked_again.wait(5) and not cancelled()
+        return assistant_events()
+
+    monkeypatch.setattr(runner, 'run_process', generate)
+    assert runner.legacy_tick(OVERLAP_CONFIG) == 0
+    assert sorted(server.completed) == ['consolidate-1', 'extract-1'] and not server.releases
+    assert len(slow) == runner.CLAIM_ATTEMPTS - 1
+    assert capsys.readouterr().err.count('"cause":"timeout"') == len(slow)
+
+
+@pytest.mark.parametrize('state', ['done', 'leased', 'unanswered'])
+def test_unanswered_save_counts_only_when_the_service_kept_it(monkeypatch, capsys, state):
+    server = lane_server(monkeypatch, {'extract-1': 'extract'})
+    original_post, asked = server.post, []
+
+    def post(path, value):
+        if path == '/work/complete':
+            if state == 'done':
+                original_post(path, value)
+            raise unanswered()
+        if path == '/work':
+            asked.append(value)
+            if state == 'unanswered':
+                raise unanswered()
+            return {'state': state}
+        return original_post(path, value)
+    server.post = post
+    monkeypatch.setattr(runner, 'run_process', lambda *a, **k: assistant_events())
+    assert runner.legacy_tick(OVERLAP_CONFIG) == (0 if state == 'done' else 1)
+    assert asked[0] == {'action': 'status', 'command': {'id': 'extract-1'}}
+    assert bool(server.releases) == (state != 'done')
+    assert ('"cause":"timeout"' in capsys.readouterr().err) == (state != 'done')
 
 
 @pytest.mark.parametrize('defect', ['malformed', 'duplicate', 'other_kind', 'running_id', 'excluded_id'])

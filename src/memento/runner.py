@@ -44,9 +44,12 @@ MAX_BODY = 1024 * 1024
 MAX_OUTPUT = 8 * MAX_BODY
 RETRY_SECONDS = 15 * 60
 # A background claim legitimately includes server-side batch preparation, so it
-# may wait longer than the 15-second foreground allowance while staying well
-# inside the 180-second lease. Renewal, completion and release keep their bounds.
-CLAIM_SECONDS = 60
+# may wait longer than the 15-second foreground allowance while staying inside
+# the 180-second lease. Saving a merge also takes longer than 15 seconds on a
+# busy service; the lease heartbeat runs meanwhile. Renewal keeps its own bound.
+CLAIM_SECONDS = 120
+SAVE_SECONDS = 120
+CLAIM_ATTEMPTS = 3
 # The service's frozen model-output validation codes (pipeline_assets/validation-codes.json):
 # the rejections it keeps as previous_rejection feedback for the job's next claim.
 WORK_VALIDATION_CODES = frozenset({
@@ -623,9 +626,10 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
     """
     if config.get('mode') != 'server':
         raise RunnerError('client mode never claims model work; run tick on the server')
-    service = Service(config['url'])
+    service = Service(config['url'], timeout=SAVE_SECONDS)
     claim_service = Service(config['url'], timeout=CLAIM_SECONDS)
     lane_services = {}
+    unanswered_claims = 0
     attempted = {}
     failures = 0
     # Native isolation flags are checked once per tick, lazily by the first lane
@@ -656,7 +660,13 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
                         # The exit stays generic; the journal receipt names the safe cause.
                         with contextlib.suppress(Exception):
                             print(encode(claim_failure_receipt(exc)).decode('utf-8'), file=sys.stderr, flush=True)
-                        raise
+                        # A slow service is asked again: stopping would also discard the
+                        # other lane's running model call. Leases it granted unheard expire.
+                        unanswered_claims += 1
+                        if not timed_out(exc) or unanswered_claims >= CLAIM_ATTEMPTS:
+                            raise
+                        continue
+                    unanswered_claims = 0
                     compaction = None  # Persist the nudge once, not on each drain request.
                     work, seconds = claimed_work(claim, free, exclude)
                     if 'backlog' in claim:
@@ -667,7 +677,8 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
                             drained.add(kind)
                             continue
                         if kind not in lane_services:
-                            lane_services[kind] = service if not lane_services else Service(config['url'])
+                            lane_services[kind] = (service if not lane_services else
+                                                   Service(config['url'], timeout=SAVE_SECONDS))
                         running[kind] = (pool.submit(process_work, config, lane_services[kind], items, seconds,
                                                      command, cancel), [item['id'] for item in items])
                 if not running:
@@ -802,7 +813,7 @@ def process_work(config, service, work, seconds, command, cancel=None):
         # child process, temporary directory, schema flags and service client.
         for index, kind in enumerate(dict.fromkeys(item['kind'] for item in work)):
             items = [item for item in work if item['kind'] == kind]
-            lane_service = service if index == 0 else Service(config['url'])
+            lane_service = service if index == 0 else Service(config['url'], timeout=SAVE_SECONDS)
             lane = threading.Thread(target=process_lane, name='memento-' + kind, daemon=True,
                                     args=(config, lane_service, items, command, leases, cancel, outcomes))
             lane.start()
@@ -826,6 +837,27 @@ def process_work(config, service, work, seconds, command, cancel=None):
     return sum(count for count, _ in outcomes), command
 
 
+def timed_out(exception):
+    """True when the service gave no answer in time; an HTTP error is an answer."""
+    cause = exception.__cause__
+    if isinstance(cause, urllib.error.URLError) and not isinstance(cause, urllib.error.HTTPError):
+        cause = cause.reason
+    return isinstance(cause, TimeoutError)
+
+
+def save_work(service, command):
+    """Complete one job. After a timeout, ask whether the service saved it anyway."""
+    try:
+        service.post('/work/complete', command)
+    except RunnerError as exc:
+        if not timed_out(exc):
+            raise
+        with contextlib.suppress(RunnerError):
+            if service.post('/work', {'action': 'status', 'command': {'id': command['id']}}).get('state') == 'done':
+                return
+        raise
+
+
 def process_lane(config, service, items, command, leases, cancel, outcomes):
     """Sequential same-kind work. Each item's failure, lease loss or release is its own."""
     preset, failures = config['preset'], 0
@@ -847,8 +879,8 @@ def process_lane(config, service, items, command, leases, cancel, outcomes):
                 output, model, usage = parse_result(raw, preset)
                 if leases.is_lost(ident):
                     raise RunnerError('cli_failed')
-                service.post('/work/complete', {'id': ident, 'owner': owner, 'agent': config['agent'],
-                                               'output': output, 'model': model, 'usage': usage})
+                save_work(service, {'id': ident, 'owner': owner, 'agent': config['agent'],
+                                    'output': output, 'model': model, 'usage': usage})
             except (RunnerError, OSError, ValueError) as exc:
                 error = str(exc) if isinstance(exc, RunnerError) else 'cli_failed'
                 if error not in ('cli_failed', 'invalid_output', 'service_rejected'):

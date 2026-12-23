@@ -251,7 +251,7 @@ Failed attempts write a JSON diagnostic to stderr, visible in `journalctl --user
 
 Generic `service_rejected` or HTTP 422 is not a diagnosis. Identify the exact safe rejection reason and verify an affected retry before declaring the worker recovered; successful unrelated batches do not establish that a reported failure is fixed.
 
-In the legacy runner, requesting the next batch allows up to 60 seconds, because the server prepares the batch context before answering; renewals, completions, releases and foreground commands keep their 15-second bound. If that request fails, the run still exits with the generic `service_rejected` message, preceded by a `stage: claim` diagnostic with the same safe status or cause classification. The run does not retry the request; the next timer run claims again.
+In the legacy runner, requesting the next batch allows up to 120 seconds, because the server prepares the batch context before answering. Completions and releases get the same time; renewals and foreground commands keep their 15-second bound. If a completion gets no answer in time, the runner checks whether the service saved the job before it reports a failure. A batch request without an answer is repeated, up to three times in a row, while other running work continues. If it still fails, or fails for another reason, the run exits with the generic `service_rejected` message, preceded by a `stage: claim` diagnostic with the same safe status or cause classification. The next timer run claims again.
 
 ### Shared processing API and the Pi worker
 
