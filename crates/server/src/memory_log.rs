@@ -16,6 +16,11 @@ use std::{
 
 const STEP: u64 = 256 << 20;
 const INTERVAL: Duration = Duration::from_secs(1);
+/// Freed memory the allocator still holds goes back to the kernel, which caches more of the
+/// database in it: 1.9 of the container's 8 GiB were held after a day. Not below this much,
+/// and not more often than this, because what is needed again has to be faulted in again.
+const TRIM: u64 = 512 << 20;
+const TRIM_EVERY: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct Work {
@@ -83,26 +88,56 @@ fn step(last: &mut u64, status: &str, now: Instant) -> Option<Value> {
     *last = anon;
     Some(line)
 }
-/// Heap in use, freed but still held by the allocator, and mapped directly. Walks every arena,
-/// so it is read only for a line that is printed.
+/// Heap in use, freed but still counted by the allocator, and mapped directly. Walks every
+/// arena, so it is read only for a line that is printed and before memory is given back.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_bytes() -> Option<[u64; 3]> {
+    // SAFETY: `mallinfo2` takes no arguments and only reads the allocator's own counters.
+    let info = unsafe { libc::mallinfo2() };
+    Some([info.uordblks as u64, info.fordblks as u64, info.hblkhd as u64])
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn malloc_bytes() -> Option<[u64; 3]> {
+    None
+}
 fn malloc_mb() -> Value {
+    malloc_bytes().map_or(Value::Null, |[used, free, mapped]| {
+        json!({"used": used >> 20, "free_held": free >> 20, "mapped": mapped >> 20})
+    })
+}
+/// Freed memory that still occupies the process. The allocator goes on counting as free what
+/// it gave back, so its own number does not tell.
+fn idle(status: &str, [used, _, mapped]: [u64; 3]) -> Option<u64> {
+    Some(status_bytes(status, "RssAnon")?.saturating_sub(used + mapped))
+}
+/// Half a second for 2 GiB; another thread waits only while its own arena is walked.
+fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        // SAFETY: `mallinfo2` takes no arguments and only reads the allocator's own counters.
-        let info = unsafe { libc::mallinfo2() };
-        json!({"used": info.uordblks >> 20, "free_held": info.fordblks >> 20, "mapped": info.hblkhd >> 20})
+    // SAFETY: `malloc_trim` locks each arena itself and touches only pages of freed chunks.
+    unsafe {
+        libc::malloc_trim(0);
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    Value::Null
+}
+fn trim(status: &str) -> Option<Value> {
+    let idle = idle(status, malloc_bytes()?)?;
+    if idle < TRIM {
+        return None;
+    }
+    let started = Instant::now();
+    give_back();
+    Some(json!({"event": "memory_trim", "idle_mb": idle >> 20, "ms": started.elapsed().as_millis() as u64}))
 }
 pub fn sample_in_background(stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("memento-memory".into()).spawn(move || {
-        let mut last = 0;
+        let (mut last, mut trimmed) = (0, Instant::now());
         while !stop.load(Ordering::Acquire) {
-            let line = std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|status| step(&mut last, &status, Instant::now()));
-            if let Some(line) = line {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let mut lines = vec![step(&mut last, &status, Instant::now())];
+            if trimmed.elapsed() >= TRIM_EVERY {
+                lines.push(trim(&status));
+                trimmed = Instant::now();
+            }
+            for line in lines.into_iter().flatten() {
                 // Never `eprintln!`: it panics on a closed stderr. A lost line is ignored.
                 use std::io::Write as _;
                 let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
@@ -140,6 +175,39 @@ mod tests {
         let line = step(&mut last, &status(4000), Instant::now()).unwrap();
         assert!(!names(&line).contains(&"test-held"), "{line}");
         assert!(step(&mut last, "Name:\tmemento\n", Instant::now()).is_none());
+    }
+    #[test]
+    fn freed_memory_is_idle_only_while_it_occupies_the_process() {
+        let mb = |values: [u64; 3]| values.map(|value| value << 20);
+        // Production after a day, and what is left once it was given back.
+        assert_eq!(idle(&status(3014), mb([680, 1953, 383])), Some(1951 << 20));
+        assert_eq!(idle(&status(1100), mb([680, 1953, 383])), Some(37 << 20));
+        assert_eq!(idle(&status(900), mb([680, 1953, 383])), Some(0));
+        assert_eq!(idle("Name:\tmemento\n", mb([1, 1, 1])), None);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn giving_back_empties_freed_blocks_between_used_ones() {
+        use std::os::unix::fs::FileExt;
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        // Bit 63: the page is in memory. The address is only looked up, never read.
+        let present = |address: &usize| {
+            let mut entry = [0; 8];
+            pagemap.read_exact_at(&mut entry, (address / 4096 * 8) as u64).unwrap();
+            u64::from_le_bytes(entry) >> 63 == 1
+        };
+        // Below the size that is mapped directly; every other block stays in use.
+        let middle = |block: &Vec<u8>| block.as_ptr() as usize + (32 << 10);
+        let (blocks, unused): (Vec<_>, Vec<_>) =
+            (0..500).map(|_| (vec![1u8; 64 << 10], vec![1u8; 64 << 10])).unzip();
+        let used: Vec<_> = blocks.iter().map(middle).collect();
+        let freed: Vec<_> = unused.iter().map(middle).collect();
+        drop(unused);
+        assert!(freed.iter().filter(|page| present(page)).count() > 450);
+        give_back();
+        assert!(freed.iter().filter(|page| present(page)).count() < 50);
+        assert!(used.iter().all(present));
+        drop(blocks);
     }
     #[tokio::test]
     async fn requests_are_named_by_route_template_never_by_their_values() {
