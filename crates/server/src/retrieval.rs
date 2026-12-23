@@ -48,6 +48,8 @@ struct HotPreview {
 struct PassInputs<'a, 't, 's> {
     tx: &'a ReadTxn<'t>,
     db: &'a rusqlite::Connection,
+    /// Answers for vectors the pass would otherwise read from the database.
+    index: Option<&'a Projection>,
     request: &'a RecallRequest,
     scope: Option<&'a str>,
     period: &'a Option<(Period, Eligible)>,
@@ -652,6 +654,7 @@ impl Retrieval {
                     });
                     Self::current_owned_scored(
                         tx,
+                        Some(projection),
                         hot,
                         || {
                             let Some(search) = search else { return Ok(Vec::new()) };
@@ -817,6 +820,7 @@ impl Retrieval {
         )?;
         Self::current_owned_scored(
             tx,
+            None,
             hot,
             || {
                 let (n, pool) = Self::archive_ask(request);
@@ -844,6 +848,7 @@ impl Retrieval {
     }
     fn current_owned_scored(
         tx: &ReadTxn<'_>,
+        index: Option<&Projection>,
         hot: HotPreview,
         // The archive's passages for `archive_ask`; waits for them.
         archived: impl FnOnce() -> Result<Vec<SearchHit>>,
@@ -894,6 +899,7 @@ impl Retrieval {
         let inputs = PassInputs {
             tx,
             db,
+            index,
             request,
             scope,
             period: &period,
@@ -1153,19 +1159,27 @@ impl Retrieval {
         let inputs = PassInputs { deadline: soft, limit, ..*inputs };
         emit.additive = true;
         if request.automatic && emit.output.len() < limit {
-            let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids, cached_or)?;
+            let free = limit - emit.output.len();
+            let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids, cached_or, free)?;
             let mut or_extra = or_only.clone();
             or_extra.extend(extras.keys().cloned());
             validate_text_passages(
                 db,
                 &mut extras,
-                limit - emit.output.len(),
+                free,
                 soft,
                 inputs.score,
                 &or_extra,
                 request.explain,
             )?;
-            let mut records = Self::finish_rows(&inputs, extras.into_values())?;
+            // The index said these may be offered; only the live answer lets one through.
+            let mut offered = Vec::new();
+            for row in extras.into_values() {
+                if automatic_allowed(db, &row)? {
+                    offered.push(row);
+                }
+            }
+            let mut records = Self::finish_rows(&inputs, offered)?;
             records.sort_by(order);
             let before = emit.output.len();
             emit.contexts = contexts(&emit.output) + reserve;
@@ -1203,98 +1217,95 @@ impl Retrieval {
     /// automatic vector; a row counts toward the k per source only once it passes the
     /// automatic cosine floor and live eligibility and was not already delivered (recheck2-B
     /// #2), so sub-floor or ineligible rows never spend the quota. Also counts sources whose
-    /// scan ended at the bound short of k admitted targets (`lexical_scan_capped`).
+    /// scan ended at the bound short of k admitted targets (`lexical_scan_capped`). The scorer
+    /// picks from the nearest passages for `free` slots and drops the rest, so the rest is not
+    /// read.
     fn lexical_extras(
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
         skip: &HashSet<String>,
-        cached_or: Option<&[(String, String, i64)]>,
+        cached_or: Option<&[KeywordRow]>,
+        free: usize,
     ) -> Result<BTreeMap<String, Value>> {
-        let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
-        let query = literal(&request.query, true);
-        let found = Self::discover_beyond(tx, &query, limit, scope, allowed, vector, deadline, skip, cached_or);
-        timings.add(Stage::KeywordSql, take_keyword_sql());
-        let (rows, capped) = found?;
-        timings.count(Count::LexicalScanCapped, capped);
-        Ok(rows.into_iter().map(|(_, record)| (key(&record).to_owned(), record)).collect())
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn discover_beyond(
-        tx: &ReadTxn<'_>,
-        query: &str,
-        limit: usize,
-        scope: Option<&str>,
-        allowed: Option<&str>,
-        vector: &[f32; 768],
-        deadline: Instant,
-        skip: &HashSet<String>,
-        cached_or: Option<&[(String, String, i64)]>,
-    ) -> Result<(Vec<(SearchHit, Value)>, usize)> {
-        let db = tx.sql();
-        let k = (limit * 4).min(100);
-        let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
+        #[cfg(test)]
+        if READ_EVERY_HIT.with(std::cell::Cell::get) {
+            return tests::extras_reading_every_row(inputs, allowed, skip, cached_or);
+        }
+        let PassInputs { tx, db, request, scope, limit, deadline, score, timings, .. } = *inputs;
         let owned;
-        let rows: &[(String, String, i64)] = match cached_or {
+        let rows = match cached_or {
             Some(rows) => rows,
             None => {
-                owned = keyword_ids(tx, query, scan, scope, allowed)?;
+                let scan = AUTOMATIC_LEXICAL_SCAN.max((limit * 4).min(100));
+                let read = keyword_ids(tx, &literal(&request.query, true), scan, scope, allowed);
+                timings.add(Stage::KeywordSql, take_keyword_sql());
+                owned = read?;
                 &owned
             }
         };
-        let mut seen = HashMap::<String, usize>::new();
-        let mut kept = HashMap::<String, usize>::new();
-        let mut out = Vec::<(SearchHit, Value)>::new();
-        for (kind, id, version) in rows {
-            let kind = kind.clone();
-            let id = id.clone();
-            let version = *version;
+        let (mut hits, capped) = Self::discover_beyond(inputs, rows, skip)?;
+        timings.count(Count::LexicalScanCapped, capped);
+        hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine));
+        let wanted = score.map_or(usize::MAX, |_| shortlist(free));
+        let (mut passages, mut last) = (0, 0f32);
+        let mut extras = BTreeMap::new();
+        for hit in hits {
             check(deadline)?;
-            let position = seen.entry(kind.clone()).or_default();
-            *position += 1;
-            // Main's window: discovered (or found ineligible) by the legacy pass already.
-            if *position <= k || kept.get(&kind).is_some_and(|n| *n >= k) {
+            // An experience can be a behavioral lesson, which is no passage.
+            let passage = hit.kind != "segment" && hit.memory_type.as_deref() != Some("experience");
+            if passage && passages >= wanted && hit.cosine < last {
                 continue;
             }
-            // A node or candidate row is keyed by its own id: one already delivered, or kept
-            // above, would be skipped after the vector read and hydration below, so skip it
-            // before them (same rows, same quota).
-            if matches!(kind.as_str(), "node" | "candidate")
-                && j3_trim_enabled()
-                && (skip.contains(&id) || out.iter().any(|(_, r)| key(r) == id))
-            {
-                #[cfg(test)]
-                J3_TRIMMED.with(|n| n.set(n.get() + 1));
-                continue;
-            }
-            let mut best: Option<(i64, f32)> = None;
-            for (seq, similarity) in current_vectors(tx, &kind, &id, version, vector)? {
-                if best.is_none_or(|(_, b)| similarity > b) {
-                    best = Some((seq, similarity));
-                }
-            }
-            let Some((seq, cosine)) = best else { continue };
-            let hit = SearchHit { seq, target: id, kind: kind.clone(), version, cosine, memory_type: None };
             let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
-            let target = key(&record);
-            if skip.contains(target)
-                || out.iter().any(|(_, r)| key(r) == target)
-                || (cosine as f64) < floor(&record, true)
-                || !automatic_allowed(db, &record)?
-            {
-                continue;
-            }
-            *kept.entry(kind).or_default() += 1;
-            let semantic = (cosine as f64) >= floor(&record, false);
+            let (cosine, semantic) = (hit.cosine, f64::from(hit.cosine) >= floor(&record, false));
             records::merge(
                 &mut record,
-                json!({"cosine":cosine,"score":cosine as f64+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
+                json!({"cosine":cosine,"score":f64::from(cosine)+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
             );
-            out.push((hit, record));
+            if record["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+                && text_passage(db, &record, true)?
+            {
+                passages += 1;
+                last = cosine;
+            }
+            extras.insert(key(&record).to_owned(), record);
         }
-        let capped = seen
-            .iter()
-            .filter(|(kind, n)| **n >= scan && kept.get(*kind).copied().unwrap_or(0) < k)
-            .count();
+        Ok(extras)
+    }
+    /// The first k eligible rows of each source past main's window, as hits, and how many
+    /// sources ran out of rows before that.
+    fn discover_beyond(
+        inputs: &PassInputs<'_, '_, '_>,
+        rows: &[KeywordRow],
+        skip: &HashSet<String>,
+    ) -> Result<(Vec<SearchHit>, usize)> {
+        let PassInputs { tx, index, limit, vector, deadline, hydrated, .. } = *inputs;
+        let k = (limit * 4).min(100);
+        let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
+        let (mut out, mut chosen, mut capped) = (Vec::new(), HashSet::new(), 0);
+        for rows in rows.chunk_by(|a, b| a.0 == b.0) {
+            let mut kept = 0;
+            // Main's window: discovered (or found ineligible) by the legacy pass already.
+            let beyond = rows.get(k..).unwrap_or_default();
+            'source: for rows in beyond.chunks(k.max(1)) {
+                check(deadline)?;
+                // A node or candidate row is keyed by its own id: one already delivered is no
+                // addition.
+                let rows = rows.iter().filter(|row| !skip.contains(&row.1));
+                for hit in measured(tx, index, rows, vector, true, deadline)? {
+                    let Some(hint) = hydrated.hint(tx, &hit, true)? else { continue };
+                    if f64::from(hit.cosine) < hint.floor || skip.contains(&hint.id) || !chosen.insert(hint.id) {
+                        continue;
+                    }
+                    out.push(hit);
+                    kept += 1;
+                    if kept == k {
+                        break 'source;
+                    }
+                }
+            }
+            capped += usize::from(rows.len() >= scan && kept < k);
+        }
         Ok((out, capped))
     }
     // All-term literal admission, then OR discovery:
@@ -1318,17 +1329,19 @@ impl Retrieval {
         }
         let PassInputs {
             tx,
+            index,
             request,
             limit,
             vector,
+            deadline,
             ..
         } = *inputs;
         let k = (limit * 4).min(100);
         let KeywordRows { or_rows, and_rows, .. } = match keywords {
             Some(rows) => rows,
-            None => KeywordRows::read(tx, request, limit, allowed, inputs.deadline)?,
+            None => KeywordRows::read(tx, request, limit, allowed, deadline)?,
         };
-        let first_k = |rows: &[(String, String, i64)]| -> Vec<(String, String, i64)> {
+        let first_k = |rows: &[KeywordRow]| -> Vec<KeywordRow> {
             let mut counts = HashMap::<&str, usize>::new();
             rows.iter()
                 .filter(|(kind, _, _)| {
@@ -1362,15 +1375,11 @@ impl Retrieval {
             }
         }
         let mut or_only = HashSet::new();
-        let mut discoveries = Vec::new();
-        Self::discover_rows(
-            tx,
-            &or_window,
-            curated_map,
-            vector,
-            request.automatic,
-            &mut discoveries,
-        )?;
+        let (found, unmeasured): (Vec<_>, Vec<_>) =
+            or_window.iter().partition(|row| curated_map.contains_key(*row));
+        let mut discoveries: Vec<SearchHit> =
+            found.into_iter().map(|row| curated_map[row].clone()).collect();
+        discoveries.extend(measured(tx, index, unmeasured, vector, request.automatic, deadline)?);
         for hit in &discoveries {
             // Keep the hit for the later keyword exception, but it cannot add provenance.
             if f64::from(hit.cosine) < MIN_FLOOR {
@@ -2186,91 +2195,7 @@ impl Retrieval {
         hits: &mut Vec<SearchHit>,
     ) -> Result<()> {
         let rows = keyword_ids(tx, query, (limit * 4).min(100), scope, allowed)?;
-        Self::discover_rows(tx, &rows, &HashMap::new(), vector, automatic, hits)
-    }
-    fn discover_rows(
-        tx: &ReadTxn<'_>,
-        rows: &[(String, String, i64)],
-        curated_map: &HashMap<(String, String, i64), SearchHit>,
-        vector: &[f32; 768],
-        automatic: bool,
-        hits: &mut Vec<SearchHit>,
-    ) -> Result<()> {
-        let query_norm = vector
-            .iter()
-            .map(|v| (*v as f64).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if query_norm == 0. {
-            return Ok(());
-        }
-        for (kind, id, version) in rows {
-            if let Some(existing) = curated_map.get(&(kind.clone(), id.clone(), *version)) {
-                hits.push(existing.clone());
-                continue;
-            }
-            let mut statement = tx.sql().prepare_cached(
-                "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
-                b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
-            )?;
-            let mut cursor = statement.query(params![id, kind, version])?;
-            let mut blobs = Vec::new();
-            while let Some(row) = cursor.next()? {
-                blobs.push((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ));
-            }
-            drop(cursor);
-            drop(statement);
-            for (seq, bytes, generation) in blobs {
-                let blob = F32Blob::from_bytes(bytes)?;
-                let values = blob.values();
-                let dot = values
-                    .iter()
-                    .zip(vector)
-                    .map(|(a, b)| *a as f64 * *b as f64)
-                    .sum::<f64>();
-                let norm = values
-                    .iter()
-                    .map(|v| (*v as f64).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-                    * query_norm;
-                if norm <= 0. {
-                    continue;
-                }
-                let cosine = (dot / norm).clamp(-1., 1.) as f32;
-                // Automatic recall delivers nothing under every floor, whatever words it has.
-                if automatic && f64::from(cosine) < MIN_FLOOR {
-                    continue;
-                }
-                let flags = eligibility::payload(
-                    tx.sql(),
-                    &memento_ann::ProjectionRow {
-                        seq,
-                        target: id.clone(),
-                        kind: kind.clone(),
-                        version: *version,
-                        embedding: blob,
-                        current: true,
-                        generation,
-                    },
-                )?;
-                if flags[if automatic { "automatic" } else { "ordinary" }] != true {
-                    continue;
-                }
-                hits.push(SearchHit {
-                    seq,
-                    target: id.clone(),
-                    kind: kind.clone(),
-                    version: *version,
-                    cosine,
-                    memory_type: flags["type"].as_str().map(str::to_owned),
-                });
-            }
-        }
+        hits.extend(measured(tx, None, &rows, vector, automatic, Instant::now() + Duration::from_secs(60))?);
         Ok(())
     }
     fn raw_fallback_state(tx: &ReadTxn<'_>, episode_id: &str) -> Result<Option<bool>> {
@@ -2715,19 +2640,6 @@ fn cosine(blob: &F32Blob, vector: &[f32; 768]) -> Option<f32> {
 #[cfg(test)]
 thread_local! {
     static ADDITIVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // J3 early skip of delivered rows: off = the read-then-skip order; count of skipped rows.
-    static J3_TRIM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static J3_TRIMMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-fn j3_trim_enabled() -> bool {
-    #[cfg(test)]
-    {
-        !J3_TRIM_OFF.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
 }
 fn additive_enabled() -> bool {
     #[cfg(test)]
@@ -2919,6 +2831,8 @@ thread_local! {
     // Test-only: the previous row loading, which read every hit (`waiting_rows_tests`).
     static READ_EVERY_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HYDRATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Keyword rows whose vector the search index could not give.
+    static STORED_VECTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option<Value>> {
     #[cfg(test)]
@@ -2953,52 +2867,95 @@ fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option
 /// (J3): the existing posting maximum of an ordinary lexical read, so the bound per
 /// request is no larger than an ordinary request already reads.
 const AUTOMATIC_LEXICAL_SCAN: usize = 100;
-/// J3 requires both the automatic floor and live eligibility, even for lexical hits.
-/// Reject impossible scores before doing any eligibility joins.
-fn current_vectors(
+/// How long a pass waits for a busy search index before it reads vectors from the database.
+const INDEX_WAIT: Duration = Duration::from_millis(100);
+/// A keyword match: kind, target and version.
+type KeywordRow = (String, String, i64);
+/// The eligible hits among keyword rows, in their order, each measured by its current vector.
+/// The search index holds vector and eligibility in memory. The database, where they take a
+/// disk read or more each, answers only for what the index cannot: an index that has moved on
+/// since this cut still has its vectors. Automatic recall delivers nothing under every floor,
+/// whatever words it has: such a row is no hit there.
+fn measured<'r>(
     tx: &ReadTxn<'_>,
-    kind: &str,
-    id: &str,
-    version: i64,
+    index: Option<&Projection>,
+    rows: impl IntoIterator<Item = &'r KeywordRow>,
     vector: &[f32; 768],
-) -> Result<Vec<(i64, f32)>> {
-    let mut statement = tx.sql().prepare_cached(
-        "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
-        b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
-    )?;
-    let rows = statement
-        .query_map(params![id, kind, version], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for (seq, bytes, generation) in rows {
-        let blob = F32Blob::from_bytes(bytes)?;
-        let Some(similarity) = cosine(&blob, vector) else { continue };
-        if f64::from(similarity) < MIN_FLOOR {
-            continue;
-        }
-        let flags = eligibility::payload(
-            tx.sql(),
-            &memento_ann::ProjectionRow {
-                seq,
-                target: id.to_owned(),
-                kind: kind.to_owned(),
-                version,
-                embedding: blob,
-                current: true,
-                generation,
-            },
-        )?;
-        if flags["automatic"] == true {
-            out.push((seq, similarity));
+    automatic: bool,
+    deadline: Instant,
+) -> Result<Vec<SearchHit>> {
+    let mut lookup = tx
+        .sql()
+        .prepare_cached("SELECT seq FROM vector_items WHERE target=? AND kind=? AND version=?")?;
+    let (mut found, mut seqs) = (Vec::new(), Vec::new());
+    for row in rows {
+        if let Some(seq) = lookup.query_row(params![row.1, row.0, row.2], |r| r.get(0)).optional()? {
+            found.push(row);
+            seqs.push(seq);
         }
     }
-    Ok(out)
+    if seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(test)]
+    tests::index_moves(&seqs);
+    let indexed = index
+        .and_then(|index| index.indexed(tx, &seqs, deadline.min(Instant::now() + INDEX_WAIT)))
+        .unwrap_or_default();
+    let mut hits = Vec::new();
+    for ((kind, target, version), seq) in found.into_iter().zip(seqs) {
+        let point = (indexed.points.get(&seq))
+            .filter(|p| p.row.kind == *kind && p.row.target == *target && p.row.version == *version);
+        let stored = match point {
+            Some(_) => None,
+            None => stored_vector(tx, kind, target, *version, seq)?,
+        };
+        let Some(row) = point.map(|p| &p.row).or(stored.as_ref()) else { continue };
+        let Some(cosine) = cosine(&row.embedding, vector) else { continue };
+        if automatic && f64::from(cosine) < MIN_FLOOR {
+            continue;
+        }
+        let (eligible, memory_type) = match point.filter(|_| indexed.exact) {
+            Some(p) => (if automatic { p.automatic } else { p.ordinary }, p.memory_type.clone()),
+            None => {
+                let flags = eligibility::payload(tx.sql(), row)?;
+                let eligible = flags[if automatic { "automatic" } else { "ordinary" }] == true;
+                (eligible, flags["type"].as_str().filter(|v| !v.is_empty()).map(str::to_owned))
+            }
+        };
+        if eligible {
+            let (target, kind) = (target.clone(), kind.clone());
+            hits.push(SearchHit { seq, target, kind, version: *version, cosine, memory_type });
+        }
+    }
+    Ok(hits)
+}
+fn stored_vector(
+    tx: &ReadTxn<'_>,
+    kind: &str,
+    target: &str,
+    version: i64,
+    seq: i64,
+) -> Result<Option<memento_ann::ProjectionRow>> {
+    #[cfg(test)]
+    STORED_VECTORS.with(|n| n.set(n.get() + 1));
+    let row = tx
+        .sql()
+        .prepare_cached("SELECT embedding,generation FROM vector_blobs WHERE seq=? AND current=1")?
+        .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    row.map(|(bytes, generation)| {
+        Ok(memento_ann::ProjectionRow {
+            seq,
+            target: target.to_owned(),
+            kind: kind.to_owned(),
+            version,
+            embedding: F32Blob::from_bytes(bytes)?,
+            current: true,
+            generation,
+        })
+    })
+    .transpose()
 }
 // Discovery needs only IDs. Reuse the same BM25 boundary as the other FTS
 // tables, without joining every hit or making snippets that recall discards.

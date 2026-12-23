@@ -7,15 +7,15 @@ use qdrant_edge::{
     EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, EdgeVectorParamsBuilder,
     FieldIndexOperations, Filter, HnswIndexConfig, KeywordIndexParams, Memory, NamedQuery, Payload,
     PayloadFieldSchema, PayloadSchemaParams, PayloadSchemaType, PointId, PointInsertOperations,
-    PointOperations, PointStructPersisted, QueryEnum, QueryRequestBuilder, ResourceBudget,
-    ScoringQuery, SearchParams, UpdateOperation, VectorInternal, VectorStorageDatatype,
-    VectorStructPersisted, WalOptions,
+    PointOperations, PointStructPersisted, QueryEnum, QueryRequestBuilder, Record, ResourceBudget,
+    RetrieveRequestBuilder, ScoringQuery, SearchParams, UpdateOperation, VectorInternal,
+    VectorStorageDatatype, VectorStructInternal, VectorStructPersisted, WalOptions, WithVector,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -275,6 +275,46 @@ pub struct SearchHit {
     pub cosine: f32,
     /// The memory's type (of the file, for a file part) as indexed; `None` when unknown.
     pub memory_type: Option<String>,
+}
+/// What the active index holds of some vectors (`Projection::indexed`).
+#[derive(Default)]
+pub struct Indexed {
+    /// The current ones, by seq.
+    pub points: HashMap<i64, IndexedPoint>,
+    /// The index stands exactly at the caller's snapshot. Otherwise it has moved on, and what it
+    /// says of eligibility may be newer; the vectors are the same.
+    pub exact: bool,
+}
+pub struct IndexedPoint {
+    pub row: ProjectionRow,
+    pub ordinary: bool,
+    pub automatic: bool,
+    /// As in `SearchHit`.
+    pub memory_type: Option<String>,
+}
+impl IndexedPoint {
+    /// `None` for a vector that is not current.
+    fn read(record: Record) -> Option<Self> {
+        let (PointId::NumId(seq), Some(VectorStructInternal::Single(vector))) = (record.id, record.vector) else {
+            return None;
+        };
+        let value = serde_json::to_value(record.payload?).ok()?;
+        (value["current"] == true).then_some(())?;
+        Some(Self {
+            row: ProjectionRow {
+                seq: seq as i64,
+                target: value["target"].as_str()?.into(),
+                kind: value["kind"].as_str()?.into(),
+                version: value["version"].as_i64()?,
+                embedding: F32Blob::from_values(&vector).ok()?,
+                current: true,
+                generation: value["generation"].as_i64()?,
+            },
+            ordinary: value["ordinary"] == true,
+            automatic: value["automatic"] == true,
+            memory_type: value["type"].as_str().filter(|v| !v.is_empty()).map(str::to_owned),
+        })
+    }
 }
 pub struct SearchView<'a> {
     hot: Option<&'a EdgeShard>,
@@ -674,12 +714,15 @@ impl Projection {
     pub fn ready(&self, tier: Tier) -> bool {
         self.tier(tier).ready.load(Ordering::Acquire)
     }
-    fn valid(&self, tx: &ReadTxn<'_>, tier: Tier, checkpoint: &Checkpoint) -> Result<bool> {
-        Ok(checkpoint.format == PROJECTION_FORMAT
+    fn ours(&self, tx: &ReadTxn<'_>, tier: Tier, checkpoint: &Checkpoint) -> bool {
+        checkpoint.format == PROJECTION_FORMAT
             && !checkpoint.building
             && checkpoint.db_uuid == tx.source_cut().db_uuid
             && checkpoint.signature == self.signature
             && checkpoint.tier == tier
+    }
+    fn valid(&self, tx: &ReadTxn<'_>, tier: Tier, checkpoint: &Checkpoint) -> Result<bool> {
+        Ok(self.ours(tx, tier, checkpoint)
             && known(tx, tier, &checkpoint.cursor)?
             && match &checkpoint.pending {
                 None => true,
@@ -1066,6 +1109,28 @@ impl Projection {
             check(Some(deadline))?;
             Ok(value)
         })
+    }
+    /// What the active index holds of the vectors `seqs`: in memory, where the database has each on
+    /// a page of its own. `None` when the index stays busy until `until`, or has not applied all of
+    /// the caller's snapshot. It may have applied more: a vector is written once for one version of
+    /// a memory and can only stop being current, so one that is current here was current in the
+    /// snapshot, and is the same.
+    pub fn indexed(&self, tx: &ReadTxn<'_>, seqs: &[i64], until: Instant) -> Option<Indexed> {
+        let state = self.hot.read_until(until, false).ok()?;
+        let found = (|| {
+            let (shard, checkpoint) = (state.shard.as_ref()?, state.checkpoint.as_ref()?);
+            let cut = tx.fence(Tier::Hot).ok()?;
+            if !self.ours(tx, Tier::Hot, checkpoint) || checkpoint.pending.is_some() || checkpoint.cursor.id < cut.id {
+                return None;
+            }
+            let ids = seqs.iter().map(|seq| PointId::NumId(*seq as u64)).collect();
+            let request = RetrieveRequestBuilder::new(ids).with_vector(WithVector::Bool(true)).build();
+            let points = shard.retrieve(request).ok()?.into_iter().filter_map(IndexedPoint::read);
+            Some(Indexed { points: points.map(|p| (p.row.seq, p)).collect(), exact: checkpoint.cursor == cut })
+        })();
+        drop(state);
+        self.hot.notify();
+        found
     }
     /// Searches the archive's raw passages until `until`, on a thread and snapshot of its own:
     /// one search reads tens of thousands of places on disk, which can take a minute or more.
@@ -1933,6 +1998,9 @@ mod recovery_tests {
 
 #[cfg(test)]
 mod archive_search_tests;
+
+#[cfg(test)]
+mod indexed_tests;
 
 #[cfg(test)]
 mod owned_snapshot_tests;

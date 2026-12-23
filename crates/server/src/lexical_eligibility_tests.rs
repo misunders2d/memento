@@ -119,10 +119,26 @@ fn j3_discover(f: &Fixture, query: &str, automatic: bool, before: bool) -> Vec<(
         }
         Retrieval::discover(tx, &literal(query, true), 6, None, None, &vector, automatic, &mut hits)?;
         if automatic {
-            // Main's discovery, then the additive rows beyond its window.
-            let far = Instant::now() + std::time::Duration::from_secs(60);
-            let beyond = Retrieval::discover_beyond(tx, &literal(query, true), 6, None, None, &vector, far, &HashSet::new(), None)?;
-            hits.extend(beyond.0.into_iter().map(|(hit, _)| hit));
+            // Main's discovery, then the additive rows beyond its window, alike with and without
+            // the search index.
+            let request = RecallRequest { query: query.into(), effort: "cheap".into(), limit: 6, automatic, ..Default::default() };
+            let rows = keyword_ids(tx, &literal(query, true), AUTOMATIC_LEXICAL_SCAN, None, None)?;
+            let timings = RecallTimings::default();
+            let hydrated = Hydrations::new(&timings);
+            let beyond = |index| {
+                let inputs = PassInputs {
+                    tx, db: tx.sql(), index, request: &request, scope: None, period: &None, limit: 6, vector: &vector,
+                    archive: false, at: Utc::now(), deadline: Instant::now() + 60 * SECOND, score: None,
+                    timings: &timings, hydrated: &hydrated,
+                };
+                let (hits, capped) = Retrieval::discover_beyond(&inputs, &rows, &HashSet::new())?;
+                Ok::<_, Error>((hits.into_iter().map(|h| (h.target, h.seq, h.cosine.to_bits())).collect::<Vec<_>>(), capped))
+            };
+            let (read, measured) = (beyond(None)?, beyond(Some(&f.projection))?);
+            assert_eq!(read, measured, "{query}");
+            hits.extend(measured.0.into_iter().map(|(target, seq, cosine)| SearchHit {
+                seq, target, kind: String::new(), version: 1, cosine: f32::from_bits(cosine), memory_type: None,
+            }));
         }
         Ok(())
     }).unwrap();

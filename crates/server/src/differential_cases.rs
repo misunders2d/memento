@@ -289,6 +289,11 @@ fn dc_run(case: &DcCase) -> (Result<Vec<Value>>, RecallTimings) {
     f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
     f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
     dc_prepare(f);
+    dc_ask(case)
+}
+// The same on the indexes as they are.
+fn dc_ask(case: &DcCase) -> (Result<Vec<Value>>, RecallTimings) {
+    let f = &case.f;
     let score = |documents: &[&str], _: Instant| {
         Ok(documents.iter().map(|d| if d.contains("Noisy") { -10. } else { 1. }).collect())
     };

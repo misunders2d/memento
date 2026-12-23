@@ -1,7 +1,9 @@
 // Memories read only when needed: `admit_hits` leaves file parts, all-word matches and
 // everything past the scorer's shortlist unread, and `finish_and_emit` reads one only when the
-// result gets to it. The previous code, copied verbatim here, read every hit. Both must
-// deliver the same rows on one crowded store with many equal cosines.
+// result gets to it. The same for the keyword rows past the main window, which are measured by
+// what the search index holds. The previous code, copied verbatim here, read every hit and every
+// vector from the database. Both must deliver the same rows on one crowded store with many equal
+// cosines, whether the index stands at the pass's cut, behind it, or moves on during the pass.
 // Verbatim previous Retrieval::lexical_discovery.
 #[allow(clippy::type_complexity)]
 pub(super) fn lexical_reading_every_hit(
@@ -227,6 +229,142 @@ pub(super) fn admit_every_hit(
         }
     }
     Ok(())
+}
+// Verbatim previous Retrieval::lexical_extras, discover_beyond and current_vectors.
+pub(super) fn extras_reading_every_row(
+    inputs: &PassInputs<'_, '_, '_>,
+    allowed: Option<&str>,
+    skip: &HashSet<String>,
+    cached_or: Option<&[(String, String, i64)]>,
+) -> Result<BTreeMap<String, Value>> {
+    let PassInputs { tx, request, scope, limit, vector, deadline, timings, .. } = *inputs;
+    let query = literal(&request.query, true);
+    let found = discover_beyond_before(tx, &query, limit, scope, allowed, vector, deadline, skip, cached_or);
+    timings.add(Stage::KeywordSql, take_keyword_sql());
+    let (rows, capped) = found?;
+    timings.count(Count::LexicalScanCapped, capped);
+    Ok(rows.into_iter().map(|(_, record)| (key(&record).to_owned(), record)).collect())
+}
+#[allow(clippy::too_many_arguments)]
+fn discover_beyond_before(
+    tx: &ReadTxn<'_>,
+    query: &str,
+    limit: usize,
+    scope: Option<&str>,
+    allowed: Option<&str>,
+    vector: &[f32; 768],
+    deadline: Instant,
+    skip: &HashSet<String>,
+    cached_or: Option<&[(String, String, i64)]>,
+) -> Result<(Vec<(SearchHit, Value)>, usize)> {
+    let db = tx.sql();
+    let k = (limit * 4).min(100);
+    let scan = AUTOMATIC_LEXICAL_SCAN.max(k);
+    let owned;
+    let rows: &[(String, String, i64)] = match cached_or {
+        Some(rows) => rows,
+        None => {
+            owned = keyword_ids(tx, query, scan, scope, allowed)?;
+            &owned
+        }
+    };
+    let mut seen = HashMap::<String, usize>::new();
+    let mut kept = HashMap::<String, usize>::new();
+    let mut out = Vec::<(SearchHit, Value)>::new();
+    for (kind, id, version) in rows {
+        let kind = kind.clone();
+        let id = id.clone();
+        let version = *version;
+        check(deadline)?;
+        let position = seen.entry(kind.clone()).or_default();
+        *position += 1;
+        // Main's window: discovered (or found ineligible) by the legacy pass already.
+        if *position <= k || kept.get(&kind).is_some_and(|n| *n >= k) {
+            continue;
+        }
+        // A node or candidate row is keyed by its own id: one already delivered, or kept
+        // above, would be skipped after the vector read and hydration below, so skip it
+        // before them (same rows, same quota).
+        if matches!(kind.as_str(), "node" | "candidate")
+            && (skip.contains(&id) || out.iter().any(|(_, r)| key(r) == id))
+        {
+            continue;
+        }
+        let mut best: Option<(i64, f32)> = None;
+        for (seq, similarity) in current_vectors_before(tx, &kind, &id, version, vector)? {
+            if best.is_none_or(|(_, b)| similarity > b) {
+                best = Some((seq, similarity));
+            }
+        }
+        let Some((seq, cosine)) = best else { continue };
+        let hit = SearchHit { seq, target: id, kind: kind.clone(), version, cosine, memory_type: None };
+        let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
+        let target = key(&record);
+        if skip.contains(target)
+            || out.iter().any(|(_, r)| key(r) == target)
+            || (cosine as f64) < floor(&record, true)
+            || !automatic_allowed(db, &record)?
+        {
+            continue;
+        }
+        *kept.entry(kind).or_default() += 1;
+        let semantic = (cosine as f64) >= floor(&record, false);
+        records::merge(
+            &mut record,
+            json!({"cosine":cosine,"score":cosine as f64+0.25,"match":if semantic {"hybrid"} else {"keyword"}}),
+        );
+        out.push((hit, record));
+    }
+    let capped = seen
+        .iter()
+        .filter(|(kind, n)| **n >= scan && kept.get(*kind).copied().unwrap_or(0) < k)
+        .count();
+    Ok((out, capped))
+}
+fn current_vectors_before(
+    tx: &ReadTxn<'_>,
+    kind: &str,
+    id: &str,
+    version: i64,
+    vector: &[f32; 768],
+) -> Result<Vec<(i64, f32)>> {
+    let mut statement = tx.sql().prepare_cached(
+        "SELECT i.seq,b.embedding,b.generation FROM vector_items i JOIN vector_blobs b ON \
+        b.seq=i.seq WHERE i.target=? AND i.kind=? AND i.version=? AND b.current=1",
+    )?;
+    let rows = statement
+        .query_map(params![id, kind, version], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (seq, bytes, generation) in rows {
+        let blob = F32Blob::from_bytes(bytes)?;
+        let Some(similarity) = cosine(&blob, vector) else { continue };
+        if f64::from(similarity) < MIN_FLOOR {
+            continue;
+        }
+        let flags = eligibility::payload(
+            tx.sql(),
+            &memento_ann::ProjectionRow {
+                seq,
+                target: id.to_owned(),
+                kind: kind.to_owned(),
+                version,
+                embedding: blob,
+                current: true,
+                generation,
+            },
+        )?;
+        if flags["automatic"] == true {
+            out.push((seq, similarity));
+        }
+    }
+    Ok(out)
 }
 // Verbatim previous Retrieval::add_deep_raw, with the archive's hits passed in.
 pub(super) fn deep_raw_reading_every_hit(
@@ -476,48 +614,143 @@ fn wr_stable(v: &Value) -> Value {
         other => other.clone(),
     }
 }
-// One request read both ways: (delivered rows or the error, status) and the rows read.
-fn wr_run(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], every: bool) -> (Value, usize) {
-    let score = |documents: &[&str], _: Instant| {
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static INDEX_MOVES: std::cell::RefCell<Option<Box<dyn FnMut(&[i64])>>> = const { std::cell::RefCell::new(None) };
+}
+// Runs between the cut of a pass and its look into the search index.
+pub(super) fn index_moves(seqs: &[i64]) {
+    INDEX_MOVES.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run(seqs);
+        }
+    });
+}
+// Changes some of the memories behind these vectors the way the writer does, and lets the
+// index follow.
+fn wr_move(store: &Store, projection: &Projection, state: &mut u64, seqs: &[i64]) {
+    store.write(|tx| {
+        for _ in 0..3 {
+            let seq = wr_pick(state, seqs);
+            let (target, kind): (String, String) =
+                tx.sql().query_row("SELECT target,kind FROM vector_items WHERE seq=?", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let change = sc_rng(state) % 8;
+            let head: Option<(i64, String)> = tx.sql().query_row(
+                "SELECT version,state FROM node_versions WHERE id=? ORDER BY version DESC LIMIT 1", [&target], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            match (kind.as_str(), head) {
+                ("candidate", _) if change < 2 => {
+                    tx.sql().execute("UPDATE vector_blobs SET current=0 WHERE seq=?", [seq])?;
+                    tx.touch_target(&target)?;
+                }
+                ("node", Some((version, active))) if active == "active" => {
+                    if change == 0 {
+                        tx.sql().execute(
+                            "INSERT INTO forgotten_targets SELECT ?1,'gf-c','node' WHERE NOT EXISTS(SELECT 1 FROM forgotten_targets WHERE target=?1)",
+                            [&target],
+                        )?;
+                    } else {
+                        tx.sql().execute(
+                            "INSERT INTO node_versions SELECT id,version+1,'gf-c',type,text,?3,valid_from,valid_to,NULL,pinned,scope \
+                                FROM node_versions WHERE id=?1 AND version=?2",
+                            params![target, version, if change == 1 { "retired" } else { "active" }],
+                        )?;
+                        // The same words keep their vector, under the new version.
+                        memento_domain::curation::copy_vector(tx, &target, version, version + 1)?;
+                    }
+                    tx.touch_target(&target)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }).unwrap();
+    projection.snapshot_until(true, false, Instant::now() + 10 * SECOND, |_, _| Ok(())).unwrap();
+}
+// A scorer whose answers only look random; the stricter, the fewer passages it lets through.
+fn wr_score(strict: f32) -> impl Fn(&[&str], Instant) -> Result<Vec<f32>> {
+    move |documents, _| {
         Ok(documents.iter().map(|d| {
             let hash = d.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
-            (hash % 200) as f32 / 10. - 12.
+            (hash % 200) as f32 / 10. - strict
         }).collect())
-    };
+    }
+}
+// One request read both ways: (delivered rows or the error, status) and the rows read.
+fn wr_run(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], every: bool) -> (Value, usize) {
+    // Some requests find little: what they leave open is for the additive steps.
+    let score = wr_score([12., 16., 19.][request.query.len() % 3]);
     let timings = RecallTimings::default();
     READ_EVERY_HIT.with(|on| on.set(every));
     HYDRATE_CALLS.with(|n| n.set(0));
+    STORED_VECTORS.with(|n| n.set(0));
     let started = Instant::now();
     let rows = Retrieval::passes(&f.projection, request, vector, started + 60 * SECOND, &score, &timings);
     READ_EVERY_HIT.with(|on| on.set(false));
     let read = HYDRATE_CALLS.with(std::cell::Cell::get);
-    let status = timings.json_outcome(request, started.elapsed(), rows.as_ref().err())["status"].clone();
+    let told = timings.json_outcome(request, started.elapsed(), rows.as_ref().err());
     let rows = match rows {
         Ok(rows) => rows.iter().map(wr_stable).collect(),
         Err(error) => json!(format!("{error:?}")),
     };
-    (json!({"status": status, "rows": rows}), read)
+    let more = json!({
+        "outcome": told["additive"], "rows": told["counts"]["additive_rows"],
+        "names": told["counts"]["additive_names"], "capped": told["counts"]["lexical_scan_capped"],
+    });
+    (json!({"status": told["status"], "rows": rows, "more": more}), read)
 }
 // `WR_SEED=<n>` runs the same checks on other stores and requests.
 fn wr_seed(seed: u64) -> u64 {
     let other = std::env::var("WR_SEED").ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
     seed ^ other.wrapping_mul(0xbf58_476d_1ce4_e5b9)
 }
-// Runs one request both ways: the rows of both, and how many each read.
-fn wr_same(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], label: &str) -> (Value, usize, usize) {
+// What one request run both ways delivered and read.
+struct WrSame {
+    rows: Value,
+    read_before: usize,
+    read_after: usize,
+    /// Vectors the new code took from the database.
+    stored: usize,
+    /// Rows of the additive keyword step.
+    added: u64,
+}
+// Runs one request both ways and compares them. With `moves`, memories change and the index
+// follows while the new code runs; the old one read the store before that.
+fn wr_same(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], label: &str, moves: Option<u64>) -> WrSame {
     let (old, read_before) = wr_run(f, request, vector, true);
-    let (new, read_after) = wr_run(f, request, vector, false);
-    let brief = |v: &Value| v["rows"].as_array().map(|rows| {
-        rows.iter().map(|r| format!("{} {} {}", r["id"], r["match"], r["cosine"])).collect::<Vec<_>>()
+    INDEX_MOVES.with(|run| {
+        *run.borrow_mut() = moves.map(|mut state| {
+            let (store, projection) = (f.store.clone(), f.projection.clone());
+            Box::new(move |seqs: &[i64]| wr_move(&store, &projection, &mut state, seqs)) as Box<dyn FnMut(&[i64])>
+        });
     });
+    let (new, read_after) = wr_run(f, request, vector, false);
+    INDEX_MOVES.with(|run| *run.borrow_mut() = None);
+    let brief = |v: &Value| (v["status"].clone(), v["more"].clone(), v["rows"].as_array().map(|rows| {
+        rows.iter().map(|r| format!("{} {} {}", r["id"], r["match"], r["cosine"])).collect::<Vec<_>>()
+    }));
     assert!(new == old, "{label}: {request:?}\nbefore {:#?}\nafter {:#?}", brief(&old), brief(&new));
     assert!(read_after <= read_before, "{label}: {read_after} > {read_before}");
-    (new["rows"].clone(), read_before, read_after)
+    WrSame {
+        rows: new["rows"].clone(),
+        read_before,
+        read_after,
+        stored: STORED_VECTORS.with(std::cell::Cell::get),
+        added: new["more"]["rows"].as_u64().unwrap(),
+    }
 }
-fn wr_compare(seed: u64, behind: bool, requests: usize) {
+// Where the search index stands while a request runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WrIndex {
+    AtCut,
+    Behind,
+    MovesOn,
+}
+fn wr_compare(seed: u64, index: WrIndex, requests: usize) {
     let seed = wr_seed(seed);
     let mut state = seed;
     let f = wr_fixture(&mut state);
+    let behind = index == WrIndex::Behind;
     if behind {
         // Changed after the index was built, and too many changes for a request to catch up.
         let facts: Vec<String> = f.store.read(|tx| {
@@ -530,6 +763,7 @@ fn wr_compare(seed: u64, behind: bool, requests: usize) {
         od2_lag(&f);
     }
     let (mut before, mut after, mut delivered, mut kinds) = (0, 0, 0, std::collections::BTreeSet::new());
+    let (mut stored, mut added) = (0, 0);
     for n in 0..requests {
         let automatic = behind || sc_rng(&mut state) % 3 != 0;
         let mut query = wr_text(&mut state, 1 + n % 4);
@@ -550,17 +784,21 @@ fn wr_compare(seed: u64, behind: bool, requests: usize) {
             ..Default::default()
         };
         let vector = wr_vector(&mut state);
-        let (rows, read_before, read_after) = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"));
+        let moves = (index == WrIndex::MovesOn).then(|| sc_rng(&mut state));
+        let same = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"), moves);
         if automatic {
-            before += read_before;
-            after += read_after;
+            before += same.read_before;
+            after += same.read_after;
         }
-        for row in rows.as_array().into_iter().flatten() {
+        stored += same.stored;
+        added += same.added;
+        for row in same.rows.as_array().into_iter().flatten() {
             delivered += 1;
             kinds.insert(if row["tier"] == "raw" { "raw" } else { row["category"].as_str().unwrap() }.to_owned());
         }
     }
-    println!("WAITING_ROWS {}", json!({"seed": seed, "behind": behind, "read_before": before, "read_after": after, "delivered": delivered, "kinds": kinds}));
+    println!("WAITING_ROWS {}", json!({"seed": seed, "index": format!("{index:?}"), "read_before": before, "read_after": after,
+        "stored_vectors": stored, "added": added, "delivered": delivered, "kinds": kinds}));
     // The store must exercise what waits, and waiting must be worth it.
     assert!(delivered > requests, "{delivered}");
     for kind in ["memory", "entity_context", "media_reference", "behavioral_suggestion"] {
@@ -570,15 +808,84 @@ fn wr_compare(seed: u64, behind: bool, requests: usize) {
 }
 #[test]
 fn reading_only_needed_memories_delivers_the_same_rows() {
-    wr_compare(0x9e37_79b9_7f4a_7c15, false, 100);
+    wr_compare(0x9e37_79b9_7f4a_7c15, WrIndex::AtCut, 100);
 }
 #[test]
 fn reading_only_needed_memories_delivers_the_same_rows_on_another_store() {
-    wr_compare(0x2545_f491_4f6c_dd1d, false, 100);
+    wr_compare(0x2545_f491_4f6c_dd1d, WrIndex::AtCut, 100);
 }
 #[test]
 fn reading_only_needed_memories_delivers_the_same_rows_from_a_lagging_index() {
-    wr_compare(0xd1b5_4a32_d192_ed03, true, 60);
+    wr_compare(0xd1b5_4a32_d192_ed03, WrIndex::Behind, 60);
+}
+#[test]
+fn reading_only_needed_memories_delivers_the_same_rows_while_the_index_moves_on() {
+    wr_compare(0xa24b_aed4_963e_e407, WrIndex::MovesOn, 60);
+}
+// The additive keyword step alone, over far more of its rows than whole requests deliver.
+#[test]
+fn additive_keyword_rows_are_the_same_without_reading_each_one() {
+    let seed = wr_seed(0x60be_e2be_e120_fc15);
+    let mut state = seed;
+    let f = wr_fixture(&mut state);
+    f.projection.snapshot_until(true, false, Instant::now() + 10 * SECOND, |_, _| Ok(())).unwrap();
+    let (mut before, mut after, mut kinds) = (0, 0, std::collections::BTreeMap::<String, usize>::new());
+    for n in 0..200 {
+        let request = RecallRequest {
+            query: wr_text(&mut state, 1 + n % 5),
+            effort: "cheap".into(),
+            limit: *wr_pick(&mut state, &[1, 2, 6, 6]),
+            automatic: true,
+            scope: wr_pick(&mut state, &[None, None, Some("personal"), Some("professional")]).map(str::to_owned),
+            explain: n % 2 == 0,
+            ..Default::default()
+        };
+        let (vector, score) = (wr_vector(&mut state), wr_score(*wr_pick(&mut state, &[8., 12., 16.])));
+        let free = 1 + sc_rng(&mut state) as usize % request.limit;
+        f.store.read(|tx| {
+            // Some memories are delivered already.
+            let ids: Vec<String> = tx.sql()
+                .prepare("SELECT DISTINCT id FROM node_versions UNION ALL SELECT id FROM candidates ORDER BY 1")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let skip: HashSet<String> = ids.into_iter().filter(|_| sc_rng(&mut state) % 5 == 0).collect();
+            let rows = keyword_ids(tx, &literal(&request.query, true), AUTOMATIC_LEXICAL_SCAN, request.scope.as_deref(), None)?;
+            let cached = (n % 3 != 0).then_some(rows.as_slice());
+            let run = |every: bool| {
+                let timings = RecallTimings::default();
+                let inputs = PassInputs {
+                    tx, db: tx.sql(), index: Some(&f.projection), request: &request, scope: request.scope.as_deref(),
+                    period: &None, limit: request.limit, vector: &vector, archive: false, at: Utc::now(),
+                    deadline: Instant::now() + 60 * SECOND, score: Some(&score), timings: &timings,
+                    hydrated: &Hydrations::new(&timings),
+                };
+                HYDRATE_CALLS.with(|n| n.set(0));
+                let mut extras = if every {
+                    extras_reading_every_row(&inputs, None, &skip, cached)?
+                } else {
+                    Retrieval::lexical_extras(&inputs, None, &skip, cached, free)?
+                };
+                let read = HYDRATE_CALLS.with(std::cell::Cell::get);
+                let ids = extras.keys().cloned().collect();
+                validate_text_passages(tx.sql(), &mut extras, free, inputs.deadline, inputs.score, &ids, request.explain)?;
+                extras.retain(|_, row| automatic_allowed(tx.sql(), row).unwrap());
+                let capped = timings.json(&request, Duration::ZERO)["counts"]["lexical_scan_capped"].clone();
+                Ok::<_, Error>((extras, capped, read))
+            };
+            let ((old, old_capped, read_before), (new, new_capped, read_after)) = (run(true)?, run(false)?);
+            assert_eq!(old, new, "seed {seed} request {n}: {request:?}, {free} free");
+            assert_eq!(old_capped, new_capped, "seed {seed} request {n}: {request:?}");
+            before += read_before;
+            after += read_after;
+            for row in new.values() {
+                *kinds.entry(format!("{}/{}", row["tier"].as_str().unwrap_or("fact"), row["type"].as_str().unwrap())).or_default() += 1;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    println!("ADDITIVE_ROWS {}", json!({"seed": seed, "read_before": before, "read_after": after, "kept": kinds}));
+    assert!(kinds.values().sum::<usize>() > 200 && kinds.len() > 3, "{kinds:?}");
+    // Files and lessons are read as before: the scorer does not choose among them.
+    assert!(after < before, "{after} of {before} rows still read");
 }
 // A store of messages alone: the last passage the scorer takes is often the last row.
 #[test]
@@ -627,16 +934,17 @@ fn reading_only_needed_raw_passages_delivers_the_same_rows() {
             ..Default::default()
         };
         let vector = wr_vector(&mut state);
-        let (rows, read_before, read_after) = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"));
-        before += read_before;
-        after += read_after;
-        for row in rows.as_array().unwrap() {
+        let same = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"), None);
+        before += same.read_before;
+        after += same.read_after;
+        for row in same.rows.as_array().unwrap() {
             *delivered.entry(row["match"].as_str().unwrap().to_owned()).or_default() += 1;
         }
     }
     println!("RAW_PASSAGES {}", json!({"seed": seed, "read_before": before, "read_after": after, "delivered": delivered}));
+    // `WR_SEED` can pick a store without a passage found by its words alone.
     for route in ["semantic", "keyword", "hybrid"] {
-        assert!(delivered.contains_key(route), "{route} never delivered: {delivered:?}");
+        assert!(delivered.contains_key(route) || std::env::var_os("WR_SEED").is_some(), "{route} never delivered: {delivered:?}");
     }
     assert!(after * 3 < before, "{after} of {before} passages still read");
 }

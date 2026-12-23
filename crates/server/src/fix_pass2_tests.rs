@@ -321,31 +321,75 @@ fn coverage_frequency(variant: &str, high: f32, every: u32) {
         json!({"variant": variant, "facts": n, "prompts": prompts.len(), "lexical_scan_capped": capped, "name_index": name_index, "rows": rows})
     );
 }
-// Debate 2 item 3 fallback: the J3 early skip of already-delivered node/candidate rows is
-// identical output (rows, order, connections, status, additive outcome) to the read-then-skip
-// order on every differential and goal-fixture case; prints how many reads it avoided.
+// Every differential case, with the additive keyword rows read the previous way (each one from
+// the database before the scorer) and the present one: the same rows, status and counts.
 #[test]
-fn j3_early_skip_of_delivered_rows_is_identical_output() {
-    let mut trimmed = 0;
+fn additive_keyword_rows_are_identical_on_every_differential_case() {
+    let (mut added, mut before, mut after) = (0, 0, 0);
     for case in dc_cases() {
-        let view = |rows: &Result<Vec<Value>>, t: &RecallTimings| {
-            let v = t.json_outcome(&RecallRequest { automatic: true, ..Default::default() }, std::time::Duration::ZERO, rows.as_ref().err());
-            // Stable fields only: decay and scores move with the clock between the two runs.
+        let mut run = |every: bool| {
+            READ_EVERY_HIT.with(|on| on.set(every));
+            HYDRATE_CALLS.with(|n| n.set(0));
+            let (rows, timings) = dc_run(&case);
+            READ_EVERY_HIT.with(|on| on.set(false));
+            let told = timings.json_outcome(&RecallRequest { automatic: true, ..Default::default() }, Duration::ZERO, rows.as_ref().err());
+            added += told["counts"]["additive_rows"].as_u64().unwrap();
+            // Decay and scores move with the clock between the two runs.
             let rows = rows.as_ref().ok().map(|rows| rows.iter().map(|r| json!({
                 "id": r["id"], "text": r["text"], "match": r["match"], "category": r["category"],
                 "historical": r["historical"], "connections": gf_connections(r),
             })).collect::<Vec<_>>());
-            json!({"rows": rows, "status": v["status"], "additive": v["additive"], "counts": v["counts"]})
+            let counts = ["returned", "additive_rows", "additive_names", "lexical_scan_capped"].map(|c| told["counts"][c].clone());
+            (json!({"rows": rows, "status": told["status"], "additive": told["additive"], "counts": counts}), HYDRATE_CALLS.with(std::cell::Cell::get))
         };
-        J3_TRIM_OFF.with(|o| o.set(true));
-        let (old, t_old) = dc_run(&case);
-        J3_TRIM_OFF.with(|o| o.set(false));
-        J3_TRIMMED.with(|n| n.set(0));
-        let (new, t_new) = dc_run(&case);
-        let n = J3_TRIMMED.with(std::cell::Cell::get);
-        trimmed += n;
-        assert_eq!(view(&old, &t_old), view(&new, &t_new), "{}", case.case);
-        println!("J3TRIM {} skipped_reads={n}", case.case);
+        let ((old, read_before), (new, read_after)) = (run(true), run(false));
+        assert_eq!(old, new, "{}", case.case);
+        before += read_before;
+        after += read_after;
     }
-    println!("J3TRIM total skipped_reads={trimmed}");
+    println!("ADDITIVE_CASES {}", json!({"added": added, "read_before": before, "read_after": after}));
+    assert!(added > 0 && after < before, "{added} rows added, {after} of {before} read");
+}
+// What the search index says of a keyword row only chooses what to look at: the row is checked
+// live before it is offered.
+#[test]
+fn a_keyword_row_the_index_wrongly_offers_is_not_delivered() {
+    let case = dc_cases().into_iter().find(|c| c.case == "refill_after_rejection_beyond_window").unwrap();
+    let target = case.roles[0].0.as_str();
+    let delivered = |rows: Result<Vec<Value>>| rows.unwrap().iter().any(|r| r["id"] == target);
+    assert!(delivered(dc_run(&case).0));
+    // All its evidence is a tool's instructions now, and no event tells the index.
+    case.f.store.write(|tx| {
+        tx.sql().execute_batch("DROP TRIGGER episodes_no_update")?;
+        let changed = tx.sql().execute(
+            "UPDATE episodes SET source='native:fixture:codex',kind='developer' WHERE id IN (SELECT episode_id FROM graph_evidence WHERE target=?)",
+            [target],
+        )?;
+        assert_eq!(changed, 1);
+        Ok(())
+    }).unwrap();
+    assert!(!delivered(dc_ask(&case).0));
+}
+// A recall answers as of its own cut. An index that has moved on says what a row is now, so its
+// word on that is not taken.
+#[test]
+fn a_keyword_row_forgotten_during_a_recall_is_still_judged_as_of_its_cut() {
+    let case = dc_cases().into_iter().find(|c| c.case == "refill_after_rejection_beyond_window").unwrap();
+    let target = case.roles[0].0.clone();
+    let delivered = |rows: Result<Vec<Value>>| rows.unwrap().iter().any(|r| r["id"] == target.as_str());
+    assert!(delivered(dc_run(&case).0));
+    dc_commit(&case.f);
+    let (store, projection, id) = (case.f.store.clone(), case.f.projection.clone(), target.clone());
+    let mut forget = Some(move || {
+        store.write(|tx| {
+            tx.sql().execute("INSERT INTO forgotten_targets VALUES(?,'dc-c','node')", [&id])?;
+            tx.touch_target(&id)
+        }).unwrap();
+        projection.snapshot_until(true, false, Instant::now() + 10 * SECOND, |_, _| Ok(())).unwrap();
+    });
+    INDEX_MOVES.with(|run| *run.borrow_mut() = Some(Box::new(move |_| if let Some(forget) = forget.take() { forget() })));
+    let during = dc_ask(&case).0;
+    INDEX_MOVES.with(|run| *run.borrow_mut() = None);
+    assert!(delivered(during));
+    assert!(!delivered(dc_ask(&case).0));
 }
