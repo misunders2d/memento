@@ -423,6 +423,34 @@ def test_heartbeat_renews_all_claimed_work_and_marks_lost():
     assert not leases.is_lost('one')
 
 
+@pytest.mark.parametrize('missed', [1, 100])
+def test_only_a_lease_about_to_end_counts_as_unreachable(missed):
+    calls, answered = [], threading.Event()
+
+    class Service:
+        def post(self, path, value):
+            calls.append(path)
+            if len(calls) <= missed:
+                raise runner.RunnerError('service_rejected')
+            answered.set()
+            return {'renewed': True}
+
+    leases = runner.Leases(Service(), [{'id': 'one', 'owner': 'a'}], .4)
+    leases.thread.start()
+    try:
+        if missed == 1:
+            assert answered.wait(2) and not leases.is_lost('one')
+        else:
+            limit = time.monotonic() + 2
+            while not leases.is_lost('one'):
+                assert time.monotonic() < limit
+                time.sleep(.01)
+            assert len(calls) >= 2 and leases.lost_reason('one') == 'unreachable'
+    finally:
+        leases.stop.set()
+        leases.thread.join()
+
+
 def test_every_frozen_server_validation_code_is_a_safe_host_diagnostic():
     codes = json.loads((Path(__file__).parents[1] / 'crates/domain/src/pipeline_assets/validation-codes.json').read_text())
     assert set(codes) - runner.WORK_REJECTION_CODES == set()

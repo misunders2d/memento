@@ -565,6 +565,8 @@ class Leases:
         self.active = {item['id']: item['owner'] for item in work}
         # ident -> 'rejected' (service answered renewed=false) or 'unreachable' (no answer).
         self.lost = {}
+        # (ident, owner) -> when the service last confirmed the lease.
+        self.confirmed = {(item['id'], item['owner']): time.monotonic() for item in work}
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -573,11 +575,17 @@ class Leases:
         while not self.stop.wait(self.seconds / 4):
             with self.lock:
                 items = list(self.active.items())
-            for ident, owner in items:
+            self.confirmed = {item: self.confirmed.get(item, time.monotonic()) for item in items}
+            for item in items:
+                ident, owner = item
                 try:
                     reason = None if self.service.post('/work/renew', {'id': ident, 'owner': owner}).get('renewed') is True else 'rejected'
+                    self.confirmed[item] = time.monotonic()
                 except RunnerError:
-                    reason = 'unreachable'
+                    # One unanswered renewal leaves the lease valid: only give up
+                    # when it would end before another renewal could be answered.
+                    waited = time.monotonic() - self.confirmed[item]
+                    reason = 'unreachable' if waited > self.seconds * 3 / 4 else None
                 if reason:
                     with self.lock:
                         self.lost.setdefault(ident, reason)
