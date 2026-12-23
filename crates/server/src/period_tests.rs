@@ -172,7 +172,7 @@ fn period_excludes_rounded_boundary_neighbours_before_search_limits() {
     let period = Period::of(&request).unwrap().unwrap();
     let admitted = f.store.read(|tx| period::eligible(tx, &period, None)).unwrap();
     assert_eq!(serde_json::from_str::<Vec<String>>(&admitted.ids_json).unwrap(), [inside.clone()]);
-    assert_eq!(admitted.points.len(), 1);
+    assert_eq!(admitted.points.concat().len(), 1);
     assert_eq!(ids(&semantic(&f, &request)), [inside.clone()]);
     // The same exact eligible IDs fence lexical admission before its bm25 cut.
     assert_eq!(ids(&semantic(&f, &period_request("boundary", 1, Some(WEEK_START), Some(WEEK_END), None))), [inside]);
@@ -308,56 +308,6 @@ fn raw_history(f: &mut Fixture, count: usize, bytes: usize) {
         Ok(json!({}))
     }).unwrap();
 }
-fn plan(f: &Fixture, period: &Period) -> Vec<(i64, i64, String)> {
-    f.store.read(|tx| {
-        let mut statement = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {} SELECT id FROM in_range", period.sql()))?;
-        let (since, until) = period.sql_bounds();
-        Ok(statement.query_map(params![since, until, Option::<String>::None], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).unwrap()
-}
-/// Plan lines below the node whose detail is exactly `root`.
-fn subtree(plan: &[(i64, i64, String)], root: &str) -> Vec<String> {
-    let top = plan.iter().find(|(_, _, detail)| detail == root).unwrap_or_else(|| panic!("{root}: {plan:?}")).0;
-    let mut ids = std::collections::HashSet::from([top]);
-    let mut lines = Vec::new();
-    for (id, parent, detail) in plan {
-        if ids.contains(parent) {
-            ids.insert(*id);
-            lines.push(detail.clone());
-        }
-    }
-    lines
-}
-
-#[test]
-fn period_lookup_starts_from_current_memories_through_covering_indexes() {
-    let f = Fixture::new();
-    for (since, until) in [(Some(WEEK_START), Some(WEEK_END)), (Some(WEEK_START), None), (None, Some(WEEK_END))] {
-        let lines = plan(&f, &Period::of(&period_request("", 10, since, until, None)).unwrap().unwrap());
-        let text = lines.iter().map(|(_, _, detail)| detail.as_str()).collect::<Vec<_>>().join("\n");
-        println!("{since:?} {until:?}\n{text}");
-        // The window contributes sequence numbers only, from the expression index.
-        assert!(subtree(&lines, "MATERIALIZE win").iter().any(|line| line.starts_with("SEARCH e USING COVERING INDEX episodes_activity")), "{text}");
-        // Current identities and their evidence are probed without reading an
-        // episode, node or candidate row (so no large raw text is walked).
-        for root in ["MATERIALIZE touched", "MATERIALIZE media"] {
-            for line in subtree(&lines, root) {
-                let table = line.split_whitespace().nth(1).unwrap_or("");
-                if (line.starts_with("SEARCH ") || line.starts_with("SCAN ")) && ["e", "g", "node_versions", "candidates"].contains(&table) {
-                    assert!(line.contains("COVERING INDEX"), "{root}: {line}\n{text}");
-                    // Window membership filters the evidence lookup; it must not
-                    // become a per-window-row `rowid` seek inside every probe.
-                    assert!(!line.contains("rowid="), "{root}: {line}\n{text}");
-                }
-            }
-        }
-        // Never a full raw-history or evidence-table scan.
-        for table in ["e", "episodes", "g", "graph_evidence"] {
-            assert!(lines.iter().all(|(_, _, line)| !(line == &format!("SCAN {table}") || line.starts_with(&format!("SCAN {table} ")))), "{table}: {text}");
-        }
-    }
-}
-
 #[test]
 fn period_lookup_cost_follows_current_memory_evidence_not_raw_history() {
     let mut f = Fixture::new();
@@ -391,6 +341,8 @@ fn period_lookup_cost_follows_current_memory_evidence_not_raw_history() {
     let request = period_request("", 10, Some(WEEK_START), Some(WEEK_END), None);
     let period = Period::of(&request).unwrap().unwrap();
     let measure = |f: &Fixture| f.store.read(|tx| {
+        // Mapped pages are not counted.
+        tx.sql().execute_batch("PRAGMA mmap_size=0")?;
         page_fetches(tx);
         let eligible = period::eligible(tx, &period, None)?;
         let eligible_pages = page_fetches(tx);
@@ -417,6 +369,12 @@ fn period_lookup_cost_follows_current_memory_evidence_not_raw_history() {
     // only window index pages, not a per-record row read.
     assert!(eligible_pages < raw as i64 && list_pages < raw as i64, "{eligible_pages} {list_pages}");
     assert!(more_eligible_pages - eligible_pages < raw as i64 / 20 && more_list_pages - list_pages < raw as i64 / 20, "{eligible_pages}->{more_eligible_pages} {list_pages}->{more_list_pages}");
+    // Once the service has dated them, the sources are not read again.
+    while crate::memory_dates::step(&f.store, 500).unwrap() {}
+    let (stored, stored_pages, _, _) = measure(&f);
+    println!("dated: eligible pages {stored_pages}");
+    assert_eq!((stored.ids_json.len(), stored.points), (eligible.ids_json.len(), eligible.points));
+    assert!(stored_pages * 2 < eligible_pages, "{eligible_pages}->{stored_pages}");
 }
 
 #[test]
@@ -482,6 +440,12 @@ fn period_prefilter_synthetic_scale_timing() {
     }).unwrap();
     println!("populated {messages} dated messages, {raw} raw native records of {raw_bytes} bytes, {nodes} \
         nodes with history, {candidates} candidates in {:?}", begun.elapsed());
+    let begun = Instant::now();
+    let mut batches = 1;
+    while crate::memory_dates::step(&f.store, 128).unwrap() {
+        batches += 1;
+    }
+    println!("dated in {batches} batches, {:?}", begun.elapsed());
     for (label, since, until) in [
         ("14 days", Some(end - chrono::Duration::days(14)), None),
         ("90 days", Some(end - chrono::Duration::days(90)), None),
@@ -503,6 +467,6 @@ fn period_prefilter_synthetic_scale_timing() {
             Ok((eligible, eligible_pages, eligible_time, listed, page_fetches(tx), timed.elapsed()))
         }).unwrap();
         println!("{label}: eligible ids={} points={} pages={eligible_pages} in {eligible_time:?}; period-only \
-            list={} pages={list_pages} in {list_time:?}", serde_json::from_str::<Vec<String>>(&eligible.ids_json).unwrap().len(), eligible.points.len(), listed.len());
+            list={} pages={list_pages} in {list_time:?}", serde_json::from_str::<Vec<String>>(&eligible.ids_json).unwrap().len(), eligible.points.concat().len(), listed.len());
     }
 }

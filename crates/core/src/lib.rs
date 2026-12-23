@@ -7,6 +7,7 @@ pub mod compression;
 pub use compact::compact_worker;
 pub mod error;
 pub mod invalidation;
+pub mod memory_dates;
 pub mod raw;
 pub mod store;
 pub mod types;

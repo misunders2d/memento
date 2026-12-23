@@ -731,15 +731,16 @@ impl Retrieval {
             Pool::Ordinary
         };
         // Eligibility precedes the top-n cut: out-of-period neighbours never take slots.
-        let points = period
-            .as_ref()
-            .map(|(_, eligible)| eligible.points.as_slice());
+        let points = period.as_ref().map(|(_, eligible)| &eligible.points);
         let mut curated = Vec::new();
-        for (kind, stage) in [
+        for (i, (kind, stage)) in [
             ("node", Stage::SearchNode),
             ("candidate", Stage::SearchCandidate),
             ("segment", Stage::SearchSegment),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let started = Instant::now();
             let hits = view.search_within(
                 Tier::Hot,
@@ -749,7 +750,7 @@ impl Retrieval {
                 pool,
                 request.scope.as_deref(),
                 None,
-                points,
+                points.map(|points| points[i].as_slice()),
             );
             timings.lap(stage, started);
             curated.extend(hits?);

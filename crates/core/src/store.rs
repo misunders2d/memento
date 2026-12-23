@@ -372,6 +372,13 @@ impl Store {
             tx.execute_batch(include_str!("recall_population.sql"))?;
             tx.commit()?;
         }
+        // Date-range recall's stored source dates (disposable derived state): created empty, then
+        // filled by the service while it runs. A healthy reopen only reads.
+        if !crate::memory_dates::ready(&db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            crate::memory_dates::create(&tx)?;
+            tx.commit()?;
+        }
         let blobs = crate::blobs::BlobStore::new(directory.join("blobs"))?;
         Ok(Arc::new(Self {
             blobs,

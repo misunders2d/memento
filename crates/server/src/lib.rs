@@ -11,6 +11,7 @@ pub mod indexing;
 mod legacy_text;
 pub mod mcp;
 mod media_input;
+mod memory_dates;
 mod memory_log;
 mod name_index;
 pub mod operational_status;
@@ -451,7 +452,7 @@ impl AppState {
             // Stored memories only: no raw-history route or fallback.
             if request.query.trim().is_empty() {
                 let at = chrono::Utc::now();
-                return self.store.read(|tx| period::list(tx, request, &period, at));
+                return self.store.read_until(deadline, |tx| period::list(tx, request, &period, at));
             }
             return self
                 .recall

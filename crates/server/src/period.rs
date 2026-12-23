@@ -4,11 +4,14 @@
 //! import, extraction, promotion and citation times never qualify, and unknown
 //! source dates never match a requested period. Raw `since`/`source` evidence
 //! filtering is a separate contract.
-use crate::{RecallRequest, records, retrieval};
+use crate::{
+    RecallRequest,
+    memory_dates::{self, CANDIDATE, Dated},
+    records, retrieval,
+};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use memento_ann::eligibility::{ACTIVE_CANDIDATE, visible_sql};
 use memento_core::{Error, ReadTxn, Result, utc_time};
-use rusqlite::params;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -60,118 +63,96 @@ impl Period {
     }
     /// SQLite julianday compares at millisecond resolution. Widen each bound by
     /// one millisecond so the indexed prefilter is a superset; `contains` decides.
-    pub(crate) fn sql_bounds(&self) -> (Option<String>, Option<String>) {
+    fn sql_bounds(&self) -> (Option<String>, Option<String>) {
         let text = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Millis, true);
         (
             self.since.map(|at| text(at - Duration::milliseconds(1))),
             self.until.map(|at| text(at + Duration::milliseconds(1))),
         )
     }
-    /// `in_range(id, kind, version, latest)` over current eligible memories.
-    /// Work starts from current memory identities, never from raw history:
-    /// `episodes.occurred_at` is stored after the potentially large `text`
-    /// column, so reading it walks that row's overflow pages. `win` therefore
-    /// takes only window sequence numbers from the `episodes_activity`
-    /// expression index, and `touched` probes each current version's evidence
-    /// through covering primary/unique-key lookups without reading episode rows.
-    /// The unary `+` keeps window membership a filter on that `id` lookup:
-    /// as an index constraint SQLite would seek once per window row per probe.
-    /// Both are supersets (a known date equals the indexed coalesce). Only
-    /// touched memories read their evidence dates for the exact latest known
-    /// original source. Captured media use their newest active reference,
-    /// matching recall's reported media source time.
-    pub(crate) fn sql(&self) -> String {
-        let activity = "julianday(coalesce(e.occurred_at,e.captured_at))";
-        let mut window = Vec::new();
-        let mut latest = Vec::new();
-        if self.since.is_some() {
-            window.push(format!("{activity}>=julianday(?1)"));
-            latest.push("d.latest>=julianday(?1)");
-        }
-        if self.until.is_some() {
-            window.push(format!("{activity}<julianday(?2)"));
-            latest.push("d.latest<julianday(?2)");
-        }
-        let window = window.join(" AND ");
-        let latest = latest.join(" AND ");
-        let known = "e.occurred_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM forgotten_sources f WHERE \
-            f.source=e.source AND f.event_id=e.event_id)";
-        let node = format!(
-            "n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) \
-            AND NOT EXISTS (SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?3 IS \
-            NULL OR EXISTS (SELECT 1 FROM json_each(n.scope) WHERE value=?3))",
-            visible_sql("n.id")
-        );
-        format!(
-            "WITH win AS MATERIALIZED (SELECT e.seq FROM episodes e WHERE {window}),\
-             touched AS MATERIALIZED (SELECT p.target,p.kind,p.version FROM (\
-             SELECT id AS target,'node' AS kind,max(version) AS version FROM node_versions GROUP BY id \
-             UNION ALL SELECT id,'candidate',1 FROM candidates) p \
-             WHERE EXISTS (SELECT 1 FROM graph_evidence g CROSS JOIN episodes e ON e.id=g.episode_id WHERE g.target=p.target AND g.version=p.version AND +e.seq IN (SELECT seq FROM win))),\
-             dated AS MATERIALIZED (SELECT t.target,t.kind,t.version,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g CROSS JOIN episodes e ON e.id=g.episode_id WHERE g.target=t.target AND g.version=t.version AND {known}) AS latest FROM touched t),\
-             media AS MATERIALIZED (SELECT cm.node_id FROM captured_media cm WHERE cm.node_id IS NOT NULL AND EXISTS (SELECT 1 FROM captured_media_refs r CROSS JOIN episodes e ON e.id=r.episode_id WHERE r.sha256=cm.sha256 AND +e.seq IN (SELECT seq FROM win)) GROUP BY cm.node_id),\
-             media_dated AS MATERIALIZED (SELECT m.node_id AS target,(SELECT max(julianday(e.occurred_at)) FROM captured_media cm JOIN captured_media_refs r ON r.sha256=cm.sha256 JOIN episodes e ON e.id=r.episode_id WHERE cm.node_id=m.node_id AND {known}) AS latest FROM media m),\
-             in_range AS (\
-             SELECT n.id,'node' AS kind,n.version,d.latest FROM dated d CROSS JOIN node_versions n ON n.id=d.target AND n.version=d.version WHERE d.kind='node' AND NOT EXISTS (SELECT 1 FROM captured_media cm WHERE cm.node_id=n.id) AND {latest} AND {node} \
-             UNION ALL SELECT n.id,'node',n.version,d.latest FROM media_dated d CROSS JOIN node_versions n ON n.id=d.target WHERE {latest} AND {node} \
-             UNION ALL SELECT c.id,'candidate',1,d.latest FROM dated d CROSS JOIN candidates c ON c.id=d.target WHERE d.kind='candidate' AND {latest} AND {ACTIVE_CANDIDATE} AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(c.scope) WHERE value=?3)))"
-        )
-    }
-    fn rows(&self, tx: &ReadTxn<'_>, select: &str, scope: Option<&str>) -> Result<Vec<Value>> {
+    fn bounds(&self, db: &Connection) -> Result<Bounds> {
         let (since, until) = self.sql_bounds();
-        records::rows(
-            tx.sql(),
-            &format!("{} {select}", self.sql()),
-            params![since, until, scope],
-        )
+        Ok(db.query_row(
+            "SELECT julianday(?1),julianday(?2),julianday(?1,'+0.003 seconds'),julianday(?2,'-0.003 seconds')",
+            [since, until],
+            |r| {
+                let at = |i, open| Ok::<f64, rusqlite::Error>(r.get::<_, Option<f64>>(i)?.unwrap_or(open));
+                Ok(Bounds {
+                    since: at(0, f64::MIN)?,
+                    until: at(1, f64::MAX)?,
+                    near_since: at(2, f64::MIN)?,
+                    near_until: at(3, f64::MAX)?,
+                })
+            },
+        )?)
     }
+}
+/// Widened bounds as stored dates are compared (`memory_dates`); an open side has no bound.
+struct Bounds {
+    since: f64,
+    until: f64,
+    near_since: f64,
+    near_until: f64,
+}
+/// The dated memory as recall shows it, if it still does.
+fn record(db: &Connection, row: &Dated) -> Result<Option<Value>> {
+    let mut found = if row.kind == CANDIDATE {
+        records::candidate(db, &row.id)?
+    } else {
+        let version: Option<i64> = db
+            .prepare_cached("SELECT max(version) FROM node_versions WHERE id=?1")?
+            .query_row([&row.id], |r| r.get(0))?;
+        records::node(db, &row.id, version.unwrap_or(0))?
+    };
+    if let Some(row) = &mut found {
+        if !records::media_sources(db, row)? {
+            return Ok(None);
+        }
+    }
+    Ok(found)
 }
 /// Memory IDs eligible by date plus their current search points. Restricting
 /// the existing exact ANN search to these points keeps a strong in-period
 /// match from being starved by closer out-of-period neighbours.
 pub struct Eligible {
     pub ids_json: String,
-    pub points: Vec<u64>,
+    /// By search kind: memories, candidates, parts of files.
+    pub points: [Vec<u64>; 3],
 }
 pub fn eligible(tx: &ReadTxn<'_>, period: &Period, scope: Option<&str>) -> Result<Eligible> {
+    let db = tx.sql();
+    let bounds = period.bounds(db)?;
     let mut ids = HashSet::new();
-    let mut points = Vec::new();
+    let mut points = <[Vec<u64>; 3]>::default();
     let mut checked = HashMap::new();
-    // Only rows near a widened bound need exact source hydration. Keep those
-    // false positives out of both ANN and lexical admission before their limits,
-    // rather than discarding them after they have crowded out valid matches.
-    let boundary = "((?1 IS NOT NULL AND r.latest<=julianday(?1,'+0.003 seconds')) OR (?2 IS NOT NULL AND \
-        r.latest>=julianday(?2,'-0.003 seconds')))";
-    for row in period.rows(tx, &format!("SELECT r.id,r.kind,r.version,i.seq,{boundary} AS boundary FROM in_range r LEFT JOIN vector_items i ON i.target=r.id AND i.kind=r.kind \
-         UNION ALL SELECT r.id,r.kind,r.version,i.seq,{boundary} AS boundary FROM in_range r JOIN segments s ON s.node_id=r.id JOIN vector_items i ON i.target=s.id AND i.kind='segment'"), scope)? {
-        let id = row["id"].as_str().unwrap_or("");
-        if row["boundary"].as_i64() == Some(1) {
-            if !checked.contains_key(id) {
-                let record = if row["kind"] == "candidate" {
-                    records::candidate(tx.sql(), id)?
-                } else {
-                    records::node(tx.sql(), id, row["version"].as_i64().unwrap_or(0))?
-                };
+    memory_dates::walk(tx, bounds.since, bounds.until, |row| {
+        if !row.within(scope) {
+            return Ok(true);
+        }
+        // Only rows near a widened bound need exact source hydration. Keep those
+        // false positives out of both ANN and lexical admission before their limits,
+        // rather than discarding them after they have crowded out valid matches.
+        if row.latest <= bounds.near_since || row.latest >= bounds.near_until {
+            if !checked.contains_key(&row.id) {
                 let mut within = false;
-                if let Some(mut record) = record {
-                    if records::media_sources(tx.sql(), &mut record)? {
-                        retrieval::finish(tx.sql(), &mut record, Utc::now())?;
-                        within = period.contains(&record["source_occurred_at"]);
-                    }
+                if let Some(mut record) = record(db, row)? {
+                    retrieval::finish(db, &mut record, Utc::now())?;
+                    within = period.contains(&record["source_occurred_at"]);
                 }
-                checked.insert(id.to_owned(), within);
+                checked.insert(row.id.clone(), within);
             }
-            if !checked[id] {
-                continue;
+            if !checked[&row.id] {
+                return Ok(true);
             }
         }
-        if let Some(seq) = row["seq"].as_u64() {
-            points.push(seq);
+        if let (Ok(kind), Ok(point)) = (usize::try_from(row.kind), u64::try_from(row.point)) {
+            points[kind].push(point);
         }
-        ids.insert(id.to_owned());
-    }
-    points.sort_unstable();
-    points.dedup();
+        if !ids.contains(&row.id) {
+            ids.insert(row.id.clone());
+        }
+        Ok(true)
+    })?;
     let ids_json = serde_json::to_string(&ids)?;
     Ok(Eligible { ids_json, points })
 }
@@ -184,33 +165,29 @@ pub fn list(
 ) -> Result<Vec<Value>> {
     let db = tx.sql();
     let scope = request.scope.as_deref();
+    let bounds = period.bounds(db)?;
     let mut output = Vec::new();
-    for item in period.rows(
-        tx,
-        "SELECT id,kind,version FROM in_range ORDER BY latest DESC,id",
-        scope,
-    )? {
+    let mut last = String::new();
+    memory_dates::walk(tx, bounds.since, bounds.until, |dated| {
         if output.len() == request.limit {
-            break;
+            return Ok(false);
         }
-        let id = item["id"].as_str().unwrap_or("");
-        let row = if item["kind"] == "candidate" {
-            records::candidate(db, id)?
-        } else {
-            records::node(db, id, item["version"].as_i64().unwrap_or(0))?
+        // The search points of one memory follow each other.
+        if dated.id == last || !dated.within(scope) {
+            return Ok(true);
+        }
+        last.clone_from(&dated.id);
+        let Some(mut row) = record(db, dated)? else {
+            return Ok(true);
         };
-        let Some(mut row) = row else { continue };
-        if !records::media_sources(db, &mut row)? {
-            continue;
-        }
         retrieval::finish(db, &mut row, at)?;
         if !period.contains(&row["source_occurred_at"]) {
-            continue;
+            return Ok(true);
         }
         if request.effort != "cheap" && row["tier"] == "durable" {
             row["related"] = json!(records::related(
                 db,
-                id,
+                &dated.id,
                 if request.effort == "deep" { 2 } else { 1 },
                 scope
             )?);
@@ -219,6 +196,11 @@ pub fn list(
         fields.remove("_full_text");
         records::merge(&mut row, json!({"match":"period","score":0.0}));
         output.push(row);
-    }
+        Ok(true)
+    })?;
     Ok(output)
 }
+
+#[cfg(test)]
+#[path = "period_main_copy.rs"]
+mod main_copy;

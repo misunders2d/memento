@@ -602,6 +602,11 @@ impl Application {
                 .map_err(|_| Error::Unavailable("Background worker is unavailable"))? =
                 Some(worker);
         }
+        services
+            .threads
+            .lock()
+            .map_err(|_| Error::Unavailable("Service lifecycle is unavailable"))?
+            .push(crate::memory_dates::follow_in_background(name_store.clone(), services.stop.clone())?);
         // Registered before serving: until this build is ready, requests keep main's name
         // selection alone and report `name_index: building`; they never build it.
         let name_uuid = crate::name_index::register(&name_store)?;
@@ -631,7 +636,7 @@ impl Drop for Application {
         self.close();
     }
 }
-fn pause(stop: &AtomicBool, duration: Duration) {
+pub(crate) fn pause(stop: &AtomicBool, duration: Duration) {
     let until = Instant::now() + duration;
     while !stop.load(Ordering::Acquire) && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
