@@ -28,6 +28,8 @@ use std::{
 };
 const BATCH: usize = 256;
 const FOREGROUND_EVENTS: usize = 512;
+/// Longest a few archive changes wait for their save (`Projection::due`).
+const SAVE_EVERY: Duration = Duration::from_secs(60);
 // Disposable profile fence: v4 enables HNSW (m=16, ACORN filtered search) and tier-aware memory placement.
 const PROJECTION_FORMAT: u32 = 4;
 fn unavailable() -> Error {
@@ -787,6 +789,25 @@ impl Projection {
         check(deadline)?;
         Ok(through == cut)
     }
+    /// Whether a background step on `tier` is worth its save, `since` after its last one.
+    /// Every save forces each segment of the shard to disk, however few points changed: with
+    /// one new episode every couple of seconds the archive was saved without a break, and
+    /// everything else waited for that disk. Changes therefore wait for a full batch or for
+    /// `SAVE_EVERY`; unfinished or failed work continues at once. Answers do not change: a
+    /// search applies what still waits before it reads.
+    pub fn due(&self, tier: Tier, since: Duration) -> Result<bool> {
+        if !self.ready(tier) {
+            return Ok(true);
+        }
+        let waiting: usize = self.store.read(|tx| {
+            Ok(tx.sql().query_row(
+                "SELECT count(*) FROM (SELECT 1 FROM projection_events WHERE tier=? LIMIT ?)",
+                params![tier.as_str(), BATCH],
+                |r| r.get(0),
+            )?)
+        })?;
+        Ok(waiting >= BATCH || (waiting > 0 && since >= SAVE_EVERY))
+    }
     /// One short background step. Large backlogs are never reported healthy-empty.
     pub fn synchronize(&self, tier: Tier) -> Result<bool> {
         self.synchronize_with(tier, optimize)
@@ -1522,6 +1543,35 @@ mod recovery_tests {
         assert!(dirty());
         assert!(index.synchronize(Tier::Hot).unwrap());
         assert!(!dirty());
+    }
+    // The archive's save forces every segment to disk, so its background step waits for a
+    // full batch or a minute; a search must not notice.
+    #[test]
+    fn few_changes_wait_for_a_save_but_not_for_a_search() {
+        let (_dir, store, index) = fixture();
+        let second = Duration::from_secs(1);
+        assert!(index.due(Tier::Hot, Duration::ZERO).unwrap(), "nothing built yet");
+        add(&store, "old", 1, 0.5);
+        index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+        assert!(!index.due(Tier::Hot, SAVE_EVERY).unwrap(), "nothing to save");
+        add(&store, "new", 2, 0.6);
+        assert!(!index.due(Tier::Hot, SAVE_EVERY - second).unwrap());
+        assert!(index.due(Tier::Hot, SAVE_EVERY).unwrap());
+        assert_eq!(top(&index).unwrap(), "new", "a search applies what waits");
+        assert!(index.synchronize(Tier::Hot).unwrap());
+        assert!(!index.due(Tier::Hot, SAVE_EVERY).unwrap());
+        for i in 0..BATCH as i64 {
+            assert!(!index.due(Tier::Hot, Duration::ZERO).unwrap(), "{i} changes wait");
+            add(&store, &format!("n{i}"), 10 + i, 0.1);
+        }
+        assert!(index.due(Tier::Hot, Duration::ZERO).unwrap(), "a full batch");
+        add(&store, "last", 1000, 0.9);
+        assert!(!index.synchronize(Tier::Hot).unwrap(), "one change is left");
+        assert!(index.due(Tier::Hot, Duration::ZERO).unwrap(), "unfinished work continues");
+        assert!(index.synchronize(Tier::Hot).unwrap());
+        assert_eq!(top(&index).unwrap(), "last");
+        index.hot.ready.store(false, Ordering::Release);
+        assert!(index.due(Tier::Hot, Duration::ZERO).unwrap(), "a failed step is repaired");
     }
     #[test]
     fn durable_index_cursor_before_sql_ack_is_reconciled_without_empty_result() {

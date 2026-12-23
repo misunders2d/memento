@@ -526,16 +526,24 @@ impl Application {
                             .name("memento-archive".into())
                             .spawn(move || {
                                 let _ = rebuild_until_ready(&cold_projection, Tier::Cold, &stop);
+                                let mut saved = Instant::now();
                                 while !stop.load(Ordering::Acquire) {
-                                    let step = active("cold_index_sync");
-                                    if cold_projection.synchronize(Tier::Cold).is_err() {
-                                        let _ = rebuild_until_ready(
-                                            &cold_projection,
-                                            Tier::Cold,
-                                            &stop,
-                                        );
+                                    // An unreadable backlog is the step's to report and repair.
+                                    if cold_projection
+                                        .due(Tier::Cold, saved.elapsed())
+                                        .unwrap_or(true)
+                                    {
+                                        let step = active("cold_index_sync");
+                                        if cold_projection.synchronize(Tier::Cold).is_err() {
+                                            let _ = rebuild_until_ready(
+                                                &cold_projection,
+                                                Tier::Cold,
+                                                &stop,
+                                            );
+                                        }
+                                        drop(step);
+                                        saved = Instant::now();
                                     }
-                                    drop(step);
                                     pause(&stop, Duration::from_millis(250));
                                 }
                             })?;
