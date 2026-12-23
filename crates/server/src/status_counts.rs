@@ -1,12 +1,17 @@
-//! Stored-row counts for `/status`, taken off the request path. On a large store
-//! they read tens of gigabytes (8.5 minutes measured), so a request waits only
-//! `WAIT` for them. A store that counts faster is always recounted; a slower one
-//! serves its latest completed count with its age and recounts at most hourly.
-use crate::operational_status::stored_counts;
+//! Stored-row and search-index counts for `/status`, taken off the request path. On a
+//! large store they read tens of gigabytes beside live recall (4 to 24 minutes measured),
+//! so each part is counted alone and again only once it is old for what it cost. The
+//! latest counts are kept across restarts.
+use crate::{
+    operational_status::{Part, STORED},
+    state_file,
+};
 use memento_core::{Error, Result, Store};
+use memento_domain::jobs::timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -14,116 +19,198 @@ use tokio::sync::watch;
 
 /// Longest wait of one request, inside the runner's 15-second client timeout.
 pub const WAIT: Duration = Duration::from_secs(8);
-/// Age at which a count that took longer than `WAIT` is replaced on demand.
-pub const REFRESH_SECONDS: f64 = 3600.;
+/// Seconds within which a part is cheap enough to be counted for every request.
+const QUICK: f64 = 1.;
+/// A slower part is counted again once it is this many times older than it took, so it
+/// reads the store at most 1 % of the time however often status is asked.
+const REST: f64 = 100.;
 /// Sources remembered at once; the source is free text from the caller.
 const SOURCES: usize = 64;
+/// Rename when a part changes its meaning, so that no older count is shown for it.
+const FILE: &str = "status-counts-v1.json";
+const INDEX: [(&str, Part); 1] =
+    [("indexing", |db, _, _| crate::indexing::status(db, None, false, false, false))];
 
-#[derive(Clone)]
+/// What is counted: the search index, all stored rows or those of one source.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Of {
+    Index,
+    Store,
+    Source(String),
+}
+impl Of {
+    fn parts(&self) -> &'static [(&'static str, Part)] {
+        if *self == Of::Index { &INDEX } else { &STORED }
+    }
+    fn source(&self) -> Option<&str> {
+        match self {
+            Of::Source(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Counted {
     at: f64,
-    took: Duration,
+    took: f64,
     counts: Value,
+}
+impl Counted {
+    /// A clock that was set back must not keep a count forever: hence the distance.
+    fn due(&self, now: f64) -> bool {
+        self.took < QUICK || (now - self.at).abs() >= self.took * REST
+    }
 }
 #[derive(Default)]
 struct Entry {
-    latest: Option<Counted>,
-    /// Closed by the counting thread when it ends, however it ends.
-    running: Option<watch::Receiver<()>>,
+    parts: BTreeMap<String, Counted>,
+    /// True once only parts are left that outlast a request; closed by the counting
+    /// thread when it ends, however it ends.
+    running: Option<watch::Receiver<bool>>,
 }
 impl Entry {
-    fn running(&self) -> Option<watch::Receiver<()>> {
-        self.running.clone().filter(|done| done.has_changed().is_ok())
+    fn running(&self) -> Option<watch::Receiver<bool>> {
+        self.running.clone().filter(|run| run.has_changed().is_ok())
     }
 }
 #[derive(Default)]
 pub struct StatusCounts {
-    entries: Mutex<HashMap<Option<String>, Entry>>,
-    /// One count reads the store at a time.
+    entries: Mutex<HashMap<Of, Entry>>,
+    /// One slow part reads the store at a time.
     turn: Mutex<()>,
+    /// One thread writes the file at a time.
+    file: Mutex<()>,
 }
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 impl StatusCounts {
-    /// Counts of `source` (`None` is the whole store), or `None` while the first
-    /// count is still running.
+    /// Starts from the counts kept by the previous run of this database, if any.
+    pub fn load(store: &Store) -> Self {
+        let saved = state_file::read(store, FILE)
+            .and_then(|mut saved| serde_json::from_value(saved["counts"].take()).ok());
+        let entries: Vec<(Of, BTreeMap<String, Counted>)> = saved.unwrap_or_default();
+        let entry = |(of, parts)| (of, Entry { parts, running: None });
+        Self {
+            entries: Mutex::new(entries.into_iter().map(entry).collect()),
+            turn: Mutex::default(),
+            file: Mutex::default(),
+        }
+    }
+    /// Latest counts, after counting again what is due and can be done by `until`.
     pub async fn get(
         self: &Arc<Self>,
         store: &Arc<Store>,
-        source: Option<String>,
-        wait: Duration,
-    ) -> Result<Option<Value>> {
-        let done = {
-            let mut entries = held(&self.entries);
-            if !entries.contains_key(&source) && entries.len() >= SOURCES {
-                let oldest = entries
-                    .iter()
-                    .filter(|(key, entry)| key.is_some() && entry.running().is_none())
-                    .min_by(|a, b| {
-                        let at = |entry: &Entry| entry.latest.as_ref().map_or(0., |c| c.at);
-                        at(a.1).total_cmp(&at(b.1))
-                    })
-                    .map(|(key, _)| key.clone())
-                    .ok_or(Error::Unavailable("Too many status counts are running"))?;
-                entries.remove(&oldest);
-            }
-            let entry = entries.entry(source.clone()).or_default();
-            let slow = entry.latest.as_ref().filter(|c| c.took >= wait);
-            let old = slow.is_some_and(|c| memento_domain::jobs::timestamp() - c.at >= REFRESH_SECONDS);
-            let running = match entry.running() {
-                None if slow.is_none() || old => {
-                    let (ending, done) = watch::channel(());
-                    entry.running = Some(done.clone());
-                    let (counts, store, source) = (self.clone(), store.clone(), source.clone());
-                    std::thread::spawn(move || {
-                        let _ending = ending;
-                        counts.count(&store, source);
-                    });
-                    Some(done)
-                }
-                running => running,
-            };
-            // A slow count will not finish within the wait; its predecessor answers now.
-            running.filter(|_| slow.is_none())
-        };
-        let mut finished = true;
-        if let Some(mut done) = done {
-            // `changed` ends with an error once the counting thread is gone.
-            finished = tokio::time::timeout(wait, done.changed()).await.is_ok();
+        of: &Of,
+        until: Instant,
+    ) -> Result<Value> {
+        let mut running = self.start(store, of)?;
+        if let Some(running) = &mut running {
+            let _ = tokio::time::timeout_at(until.into(), running.wait_for(|slow| *slow)).await;
         }
-        let latest = held(&self.entries).get(&source).and_then(|entry| entry.latest.clone());
-        match latest {
-            Some(Counted { at, mut counts, .. }) => {
-                let age = (memento_domain::jobs::timestamp() - at).max(0.).round();
-                counts["counted_at"] = json!(at);
-                counts["age_seconds"] = json!(age);
-                Ok(Some(counts))
-            }
-            None if finished => Err(Error::Unavailable("Status counts failed")),
-            None => Ok(None),
+        let ended = running.is_none_or(|run| run.has_changed().is_err());
+        let latest = self.latest(of);
+        if ended && latest.get("counting").is_some() {
+            return Err(Error::Unavailable("Status counts failed"));
         }
+        Ok(latest)
     }
-    fn count(&self, store: &Store, source: Option<String>) {
-        let _turn = held(&self.turn);
-        let started = Instant::now();
-        let mut stages = Vec::new();
-        let result = store.read(|tx| {
-            stored_counts(
-                tx.sql(),
-                source.as_deref(),
-                memento_domain::jobs::timestamp(),
-                &mut stages,
-            )
-        });
-        log("status_count_timing", result.is_ok(), source.is_some(), started, stages);
-        if let Ok(counts) = result {
-            held(&self.entries).entry(source).or_default().latest = Some(Counted {
-                at: memento_domain::jobs::timestamp(),
-                took: started.elapsed(),
-                counts,
-            });
+    /// Latest counts by part, each with its own age, without starting any. A part that
+    /// was never counted is absent and `counting` is set.
+    pub fn latest(&self, of: &Of) -> Value {
+        let now = timestamp();
+        let entries = held(&self.entries);
+        let mut latest = json!({});
+        for (name, _) in of.parts() {
+            let Some(counted) = entries.get(of).and_then(|entry| entry.parts.get(*name)) else {
+                latest["counting"] = json!(true);
+                continue;
+            };
+            latest[name] = counted.counts.clone();
+            latest[name]["counted_at"] = json!(counted.at);
+            latest[name]["age_seconds"] = json!((now - counted.at).max(0.).round());
         }
+        latest
+    }
+    /// The running count, started if a part is due.
+    fn start(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        of: &Of,
+    ) -> Result<Option<watch::Receiver<bool>>> {
+        let now = timestamp();
+        let mut entries = held(&self.entries);
+        if !entries.contains_key(of) && entries.len() >= SOURCES {
+            let newest = |entry: &Entry| entry.parts.values().fold(0., |at: f64, c| at.max(c.at));
+            let oldest = entries
+                .iter()
+                .filter(|(of, entry)| of.source().is_some() && entry.running().is_none())
+                .min_by(|a, b| newest(a.1).total_cmp(&newest(b.1)))
+                .map(|(of, _)| of.clone())
+                .ok_or(Error::Unavailable("Too many status counts are running"))?;
+            entries.remove(&oldest);
+        }
+        let entry = entries.entry(of.clone()).or_default();
+        if let Some(running) = entry.running() {
+            return Ok(Some(running));
+        }
+        let mut due: Vec<_> = of
+            .parts()
+            .iter()
+            .map(|part| (entry.parts.get(part.0), *part))
+            .filter(|(last, _)| last.is_none_or(|last| last.due(now)))
+            .map(|(last, part)| (last.map(|last| last.took), part))
+            .collect();
+        if due.is_empty() {
+            return Ok(None);
+        }
+        // New and quick parts first: a request waits for those only.
+        due.sort_by(|a, b| a.0.unwrap_or(0.).total_cmp(&b.0.unwrap_or(0.)));
+        let (slow, running) = watch::channel(false);
+        entry.running = Some(running.clone());
+        let (counts, store, of) = (self.clone(), store.clone(), of.clone());
+        std::thread::spawn(move || counts.count(&store, &of, due, slow));
+        Ok(Some(running))
+    }
+    fn count(
+        &self,
+        store: &Store,
+        of: &Of,
+        due: Vec<(Option<f64>, (&'static str, Part))>,
+        slow: watch::Sender<bool>,
+    ) {
+        let (began, mut ok, mut stages) = (Instant::now(), true, Vec::new());
+        for (last_took, (name, part)) in due {
+            if last_took.is_some_and(|took| took >= WAIT.as_secs_f64()) {
+                slow.send_replace(true);
+            }
+            let turn = last_took.is_none_or(|took| took >= QUICK).then(|| held(&self.turn));
+            let (at, started) = (timestamp(), Instant::now());
+            // Each part in its own snapshot: while one is open, the write-ahead log only grows.
+            let counted = store.read(|tx| part(tx.sql(), of.source(), at));
+            let took = started.elapsed();
+            drop(turn);
+            stages.push((name, took.as_micros()));
+            let Ok(counts) = counted else {
+                ok = false;
+                continue;
+            };
+            let took = took.as_secs_f64();
+            let counted = Counted { at, took, counts };
+            held(&self.entries).entry(of.clone()).or_default().parts.insert(name.into(), counted);
+            if took.max(last_took.unwrap_or(0.)) >= QUICK && self.save(store).is_err() {
+                eprintln!("Status counts were not saved; a restart counts again");
+            }
+        }
+        log("status_count_timing", ok, of.source().is_some(), began, stages);
+    }
+    fn save(&self, store: &Store) -> Result<()> {
+        let _file = held(&self.file);
+        let counts = {
+            let entries = held(&self.entries);
+            json!(entries.iter().map(|(of, entry)| (of, &entry.parts)).collect::<Vec<_>>())
+        };
+        state_file::write(store, FILE, json!({"counts":counts}))
     }
 }
 /// One stderr line: section names and microseconds only.
@@ -177,64 +264,146 @@ mod tests {
         capture(&store, "one");
         (dir, store, Arc::new(StatusCounts::default()))
     }
+    fn soon() -> Instant {
+        Instant::now() + WAIT
+    }
+    fn fresh(part: &Value) -> bool {
+        part["age_seconds"].as_f64().unwrap() < 30.
+    }
+    /// Makes one part look counted at `at` within `took` seconds.
+    fn set(counts: &StatusCounts, of: &Of, part: &str, at: f64, took: f64) {
+        let mut entries = held(&counts.entries);
+        let counted = entries.get_mut(of).unwrap().parts.get_mut(part).unwrap();
+        (counted.at, counted.took) = (at, took);
+    }
+    async fn finished(counts: &StatusCounts, of: &Of) {
+        let running = held(&counts.entries)[of].running();
+        if let Some(mut running) = running {
+            let _ = running.wait_for(|_| false).await;
+        }
+    }
 
     #[tokio::test]
     async fn a_quick_store_is_recounted_for_every_request() {
         let (_dir, store, counts) = fixture();
-        let first = counts.get(&store, None, WAIT).await.unwrap().unwrap();
+        let first = counts.get(&store, &Of::Store, soon()).await.unwrap();
         assert_eq!(first["captured"]["episodes"], 1);
+        assert!(STORED.iter().all(|(name, _)| fresh(&first[name])));
+        assert!(first.get("counting").is_none());
+        let index = counts.get(&store, &Of::Index, soon()).await.unwrap();
+        assert_eq!(index["indexing"]["unprepared_episodes"], 1);
         capture(&store, "two");
-        let second = counts.get(&store, None, WAIT).await.unwrap().unwrap();
+        let second = counts.get(&store, &Of::Store, soon()).await.unwrap();
         assert_eq!(second["captured"]["episodes"], 2);
-        let other = counts.get(&store, Some("other".into()), WAIT).await.unwrap().unwrap();
+        let index = counts.get(&store, &Of::Index, soon()).await.unwrap();
+        assert_eq!(index["indexing"]["unprepared_episodes"], 2);
+        let other = counts.get(&store, &Of::Source("other".into()), soon()).await.unwrap();
         assert_eq!(other["captured"]["episodes"], 0);
+        // Nothing slow was counted, so nothing is worth keeping.
+        assert!(state_file::read(&store, FILE).is_none());
     }
 
     #[tokio::test]
-    async fn a_slow_count_never_holds_the_request_and_serves_its_latest_result() {
+    async fn a_slow_part_answers_from_its_latest_count_and_rests_a_hundred_times_its_cost() {
         let (_dir, store, counts) = fixture();
-        let wait = Duration::from_millis(50);
-        let blocked = counts.turn.lock().unwrap();
+        let of = Of::Store;
         // First count still running: absent, not zero; a second request joins it.
-        assert!(counts.get(&store, None, wait).await.unwrap().is_none());
-        assert!(counts.get(&store, None, wait).await.unwrap().is_none());
+        let blocked = held(&counts.turn);
+        for _ in 0..2 {
+            let until = Instant::now() + Duration::from_millis(50);
+            assert_eq!(counts.get(&store, &of, until).await.unwrap(), json!({"counting":true}));
+        }
         drop(blocked);
-        assert_eq!(counts.get(&store, None, WAIT).await.unwrap().unwrap()["captured"]["episodes"], 1);
+        assert_eq!(counts.get(&store, &of, soon()).await.unwrap()["captured"]["episodes"], 1);
 
-        // A store whose count takes longer than the wait answers from the last one.
-        let set = |at: f64| {
-            let mut entries = held(&counts.entries);
-            let latest = entries.get_mut(&None).unwrap().latest.as_mut().unwrap();
-            (latest.at, latest.took) = (at, WAIT);
-        };
+        // Not old enough for what it cost: served with its age. The other parts are fresh.
         capture(&store, "two");
-        let now = memento_domain::jobs::timestamp();
-        set(now - 60.);
-        let recent = counts.get(&store, None, WAIT).await.unwrap().unwrap();
+        let (now, took) = (timestamp(), WAIT.as_secs_f64());
+        set(&counts, &of, "captured", now - took * REST + 60., took);
+        let recent = counts.get(&store, &of, soon()).await.unwrap();
         assert_eq!(recent["captured"]["episodes"], 1);
-        assert_eq!(recent["age_seconds"], 60.);
-        assert!(held(&counts.entries)[&None].running().is_none());
+        assert!(recent["captured"]["age_seconds"].as_f64().unwrap() >= took * REST - 60.);
+        assert!(fresh(&recent["extraction"]));
 
-        // Past the refresh age the old count still answers at once, and one recount starts.
-        set(now - REFRESH_SECONDS);
-        let blocked = counts.turn.lock().unwrap();
-        let old = counts.get(&store, None, WAIT).await.unwrap().unwrap();
-        assert_eq!(old["captured"]["episodes"], 1);
-        let mut done = held(&counts.entries)[&None].running().unwrap();
-        drop(blocked);
-        let _ = done.changed().await;
-        assert_eq!(counts.get(&store, None, WAIT).await.unwrap().unwrap()["captured"]["episodes"], 2);
+        // Old enough: the request takes the quick parts fresh and leaves the slow one behind.
+        // A clock that was set back does not make a count last forever.
+        for (at, episodes) in [(now - took * REST, 2), (now + took * REST + 60., 3)] {
+            finished(&counts, &of).await;
+            set(&counts, &of, "captured", at, took);
+            set(&counts, &of, "extraction", now - 60., 0.);
+            let (blocked, asked) = (held(&counts.turn), Instant::now());
+            let old = counts.get(&store, &of, soon()).await.unwrap();
+            assert!(asked.elapsed() < WAIT / 2);
+            assert_eq!(old["captured"]["counted_at"], at);
+            assert!(fresh(&old["extraction"]));
+            // Another slow count is reading the store: this one waits for it.
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(counts.latest(&of)["captured"]["counted_at"], at);
+            drop(blocked);
+            finished(&counts, &of).await;
+            assert_eq!(counts.latest(&of)["captured"]["episodes"], episodes);
+            capture(&store, &format!("after {episodes}"));
+        }
+        // What was slow is kept for the next start.
+        let kept = StatusCounts::load(&store).latest(&of);
+        assert_eq!(kept["captured"]["episodes"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_failing_part_keeps_its_latest_count_and_is_an_error_without_one() {
+        let (_dir, store, counts) = fixture();
+        counts.get(&store, &Of::Store, soon()).await.unwrap();
+        capture(&store, "two");
+        store
+            .write(|tx| Ok(tx.sql().execute_batch("DROP INDEX raw_frames_status_cover_v1")?))
+            .unwrap();
+        let kept = counts.get(&store, &Of::Store, soon()).await.unwrap();
+        assert_eq!(kept["captured"]["episodes"], 2);
+        assert_eq!(kept["raw_storage"]["compressed_raw_episodes"], 0);
+        let restarted = Arc::new(StatusCounts::default());
+        assert!(restarted.get(&store, &Of::Store, soon()).await.is_err());
+        assert_eq!(restarted.latest(&Of::Store)["captured"]["episodes"], 2);
+    }
+
+    #[tokio::test]
+    async fn slow_counts_survive_a_restart_but_not_another_database() {
+        let (dir, store, counts) = fixture();
+        for of in [Of::Store, Of::Index, Of::Source("synthetic".into())] {
+            counts.get(&store, &of, soon()).await.unwrap();
+        }
+        let at = timestamp() - 60.;
+        for (name, _) in STORED {
+            set(&counts, &Of::Store, name, at, 60.);
+        }
+        counts.save(&store).unwrap();
+        capture(&store, "two");
+        let restarted = Arc::new(StatusCounts::load(&store));
+        let kept = restarted.get(&store, &Of::Store, soon()).await.unwrap();
+        assert!(held(&restarted.entries)[&Of::Store].running.is_none());
+        assert!(STORED.iter().all(|(name, _)| kept[name]["counted_at"] == at));
+        assert_eq!(kept["captured"]["episodes"], 1);
+        assert_eq!(restarted.latest(&Of::Index)["indexing"]["unprepared_episodes"], 1);
+        assert_eq!(restarted.latest(&Of::Source("synthetic".into()))["captured"]["episodes"], 1);
+
+        let other = Store::open(dir.path().join("other")).unwrap();
+        let path = |store: &Store| store.data_dir().join(FILE);
+        std::fs::copy(path(&store), path(&other)).unwrap();
+        assert_eq!(StatusCounts::load(&other).latest(&Of::Store), json!({"counting":true}));
+        std::fs::write(path(&store), "{").unwrap();
+        assert_eq!(StatusCounts::load(&store).latest(&Of::Store), json!({"counting":true}));
     }
 
     #[tokio::test]
     async fn remembered_sources_are_bounded_and_keep_the_whole_store_count() {
         let (_dir, store, counts) = fixture();
-        counts.get(&store, None, WAIT).await.unwrap();
+        for of in [Of::Store, Of::Index] {
+            counts.get(&store, &of, soon()).await.unwrap();
+        }
         for n in 0..SOURCES + 5 {
-            counts.get(&store, Some(format!("s{n}")), WAIT).await.unwrap().unwrap();
+            counts.get(&store, &Of::Source(format!("s{n}")), soon()).await.unwrap();
         }
         let entries = held(&counts.entries);
         assert_eq!(entries.len(), SOURCES);
-        assert!(entries.contains_key(&None));
+        assert!(entries.contains_key(&Of::Store) && entries.contains_key(&Of::Index));
     }
 }

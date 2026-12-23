@@ -4,6 +4,7 @@ use crate::{
     assets::ClientAssets,
     blocking,
     operational_status::{self, DriveStatus, RuntimeStatus},
+    status_counts::Of,
     viewer,
 };
 use axum::{
@@ -174,6 +175,23 @@ pub(crate) async fn viewer_blocking<T: Send + 'static>(
     })
     .await
 }
+/// Latest whole-store index count with its age, and readiness as it is now.
+fn indexing(state: &AppState) -> Value {
+    if state.recall.is_none() {
+        return RuntimeStatus::disabled().indexing;
+    }
+    let services = state.services.as_ref();
+    let projection = services.and_then(|s| s.projection());
+    let ready = |tier| projection.as_ref().is_some_and(|p| p.ready(tier));
+    let failed = services.is_some_and(|s| s.index_error.load(Ordering::Acquire));
+    let mut latest = state.status_counts.latest(&Of::Index);
+    let counted = latest.as_object_mut().unwrap().remove("indexing");
+    let mut value = counted.unwrap_or(latest);
+    value["scope"] = json!("global");
+    let live = crate::indexing::live_fields(failed, ready(Tier::Hot), ready(Tier::Cold));
+    crate::records::merge(&mut value, live);
+    value
+}
 pub async fn status(
     State(state): State<AppState>,
     query: std::result::Result<
@@ -183,10 +201,13 @@ pub async fn status(
 ) -> std::result::Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError(Error::Validation("Invalid status query")))?;
     let page = query.page()?;
-    let counts = state
-        .status_counts
-        .get(&state.store, query.source.clone(), crate::status_counts::WAIT)
-        .await?;
+    let until = std::time::Instant::now() + crate::status_counts::WAIT;
+    let of = query.source.clone().map_or(Of::Store, Of::Source);
+    let counts = state.status_counts.get(&state.store, &of, until).await?;
+    if state.recall.is_some() {
+        // Its failure keeps the latest count, which `indexing` shows with its age.
+        let _ = state.status_counts.get(&state.store, &Of::Index, until).await;
+    }
     Ok(protect(
         Json(
             admitted_blocking(state.status_admission.clone(), move || {
@@ -208,26 +229,8 @@ pub async fn status(
                             .map(str::to_owned),
                     };
                 }
-                let indexing_started = std::time::Instant::now();
-                if state.recall.is_some() {
-                    // Global latest count; an exact recount runs in the background.
-                    let projection = state.services.as_ref().and_then(|s| s.projection());
-                    let failed = state
-                        .services
-                        .as_ref()
-                        .is_some_and(|s| s.index_error.load(Ordering::Acquire));
-                    let now = memento_domain::jobs::timestamp();
-                    runtime.indexing = crate::index_counts::view(
-                        state.index_counts.current(&state.store, now),
-                        failed,
-                        projection.as_ref().is_some_and(|p| p.ready(Tier::Hot)),
-                        projection.as_ref().is_some_and(|p| p.ready(Tier::Cold)),
-                        now,
-                    );
-                }
-                stages.push(("indexing", indexing_started.elapsed().as_micros()));
-                let counting = counts.is_none();
-                let mut result = state.store.read(|tx| {
+                runtime.indexing = indexing(&state);
+                let result = state.store.read(|tx| {
                     operational_status::live_status(
                         tx.sql(),
                         query.source.as_deref(),
@@ -237,9 +240,6 @@ pub async fn status(
                         &mut stages,
                     )
                 });
-                if let (true, Ok(status)) = (counting, &mut result) {
-                    status["counting"] = json!(true);
-                }
                 crate::status_counts::log(
                     "status_timing",
                     result.is_ok(),
@@ -299,30 +299,11 @@ pub async fn processing(State(state): State<AppState>, headers: HeaderMap) -> Re
     result(
         admitted_blocking(admission, move || {
             let now = memento_domain::jobs::timestamp();
-            let indexing = if state.recall.is_some() {
-                let projection = state.services.as_ref().and_then(|s| s.projection());
-                let failed = state
-                    .services
-                    .as_ref()
-                    .is_some_and(|s| s.index_error.load(Ordering::Acquire));
-                let latest = state.index_counts.latest();
-                let counted = latest.is_some();
-                let mut value = crate::index_counts::view(
-                    latest,
-                    failed,
-                    projection.as_ref().is_some_and(|p| p.ready(Tier::Hot)),
-                    projection.as_ref().is_some_and(|p| p.ready(Tier::Cold)),
-                    now,
-                );
-                if !counted {
-                    let object = value.as_object_mut().unwrap();
-                    object.remove("counting");
-                    object.insert("not_counted".into(), json!(true));
-                }
-                value
-            } else {
-                RuntimeStatus::disabled().indexing
-            };
+            let mut indexing = indexing(&state);
+            // Nothing is counting here: this page starts no count.
+            if indexing.as_object_mut().unwrap().remove("counting").is_some() {
+                indexing["not_counted"] = json!(true);
+            }
             state.store.read(|tx| {
                 operational_status::processing_summary(tx.sql(), &indexing, now, chrono::Utc::now())
             })

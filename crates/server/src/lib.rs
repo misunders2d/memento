@@ -5,7 +5,7 @@ pub mod bootstrap;
 mod connect_guide;
 mod drive_api;
 mod index_cleanup;
-mod index_counts;
+mod state_file;
 mod status_counts;
 pub mod indexing;
 mod legacy_text;
@@ -208,7 +208,6 @@ pub struct AppState {
     pub media_enabled: bool,
     pub services: Option<Arc<runtime::Services>>,
     status_admission: Arc<tokio::sync::Semaphore>,
-    index_counts: Arc<index_counts::IndexCounts>,
     status_counts: Arc<status_counts::StatusCounts>,
     /// Viewer reads share two blocking workers so browsing cannot crowd out recall.
     viewer_admission: Arc<tokio::sync::Semaphore>,
@@ -220,6 +219,7 @@ impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
         let graph = Graph::new(store.clone());
         let processing_watch = Arc::new(processing_watch::Watch::new(&store)?);
+        let status_counts = Arc::new(status_counts::StatusCounts::load(&store));
         Ok(Self {
             store,
             processing: Processing::new(graph.clone()),
@@ -230,8 +230,7 @@ impl AppState {
             media_enabled: false,
             services: None,
             status_admission: Arc::new(tokio::sync::Semaphore::new(1)),
-            index_counts: Arc::new(index_counts::IndexCounts::default()),
-            status_counts: Arc::new(status_counts::StatusCounts::default()),
+            status_counts,
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

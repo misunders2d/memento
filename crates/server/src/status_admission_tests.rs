@@ -259,6 +259,38 @@ fn busy_viewer_reads_queue_without_starving_recall() {
     });
 }
 
+/// Only a status request counts; the viewer page shows that count with readiness as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_shows_the_index_count_of_the_latest_status_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    let mut state = AppState::new(store).unwrap();
+    state.recall = Some(Arc::new(StubRecall));
+    let services = Arc::new(crate::runtime::Services::idle());
+    state.services = Some(services.clone());
+    let capture = json!({"source":"synthetic","event_id":"one","conversation_id":"fixture","kind":"user",
+        "text":"Counted once","metadata":{}});
+    state.store.capture(serde_json::from_value(capture).unwrap()).unwrap();
+
+    let before = request(state.clone(), "/ui/api/processing").await.1["indexing"].clone();
+    let search = json!({"engine":"qdrant-edge","ready":false,"cold_ready":false,"error":"not_ready"});
+    assert_eq!(
+        before,
+        json!({"not_counted":true,"scope":"global","available":true,"error":null,"search":search})
+    );
+    let status = request(state.clone(), "/status").await.1;
+    assert!(status.get("counting").is_none() && status["indexing"].get("counting").is_none());
+    assert_eq!(status["indexing"]["unprepared_episodes"], 1);
+    assert_eq!(status["indexing"]["scope"], "global");
+    assert!(status["extraction"]["counted_at"].is_number());
+    services.index_error.store(true, Ordering::Release);
+    let after = request(state.clone(), "/ui/api/processing").await.1["indexing"].clone();
+    assert_eq!(after["counted_at"], status["indexing"]["counted_at"]);
+    assert_eq!(after["unprepared_episodes"], 1);
+    assert_eq!(after["error"], "NativeIndexingError");
+    assert!(after.get("not_counted").is_none() && after.get("counting").is_none());
+}
+
 // B15: serving health stays up while Drive or indexing fails; /health keeps its semantics.
 #[test]
 fn serving_health_is_split_from_drive_and_keeps_existing_probe() {

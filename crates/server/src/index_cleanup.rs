@@ -1,12 +1,10 @@
 //! Where the one-time removal of excluded raw chunks stands, kept across restarts.
 //!
 //! Without it every restart read the whole history again for hours beside live recall.
-//! A small file in the data directory, not a table: backups and exports leave it out, and
-//! a missing, damaged or foreign file only means the passes start over.
+use crate::state_file;
 use memento_core::{Result, Store};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 
 /// Rename when the exclusion rule changes, so the passes run once more.
 const FILE: &str = "index-cleanup-v1.json";
@@ -29,10 +27,7 @@ impl Cleanup {
         }
     }
     fn saved(store: &Store) -> Option<(Option<i64>, Option<i64>)> {
-        let saved: Value = serde_json::from_slice(&std::fs::read(path(store)).ok()?).ok()?;
-        if saved["db_uuid"].as_str()? != uuid(store).ok()? {
-            return None;
-        }
+        let saved = state_file::read(store, FILE)?;
         let vectors = match &saved["vectors"] {
             Value::String(done) if done == "done" => None,
             next => Some(next.as_i64()?),
@@ -83,28 +78,12 @@ impl Cleanup {
             _ => None,
         };
         let saved = json!({
-            "db_uuid": uuid(store)?,
             "vectors": self.vectors.map_or(json!("done"), |next| json!(next)),
             "chunk": chunk,
             "chunks_done": self.chunks.is_none(),
         });
-        let (path, temporary) = (path(store), path(store).with_extension("tmp"));
-        std::fs::write(&temporary, saved.to_string())?;
-        std::fs::rename(temporary, path)?;
-        Ok(())
+        state_file::write(store, FILE, saved)
     }
-}
-fn path(store: &Store) -> PathBuf {
-    store.data_dir().join(FILE)
-}
-fn uuid(store: &Store) -> Result<String> {
-    store.read(|tx| {
-        Ok(tx.sql().query_row(
-            "SELECT db_uuid FROM runtime_state WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?)
-    })
 }
 
 #[cfg(test)]
@@ -159,6 +138,7 @@ mod tests {
         assert_eq!(at(&store), (None, None));
         // Another database's file, or a damaged one, starts over.
         let other = Store::open(dir.path().join("other")).unwrap();
+        let path = |store: &Store| store.data_dir().join(FILE);
         std::fs::copy(path(&store), path(&other)).unwrap();
         assert_eq!(at(&other), (start, start));
         std::fs::write(path(&store), "{").unwrap();

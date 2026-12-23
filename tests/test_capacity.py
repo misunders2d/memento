@@ -46,14 +46,27 @@ def test_growing_backlog_has_no_eta():
     assert capacity.summarize(before, after)['consolidation']['ready_candidates']['eta_hours'] is None
 
 
-def test_snapshot_is_stamped_with_the_time_of_a_background_count(monkeypatch):
+def test_a_part_counted_before_its_snapshot_is_rated_over_its_own_time():
+    before = dict(at='2026-10-29T15:00:00+00:00', status=status(100, 100, 1, 0, 10, 5000, 300))
+    after = dict(at='2026-10-29T16:00:00+00:00', status=status(60, 60, 1, 0, 14, 5000, 300))
+    start = 1793286000
+    before['status']['consolidation']['counted_at'] = start - 1800
+    after['status']['consolidation']['counted_at'] = start + 5400
+    for value in (before, after):  # Both snapshots carry the same index count: no rate, not zero progress.
+        value['status']['indexing']['counted_at'] = start - 7200
+    result = capacity.summarize(before, after)
+    assert result['consolidation']['completed_jobs_per_hour'] == 2.0
+    assert result['consolidation']['pending_candidates'] == dict(after=60, net_drain=40, net_drain_per_hour=20.0, eta_hours=3.0)
+    assert result['indexing']['indexed_per_hour'] is None and result['indexing']['eta_hours'] is None
+    assert result['hours'] == 1.0
+
+
+def test_snapshot_needs_the_job_counts_but_not_the_slower_parts(monkeypatch):
     import io
     import pytest
-    served = {}
+    served = dict(status(1, 1, 1, 1, 1, 1, 1), counting=True)
     monkeypatch.setattr(capacity.urllib.request, 'urlopen', lambda *_, **__: io.StringIO(json.dumps(served)))
-    served.update(status(1, 1, 1, 1, 1, 1, 1), counted_at=1793286000)
-    assert capacity.snapshot('http://127.0.0.1')['at'] == '2026-10-29T15:00:00+00:00'
-    served.clear()
-    served.update(counting=True)
+    assert capacity.snapshot('http://127.0.0.1')['status'] == served
+    served['consolidation'] = dict(repair_groups={})
     with pytest.raises(SystemExit):
         capacity.snapshot('http://127.0.0.1')

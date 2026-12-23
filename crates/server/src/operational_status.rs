@@ -271,44 +271,48 @@ pub fn operational_status_timed(
     page: &ProgressPage,
     stages: &mut Vec<(&'static str, u128)>,
 ) -> Result<Value> {
-    let counts = stored_counts(db, source, now, stages)?;
-    live_status(db, source, runtime, page, Some(counts), stages)
+    let mut counts = json!({});
+    for (name, part) in STORED {
+        let started = Instant::now();
+        counts[name] = part(db, source, now)?;
+        stages.push((name, started.elapsed().as_micros()));
+    }
+    live_status(db, source, runtime, page, counts, stages)
 }
-/// The counts that read every stored row of their kind: minutes on a large store.
-/// `/status` takes them from `status_counts`; `live_status` adds the rest.
-pub fn stored_counts(
-    db: &Connection,
-    source: Option<&str>,
-    now: f64,
-    stages: &mut Vec<(&'static str, u128)>,
-) -> Result<Value> {
-    let mut last = Instant::now();
-    let mut lap = |name: &'static str| {
-        stages.push((name, last.elapsed().as_micros()));
-        last = Instant::now();
-    };
-    let source_where = if source.is_some() {
-        " WHERE source=?1"
+/// One part of the stored-row counts, of one source or of the whole store.
+pub type Part = fn(&Connection, Option<&str>, f64) -> Result<Value>;
+/// The parts of status that read every stored row of their kind: minutes each on a
+/// large store. `/status` takes them from `status_counts`; `live_status` adds the rest.
+pub const STORED: [(&str, Part); 6] = [
+    ("extraction", |db, source, _| jobs(db, "extract", source)),
+    ("consolidation", |db, source, now| {
+        let mut consolidation = jobs(db, "consolidate", source)?;
+        let candidates = candidate_counts(db, source, now)?;
+        consolidation.as_object_mut().unwrap().extend(candidates);
+        Ok(consolidation)
+    }),
+    ("media", |db, source, _| {
+        let mut media = jobs(db, "media", source)?;
+        media["captured_attachments"] = captured_media_status(db, source)?;
+        Ok(media)
+    }),
+    ("captured", |db, source, _| {
+        let filter = if source.is_some() { " WHERE source=?1" } else { "" };
+        let episodes: i64 = db.query_row(
+            &format!("SELECT count(*) FROM episodes{filter}"),
+            rusqlite::params_from_iter(source),
+            |r| r.get(0),
+        )?;
+        Ok(json!({"episodes":episodes,"conversations":conversation_count(db,source)?}))
+    }),
+    ("raw_storage", raw_storage),
+    ("artifact_storage", artifact_storage),
+];
+fn raw_storage(db: &Connection, source: Option<&str>, _: f64) -> Result<Value> {
+    let (raw_index, source_and, source_where) = if source.is_some() {
+        ("episodes_status_cover_v1", " AND source=?1", " WHERE source=?1")
     } else {
-        ""
-    };
-    let source_and = if source.is_some() {
-        " AND source=?1"
-    } else {
-        ""
-    };
-    let episodes: i64 = db.query_row(
-        &format!("SELECT count(*) FROM episodes{source_where}"),
-        rusqlite::params_from_iter(source),
-        |r| r.get(0),
-    )?;
-    lap("episodes");
-    let captured = json!({"episodes":episodes,"conversations":conversation_count(db,source)?});
-    lap("conversations");
-    let raw_index = if source.is_some() {
-        "episodes_status_cover_v1"
-    } else {
-        "episodes_status_raw_v1"
+        ("episodes_status_raw_v1", "", "")
     };
     let mut raw = one(
         db,
@@ -322,7 +326,6 @@ pub fn stored_counts(
         rusqlite::params_from_iter(source),
     )?
     .unwrap();
-    lap("raw_inline");
     let compressed = one(
         db,
         &format!(
@@ -339,47 +342,28 @@ pub fn stored_counts(
     raw["compressed_raw_episodes"] = compressed["records"].clone();
     raw["compressed_original_bytes"] = compressed["original"].clone();
     raw["compressed_raw_bytes"] = compressed["stored"].clone();
+    Ok(raw)
+}
+fn artifact_storage(db: &Connection, _: Option<&str>, _: f64) -> Result<Value> {
     let objects = one(db, "SELECT count(*) AS objects,coalesce(sum(size),0) AS bytes,coalesce(sum(remote_id IS \
         NULL),0) AS local_objects,coalesce(sum(CASE WHEN remote_id IS NULL THEN size ELSE 0 END),0) \
         AS local_bytes,coalesce(sum(remote_id IS NOT NULL),0) AS remote_objects,coalesce(sum(CASE \
         WHEN remote_id IS NOT NULL THEN size ELSE 0 END),0) AS remote_bytes FROM blobs", [])?.unwrap();
-    let artifacts = json!({
+    Ok(json!({
         "scope":"global",
         "registered":{"objects":objects["objects"],"bytes":objects["bytes"]},
         "local_only":{"objects":objects["local_objects"],"bytes":objects["local_bytes"]},
         "verified_remote":{"objects":objects["remote_objects"],"bytes":objects["remote_bytes"]}
-    });
-    lap("raw_frames_and_artifacts");
-    let extraction = jobs(db, "extract", source)?;
-    lap("extraction_jobs");
-    let mut consolidation = jobs(db, "consolidate", source)?;
-    lap("consolidation_jobs");
-    consolidation
-        .as_object_mut()
-        .unwrap()
-        .extend(candidate_counts(db, source, now)?);
-    lap("candidates");
-    let mut media = jobs(db, "media", source)?;
-    lap("media_jobs");
-    media["captured_attachments"] = captured_media_status(db, source)?;
-    lap("captured_media");
-    Ok(json!({
-        "captured":captured,
-        "raw_storage":raw,
-        "artifact_storage":artifacts,
-        "extraction":extraction,
-        "consolidation":consolidation,
-        "media":media
     }))
 }
-/// Status from the given stored counts plus everything read per request. Without
-/// counts (none completed yet) their fields are absent, never zero.
+/// Status from the given stored counts plus everything read per request. A part not
+/// counted yet is absent, never zero.
 pub fn live_status(
     db: &Connection,
     source: Option<&str>,
     runtime: &RuntimeStatus,
     page: &ProgressPage,
-    counts: Option<Value>,
+    counts: Value,
     stages: &mut Vec<(&'static str, u128)>,
 ) -> Result<Value> {
     if !runtime.indexing.is_object() || !runtime.indexing["available"].is_boolean() {
@@ -390,7 +374,7 @@ pub fn live_status(
         stages.push((name, last.elapsed().as_micros()));
         last = Instant::now();
     };
-    let mut status = counts.unwrap_or_else(|| json!({"extraction":{},"consolidation":{}}));
+    let mut status = counts;
     status["source"] = json!(source);
     status["indexing"] = runtime.indexing.clone();
     status["drive"] = json!(runtime.drive);
@@ -653,7 +637,7 @@ mod plan_tests {
         assert_eq!(first["pending_conversations"], full["pending_conversations"]);
         // No completed count yet: live fields answer, counted fields are absent rather than zero.
         let counting = store
-            .read(|tx| live_status(tx.sql(), None, &runtime, &ProgressPage::default(), None, &mut Vec::new()))
+            .read(|tx| live_status(tx.sql(), None, &runtime, &ProgressPage::default(), json!({}), &mut Vec::new()))
             .unwrap();
         assert_eq!(counting["extraction"]["pending_conversations"], full["pending_conversations"]);
         assert_eq!(counting["extraction"]["progress"], full["progress"]);
