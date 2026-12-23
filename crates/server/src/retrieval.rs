@@ -58,27 +58,95 @@ struct PassInputs<'a, 't, 's> {
     deadline: Instant,
     score: Option<&'a TextScore<'s>>,
     timings: &'a RecallTimings,
-    hydrated: &'a Hydrations,
+    hydrated: &'a Hydrations<'a>,
 }
-/// Current hydrated rows of one read cut by hit identity (MEL-740). `hydrate` reads only the
-/// hit's kind, target and version on one snapshot, so lexical discovery and admission share
-/// one read per hit instead of repeating it; callers get their own copy to annotate.
-#[derive(Default)]
-struct Hydrations(std::cell::RefCell<HashMap<(String, String, i64), Option<Value>>>);
-impl Hydrations {
+/// Current rows of one read cut by hit identity (MEL-740). `hydrate` reads only the hit's
+/// kind, target and version on one snapshot, so lexical discovery and admission share one
+/// read per hit instead of repeating it; callers get their own copy to annotate.
+struct Hydrations<'a> {
+    timings: &'a RecallTimings,
+    rows: std::cell::RefCell<HashMap<(String, String, i64), Option<Value>>>,
+    parts: std::cell::RefCell<HashMap<String, Option<FilePart>>>,
+}
+/// Which file a stored file part belongs to.
+#[derive(Clone)]
+struct FilePart {
+    memory: String,
+    modality: String,
+    sha256: String,
+}
+/// What a hit tells about its memory before the memory is read.
+struct Hint {
+    id: String,
+    /// The least cosine that admits it without a keyword match.
+    floor: f64,
+    /// The file's hash, for a part of a file.
+    file: Option<String>,
+}
+impl<'a> Hydrations<'a> {
+    fn new(timings: &'a RecallTimings) -> Self {
+        Self { timings, rows: Default::default(), parts: Default::default() }
+    }
     fn current(&self, tx: &ReadTxn<'_>, hit: &SearchHit) -> Result<Option<Value>> {
         let key = (hit.kind.clone(), hit.target.clone(), hit.version);
         #[cfg(test)]
         if HYDRATION_MEMO_OFF.with(std::cell::Cell::get) {
             return hydrate(tx, hit, false);
         }
-        if let Some(row) = self.0.borrow().get(&key) {
+        if let Some(row) = self.rows.borrow().get(&key) {
             return Ok(row.clone());
         }
+        self.timings.count(Count::Hydrated, 1);
         let row = hydrate(tx, hit, false)?;
-        self.0.borrow_mut().insert(key, row.clone());
+        self.rows.borrow_mut().insert(key, row.clone());
         Ok(row)
     }
+    fn part(&self, tx: &ReadTxn<'_>, segment: &str) -> Result<Option<FilePart>> {
+        if let Some(part) = self.parts.borrow().get(segment) {
+            return Ok(part.clone());
+        }
+        let part = tx
+            .sql()
+            .prepare_cached(
+                "SELECT s.node_id,s.modality,f.sha256 FROM segments s JOIN media_files f ON \
+                f.node_id=s.node_id WHERE s.id=?",
+            )?
+            .query_row([segment], |r| {
+                Ok(FilePart { memory: r.get(0)?, modality: r.get(1)?, sha256: r.get(2)? })
+            })
+            .optional()?;
+        self.parts.borrow_mut().insert(segment.to_owned(), part.clone());
+        Ok(part)
+    }
+    /// The memory a hit stands for, without reading it where the hit already tells. The
+    /// memory may have changed since it was indexed: only `current` decides that it is live.
+    fn hint(&self, tx: &ReadTxn<'_>, hit: &SearchHit, automatic: bool) -> Result<Option<Hint>> {
+        Ok(match hit.kind.as_str() {
+            "node" | "candidate" if hit.memory_type.as_deref().is_some_and(|t| t != "media") => {
+                Some(Hint { id: hit.target.clone(), floor: text_floor(automatic), file: None })
+            }
+            "segment" if hit.memory_type.as_deref() == Some("media") => {
+                self.part(tx, &hit.target)?.map(|part| Hint {
+                    id: part.memory,
+                    floor: file_floor(Some(&part.modality)),
+                    file: Some(part.sha256),
+                })
+            }
+            _ => self.current(tx, hit)?.map(|row| Hint {
+                id: key(&row).to_owned(),
+                floor: floor(&row, automatic),
+                file: None,
+            }),
+        })
+    }
+}
+/// Hits whose memories are read only if the result gets to them.
+#[derive(Default)]
+struct Waiting {
+    /// Best last.
+    hits: Vec<SearchHit>,
+    /// Memories a better hit already admitted.
+    admitted: HashSet<String>,
 }
 
 fn number(v: &Value, key: &str, default: f64) -> f64 {
@@ -87,16 +155,22 @@ fn number(v: &Value, key: &str, default: f64) -> f64 {
 fn key(v: &Value) -> &str {
     v["id"].as_str().unwrap_or("")
 }
-fn floor(v: &Value, automatic: bool) -> f64 {
-    if v["type"] != "media" {
-        return if automatic { AUTO_FLOOR } else { TEXT_FLOOR };
-    }
-    match v["modality"].as_str() {
+fn text_floor(automatic: bool) -> f64 {
+    if automatic { AUTO_FLOOR } else { TEXT_FLOOR }
+}
+fn file_floor(modality: Option<&str>) -> f64 {
+    match modality {
         Some("image") => 0.67,
         Some("audio") => AUDIO_FLOOR,
         Some("text") => TEXT_FLOOR,
         _ => 1.0,
     }
+}
+fn floor(v: &Value, automatic: bool) -> f64 {
+    if v["type"] != "media" {
+        return text_floor(automatic);
+    }
+    file_floor(v["modality"].as_str())
 }
 fn check(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
@@ -179,6 +253,10 @@ fn filter_text_passages(
 fn invalid_logits() -> Error {
     Error::Unavailable("Text passage scoring returned invalid logits")
 }
+/// How many passages the scorer reads, best cosine first.
+fn shortlist(limit: usize) -> usize {
+    limit.max(MAX_CANDIDATES).min(100)
+}
 // `explain` only keeps each passing logit on its row; selection is identical.
 fn validate_text_passages(
     db: &rusqlite::Connection,
@@ -209,7 +287,7 @@ fn validate_text_passages(
     // Keep the existing semantic shortlist. Newly validated raw lexical rows
     // retain all already-discovered FTS coverage, in batches of at most ten.
     // This can add bounded scoring work; the existing deadline still applies.
-    let maximum = limit.max(MAX_CANDIDATES).min(100);
+    let maximum = shortlist(limit);
     let mut ids = Vec::new();
     let mut semantic = 0;
     for (id, row) in &passages {
@@ -796,7 +874,7 @@ impl Retrieval {
             (limit * 20).min(1000)
         };
         let mut hits = curated;
-        let hydrations = Hydrations::default();
+        let hydrations = Hydrations::new(timings);
         let inputs = PassInputs {
             tx,
             db,
@@ -837,10 +915,9 @@ impl Retrieval {
                 .total_cmp(&a.cosine)
                 .then_with(|| a.target.cmp(&b.target))
         });
-        timings.count(Count::Hydrated, hits.len());
-        let admitted = Self::admit_hits(&inputs, hits, &keyword_targets, &mut matches);
+        let admitted = Self::admit_hits(&inputs, hits, &keyword_targets, &or_only, &mut matches);
         clock = timings.lap(Stage::Hydration, clock);
-        admitted?;
+        let mut waiting = admitted?;
         timings.count(Count::Admitted, matches.len());
         let validated = validate_text_passages(
             db,
@@ -856,17 +933,27 @@ impl Retrieval {
         }
         validated?;
         timings.count(Count::Validated, matches.len());
-        let meaningful = matches.values().try_fold(false, |yes, v| {
-            Ok::<_, Error>(yes || records::meaningful(db, v)?)
-        })?;
         // Automatic recall stays on curated Hot memory only (no Cold raw-history fallback);
         // explicit non-deep recall still falls back to Cold raw passages when Hot is insufficient.
-        let need_archive = !request.automatic
-            && scope.is_none()
-            && period.is_none()
-            && !meaningful
-            && request.effort != "deep"
-            && matches.len() + gate < limit;
+        let mut need_archive = false;
+        if !request.automatic && scope.is_none() && period.is_none() && request.effort != "deep" {
+            let meaningful = |matches: &BTreeMap<String, Value>| {
+                matches
+                    .values()
+                    .try_fold(false, |yes, v| Ok::<_, Error>(yes || records::meaningful(db, v)?))
+            };
+            if !meaningful(&matches)? {
+                // What the archive must add depends on every row Hot has.
+                while let Some(hit) = waiting.hits.pop() {
+                    if let Some((id, row)) =
+                        Self::admit_waiting(&inputs, &hit, &keyword_targets, &or_only, &mut waiting.admitted, None)?
+                    {
+                        matches.insert(id, row);
+                    }
+                }
+                need_archive = !meaningful(&matches)? && matches.len() + gate < limit;
+            }
+        }
         clock = timings.lap(Stage::Validation, clock);
         let fallback = if request.effort == "deep"
             && !request.automatic
@@ -889,7 +976,9 @@ impl Retrieval {
         clock = timings.lap(Stage::Fallback, clock);
         fallback?;
         let mut emit = Emitter::new(named);
-        let emitted = Self::finish_and_emit(&inputs, &mut emit, matches, &and_targets, &or_only, clock);
+        let emitted = Self::finish_and_emit(
+            &inputs, &mut emit, matches, waiting, &keyword_targets, &and_targets, &or_only, clock,
+        );
         clock = Instant::now();
         timings.absorb_notes(false);
         emitted?;
@@ -1167,7 +1256,7 @@ impl Retrieval {
                 }
             }
             let Some((seq, cosine)) = best else { continue };
-            let hit = SearchHit { seq, target: id, kind: kind.clone(), version, cosine };
+            let hit = SearchHit { seq, target: id, kind: kind.clone(), version, cosine, memory_type: None };
             let Some(mut record) = hydrate(tx, &hit, false)? else { continue };
             let target = key(&record);
             if skip.contains(target)
@@ -1206,6 +1295,10 @@ impl Retrieval {
         Vec<SearchHit>,
         Option<Vec<(String, String, i64)>>,
     )> {
+        #[cfg(test)]
+        if READ_EVERY_HIT.with(std::cell::Cell::get) {
+            return tests::lexical_reading_every_hit(inputs, allowed, keywords, curated_map, matches, keyword_targets);
+        }
         let PassInputs {
             tx,
             request,
@@ -1242,16 +1335,12 @@ impl Retrieval {
         // exempt from passage scoring. Automatic lookup records provenance only.
         let mut and_targets = keyword_targets.clone();
         if request.automatic {
-            for (kind, target, version) in and_rows {
-                let hit = SearchHit {
-                    seq: 0,
-                    target,
-                    kind,
-                    version,
-                    cosine: 0.,
-                };
-                if let Some(row) = inputs.hydrated.current(tx, &hit)? {
-                    and_targets.insert(key(&row).to_owned());
+            // Names only: a memory that is gone is dropped when it is read.
+            for (kind, target, _) in and_rows {
+                if kind != "segment" {
+                    and_targets.insert(target);
+                } else if let Some(part) = inputs.hydrated.part(tx, &target)? {
+                    and_targets.insert(part.memory);
                 }
             }
         }
@@ -1270,71 +1359,157 @@ impl Retrieval {
             if f64::from(hit.cosine) < MIN_FLOOR {
                 continue;
             }
-            if let Some(record) = inputs.hydrated.current(tx, hit)? {
-                if hit.cosine as f64 >= floor(&record, request.automatic) {
-                    keyword_targets.insert(key(&record).to_owned());
-                    if !and_targets.contains(key(&record)) {
-                        or_only.insert(key(&record).to_owned());
+            if let Some(hint) = inputs.hydrated.hint(tx, hit, request.automatic)? {
+                if f64::from(hit.cosine) >= hint.floor {
+                    if !and_targets.contains(&hint.id) {
+                        or_only.insert(hint.id.clone());
                     }
+                    keyword_targets.insert(hint.id);
                 }
             }
         }
         let cached_or = (request.automatic && additive_enabled()).then_some(or_rows);
         Ok((and_targets, or_only, discoveries, cached_or))
     }
-    // Hydrates each hit and admits it into `matches` by its floor or keyword provenance.
+    /// Reads and admits into `matches` the hits the passage scorer picks from, and returns the
+    /// rest for `finish_and_emit`, which reads one only when the result gets to it. Hits come
+    /// best first: once the shortlist is full, with every tie of its last passage, a later
+    /// passage could only be cut from it and is not read at all. File parts and all-word
+    /// matches never go to the scorer. Deliveries are those of reading every hit.
     fn admit_hits(
         inputs: &PassInputs<'_, '_, '_>,
         hits: Vec<SearchHit>,
         keyword_targets: &HashSet<String>,
+        or_only: &HashSet<String>,
         matches: &mut BTreeMap<String, Value>,
-    ) -> Result<()> {
-        let PassInputs {
-            tx,
-            db,
-            request,
-            deadline,
-            ..
-        } = *inputs;
+    ) -> Result<Waiting> {
+        #[cfg(test)]
+        if READ_EVERY_HIT.with(std::cell::Cell::get) {
+            tests::admit_every_hit(inputs, hits, keyword_targets, matches)?;
+            return Ok(Waiting::default());
+        }
+        let PassInputs { tx, db, request, limit, deadline, score, hydrated, .. } = *inputs;
+        // Without a scorer every passage stays.
+        let shortlist = score.map_or(usize::MAX, |_| shortlist(limit));
+        // Explicit recall already holds its all-word rows, not yet measured: a hit gives such a
+        // row its place in the order, so it is read now.
+        let unmeasured: HashSet<String> = matches
+            .iter()
+            .filter(|(_, row)| row["cosine"].is_null())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut waiting = Vec::new();
+        let (mut passages, mut last) = (0, 0f32);
         for hit in hits {
             check(deadline)?;
-            // Node and candidate keys are their targets. Media segments can map
-            // to a different keyword target, so resolve those before testing it.
-            if f64::from(hit.cosine) < MIN_FLOOR
-                && matches!(hit.kind.as_str(), "node" | "candidate")
-                && !keyword_targets.contains(&hit.target)
-            {
+            let kind = hit.memory_type.as_deref();
+            let full = passages == shortlist && hit.cosine < last;
+            // A node or candidate is its own target, a part of a file belongs to the file.
+            let mut waits = false;
+            if hit.kind != "segment" && !unmeasured.contains(&hit.target) {
+                let keyword = keyword_targets.contains(&hit.target);
+                let all_words = keyword && !or_only.contains(&hit.target);
+                let text = kind.is_some_and(|kind| kind != "media");
+                let least = if text { text_floor(request.automatic) } else { MIN_FLOOR };
+                if f64::from(hit.cosine) < least && !keyword {
+                    continue;
+                }
+                // An experience can be a behavioral lesson, which is no passage.
+                if full && text && !all_words && kind != Some("experience") {
+                    continue;
+                }
+                waits = full || all_words;
+            } else if hit.kind == "segment" && kind == Some("media") {
+                waits = unmeasured.is_empty()
+                    || hydrated.part(tx, &hit.target)?.is_none_or(|p| !unmeasured.contains(&p.memory));
+            }
+            if waits {
+                waiting.push(hit);
                 continue;
             }
-            let Some(mut record) = inputs.hydrated.current(tx, &hit)? else {
+            let Some((id, record)) = Self::admit(inputs, &hit, keyword_targets)? else {
                 continue;
             };
-            let id = key(&record).to_owned();
-            let keyword = keyword_targets.contains(&id);
-            let cosine = hit.cosine as f64;
-            if cosine < floor(&record, request.automatic) && !keyword {
-                continue;
+            let old = matches.get(&id);
+            if old.is_none()
+                && record["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+                && text_passage(db, &record, or_only.contains(&id))?
+                && passages < shortlist
+            {
+                passages += 1;
+                last = hit.cosine;
             }
-            if request.automatic && !automatic_allowed(db, &record)? {
-                continue;
-            }
-            let keyword_semantic = keyword && cosine >= floor(&record, false);
-            records::merge(
-                &mut record,
-                json!({
-                    "cosine":cosine,
-                    "score":cosine+if keyword {0.25}else{0.0},
-                    "match":if keyword_semantic{"hybrid"}else if keyword {"keyword"}else{"semantic"}
-                }),
-            );
-            let replace = matches.get(&id).is_none_or(|old| {
+            if old.is_none_or(|old| {
                 old["cosine"].is_null() || number(&record, "score", 0.) > number(old, "score", 0.)
-            });
-            if replace {
+            }) {
                 matches.insert(id, record);
             }
         }
-        Ok(())
+        waiting.reverse();
+        Ok(Waiting { hits: waiting, admitted: matches.keys().cloned().collect() })
+    }
+    /// The live row of one hit, scored, unless its floor or its content keeps it out.
+    fn admit(
+        inputs: &PassInputs<'_, '_, '_>,
+        hit: &SearchHit,
+        keyword_targets: &HashSet<String>,
+    ) -> Result<Option<(String, Value)>> {
+        let PassInputs { tx, db, request, hydrated, .. } = *inputs;
+        let Some(mut record) = hydrated.current(tx, hit)? else {
+            return Ok(None);
+        };
+        let id = key(&record).to_owned();
+        let keyword = keyword_targets.contains(&id);
+        let cosine = hit.cosine as f64;
+        if cosine < floor(&record, request.automatic) && !keyword {
+            return Ok(None);
+        }
+        if request.automatic && !automatic_allowed(db, &record)? {
+            return Ok(None);
+        }
+        let keyword_semantic = keyword && cosine >= floor(&record, false);
+        records::merge(
+            &mut record,
+            json!({
+                "cosine":cosine,
+                "score":cosine+if keyword {0.25}else{0.0},
+                "match":if keyword_semantic{"hybrid"}else if keyword {"keyword"}else{"semantic"}
+            }),
+        );
+        Ok(Some((id, record)))
+    }
+    /// The row of a hit `admit_hits` left waiting, if it is still wanted. `emitted` is the
+    /// result so far: automatic recall delivers one file, so parts of other files are passed
+    /// over by their hash alone.
+    fn admit_waiting(
+        inputs: &PassInputs<'_, '_, '_>,
+        hit: &SearchHit,
+        keyword_targets: &HashSet<String>,
+        or_only: &HashSet<String>,
+        admitted: &mut HashSet<String>,
+        emitted: Option<&Emitter>,
+    ) -> Result<Option<(String, Value)>> {
+        let PassInputs { tx, db, request, deadline, score, hydrated, .. } = *inputs;
+        check(deadline)?;
+        let Some(hint) = hydrated.hint(tx, hit, request.automatic)? else {
+            return Ok(None);
+        };
+        if admitted.contains(&hint.id)
+            || (f64::from(hit.cosine) < hint.floor && !keyword_targets.contains(&hint.id))
+            || (hint.file.as_deref())
+                .is_some_and(|sha| emitted.is_some_and(|e| e.other_file(request.automatic, sha)))
+        {
+            return Ok(None);
+        }
+        let Some((id, record)) = Self::admit(inputs, hit, keyword_targets)? else {
+            return Ok(None);
+        };
+        admitted.insert(id.clone());
+        // A passage found here is past the scorer's shortlist.
+        if score.is_some() && text_passage(db, &record, or_only.contains(&id))? {
+            return Ok(None);
+        }
+        Ok(Some((id, record)))
     }
     // Deep recall: Hot and Cold raw passages plus episode FTS, validated before joining `matches`.
     fn add_deep_raw(
@@ -1503,6 +1678,8 @@ impl Retrieval {
         inputs: &PassInputs<'_, '_, '_>,
         emit: &mut Emitter,
         matches: BTreeMap<String, Value>,
+        mut waiting: Waiting,
+        keyword_targets: &HashSet<String>,
         and_targets: &HashSet<String>,
         or_only: &HashSet<String>,
         mut clock: Instant,
@@ -1511,16 +1688,24 @@ impl Retrieval {
         // Best last so draining a tie doesn't shift the remaining rows.
         pending.sort_by(|a, b| primary_order(b, a));
         while emit.output.len() < inputs.limit {
+            // Read every waiting hit that ranks with the best row in hand or above it.
+            while let Some(hit) = waiting.hits.pop_if(|hit| {
+                pending.last().is_none_or(|best| relevance(best) <= f64::from(hit.cosine))
+            }) {
+                let row = Self::admit_waiting(
+                    inputs, &hit, keyword_targets, or_only, &mut waiting.admitted, Some(emit),
+                )?;
+                if let Some((_, row)) = row {
+                    let at = pending.partition_point(|old| primary_order(old, &row).is_gt());
+                    pending.insert(at, row);
+                }
+            }
+            clock = inputs.timings.lap(Stage::Hydration, clock);
             let Some(best) = pending.last() else { break };
             let start = pending.partition_point(|row| primary_order(row, best).is_gt());
             let group = pending.drain(start..).filter(|row| {
-                // Automatic recall emits one file. A different blob can no
-                // longer be emitted or contribute duplicate evidence.
-                !inputs.request.automatic || emit.media == 0 || row["type"] != "media"
-                    || emit.output.iter().any(|v| {
-                        v["category"] == "media_reference"
-                            && v["sha256"].as_str().unwrap_or("") == row["sha256"].as_str().unwrap_or("")
-                    })
+                row["type"] != "media"
+                    || !emit.other_file(inputs.request.automatic, row["sha256"].as_str().unwrap_or(""))
             });
             let mut records = Self::finish_rows(inputs, group)?;
             records.sort_by(order);
@@ -1942,6 +2127,7 @@ impl Retrieval {
                 kind,
                 version,
                 cosine: 0.,
+                memory_type: None,
             };
             if let Some(mut row) = hydrate(tx, &hit, false)? {
                 records::merge(&mut row, json!({"score":TEXT_FLOOR+0.25,"match":"keyword"}));
@@ -2003,21 +2189,6 @@ impl Retrieval {
             drop(statement);
             for (seq, bytes, generation) in blobs {
                 let blob = F32Blob::from_bytes(bytes)?;
-                let flags = eligibility::payload(
-                    tx.sql(),
-                    &memento_ann::ProjectionRow {
-                        seq,
-                        target: id.clone(),
-                        kind: kind.clone(),
-                        version: *version,
-                        embedding: blob.clone(),
-                        current: true,
-                        generation,
-                    },
-                )?;
-                if flags[if automatic { "automatic" } else { "ordinary" }] != true {
-                    continue;
-                }
                 let values = blob.values();
                 let dot = values
                     .iter()
@@ -2030,15 +2201,37 @@ impl Retrieval {
                     .sum::<f64>()
                     .sqrt()
                     * query_norm;
-                if norm > 0. {
-                    hits.push(SearchHit {
+                if norm <= 0. {
+                    continue;
+                }
+                let cosine = (dot / norm).clamp(-1., 1.) as f32;
+                // Automatic recall delivers nothing under every floor, whatever words it has.
+                if automatic && f64::from(cosine) < MIN_FLOOR {
+                    continue;
+                }
+                let flags = eligibility::payload(
+                    tx.sql(),
+                    &memento_ann::ProjectionRow {
                         seq,
                         target: id.clone(),
                         kind: kind.clone(),
                         version: *version,
-                        cosine: (dot / norm).clamp(-1., 1.) as f32,
-                    });
+                        embedding: blob,
+                        current: true,
+                        generation,
+                    },
+                )?;
+                if flags[if automatic { "automatic" } else { "ordinary" }] != true {
+                    continue;
                 }
+                hits.push(SearchHit {
+                    seq,
+                    target: id.clone(),
+                    kind: kind.clone(),
+                    version: *version,
+                    cosine,
+                    memory_type: flags["type"].as_str().map(str::to_owned),
+                });
             }
         }
         Ok(())
@@ -2461,6 +2654,15 @@ impl Emitter {
             connection_aliases: None,
         }
     }
+    /// Automatic recall emits one file. A different blob can no longer be emitted or
+    /// contribute duplicate evidence.
+    fn other_file(&self, automatic: bool, sha256: &str) -> bool {
+        automatic
+            && self.media != 0
+            && !self.output.iter().any(|v| {
+                v["category"] == "media_reference" && v["sha256"].as_str().unwrap_or("") == sha256
+            })
+    }
 }
 fn contexts(rows: &[Value]) -> usize {
     rows.iter().filter(|r| r["category"] == "entity_context").count()
@@ -2664,6 +2866,8 @@ fn sensitive_type(db: &rusqlite::Connection, kind: &str) -> Result<bool> {
 thread_local! {
     // Test-only: bypass the per-cut hydration memo, and count hydration reads.
     static HYDRATION_MEMO_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Test-only: the previous row loading, which read every hit (`waiting_rows_tests`).
+    static READ_EVERY_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HYDRATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn hydrate(tx: &ReadTxn<'_>, hit: &SearchHit, historical: bool) -> Result<Option<Value>> {
@@ -2988,6 +3192,7 @@ mod tests {
     include!("connected_recall_tests.rs");
     include!("first_name_recall_tests.rs");
     include!("recall_scale_tests.rs");
+    include!("waiting_rows_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

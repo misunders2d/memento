@@ -266,6 +266,8 @@ pub struct SearchHit {
     pub kind: String,
     pub version: i64,
     pub cosine: f32,
+    /// The memory's type (of the file, for a file part) as indexed; `None` when unknown.
+    pub memory_type: Option<String>,
 }
 pub struct SearchView<'a> {
     hot: Option<&'a EdgeShard>,
@@ -1346,6 +1348,7 @@ impl SearchView<'_> {
                     kind: value["kind"].as_str().ok_or_else(unavailable)?.into(),
                     version: value["version"].as_i64().ok_or_else(unavailable)?,
                     cosine: p.score,
+                    memory_type: value["type"].as_str().filter(|v| !v.is_empty()).map(str::to_owned),
                 })
             })
             .collect()

@@ -113,7 +113,7 @@ fn finish_only_needed_ranks_keeps_every_tie_and_duplicate_evidence() {
                     tx, db: tx.sql(), request: &request, scope: None, period: &None,
                     limit, vector: &[0.; 768], archive: false, at: Utc::now(),
                     deadline: Instant::now() + Duration::from_secs(10), score: None,
-                    timings: &timings, hydrated: &Hydrations::default(),
+                    timings: &timings, hydrated: &Hydrations::new(&timings),
                 };
                 let none = HashSet::new();
                 let mut all = Retrieval::finish_rows(&inputs, matches.values().cloned())?;
@@ -121,7 +121,7 @@ fn finish_only_needed_ranks_keeps_every_tie_and_duplicate_evidence() {
                 let mut expected = Emitter::new(vec![]);
                 Retrieval::emit_rows(&inputs, &mut expected, all, &none, &none)?;
                 let mut actual = Emitter::new(vec![]);
-                Retrieval::finish_and_emit(&inputs, &mut actual, matches.clone(), &none, &none, Instant::now())?;
+                Retrieval::finish_and_emit(&inputs, &mut actual, matches.clone(), Waiting::default(), &none, &none, &none, Instant::now())?;
                 assert_eq!(actual.output, expected.output);
                 assert_eq!(actual.facts, expected.facts);
                 if limit == 1 {

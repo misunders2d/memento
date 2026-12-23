@@ -67,6 +67,7 @@ fn discover_before(
                     kind: kind.clone(),
                     version,
                     cosine: (dot / norm).clamp(-1., 1.) as f32,
+                    memory_type: None,
                 });
             }
         }
