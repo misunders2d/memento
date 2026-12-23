@@ -396,18 +396,6 @@ fn gf_cases() -> Vec<Value> {
         let (rows, t) = gf_recall(&f, "zyxw unmatched request", "", None, 5 * SECOND);
         out.push(gf_report(&GoalCase { case: "cold_down_hot_empty", entity: None, connected: vec![], forbidden: vec![] }, &rows, &t));
     }
-    // Cold stall (fault-injected, deterministic): the archive cut fails as a Cold lock wait
-    // reaching the deadline does, on both differential sides alike. The real lock stall is
-    // `j4_real_cold_stall_keeps_hot_labels`.
-    {
-        let mut f = Fixture::new();
-        let p = f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
-        gf_rebuild(&f, true);
-        COLD_STALL.with(|c| c.set(true));
-        let (rows, t) = gf_recall(&f, "has Odile Brack written", "", None, 5 * SECOND);
-        COLD_STALL.with(|c| c.set(false));
-        out.push(gf_report(&GoalCase { case: "cold_stall_hot_labels_only", entity: Some(p), connected: vec![], forbidden: vec![] }, &rows, &t));
-    }
     // Hot contention: another reader holds Hot past the request deadline.
     {
         let mut f = Fixture::new();
@@ -500,14 +488,12 @@ fn goal_fixture_report() {
     // Automatic recall stays on curated Hot memory only: Cold down/stalled never fails or delays it.
     let r = gf_case(&reports, "cold_down_hot_empty");
     assert_eq!((r["ok"].as_bool(), r["status"].as_str()), (Some(true), Some("complete")), "{r}");
-    for case in ["cold_down_hot_labels_only", "cold_stall_hot_labels_only"] {
-        let r = gf_case(&reports, case);
-        assert_eq!(
-            (r["ok"].as_bool(), r["entity_hit"].as_bool(), r["status"].as_str(), r["failure"].as_str(), r["failure_tier"].as_str()),
-            (Some(true), Some(true), Some("complete"), None, None),
-            "{r}"
-        );
-    }
+    let r = gf_case(&reports, "cold_down_hot_labels_only");
+    assert_eq!(
+        (r["ok"].as_bool(), r["entity_hit"].as_bool(), r["status"].as_str(), r["failure"].as_str(), r["failure_tier"].as_str()),
+        (Some(true), Some(true), Some("complete"), None, None),
+        "{r}"
+    );
     // Complete answers stay complete.
     for case in ["named", "semantic_only", "cold_down_hot_useful"] {
         assert_eq!(gf_case(&reports, case)["status"], "complete");
@@ -539,7 +525,7 @@ fn goal_fixture_report() {
 // One timed call (no differential pair); the Hot entity context survives, incomplete.
 // Opt-in: a real lock stall against a 1 s wall-clock budget; under full-suite CPU load the
 // Hot re-render can miss its share of the budget (1 failure in 3 loaded runs). The
-// deterministic fault-injected `cold_stall` goal case covers the same outcome by default.
+// deterministic `cold_down` goal cases cover the same outcome by default.
 #[test]
 #[ignore = "wall-clock real lock stall; run alone with --ignored"]
 fn j4_real_cold_stall_keeps_hot_labels() {
@@ -621,12 +607,16 @@ fn j4_kept_hot_rows_are_revalidated_against_forget_and_revision() {
     let anchor = kept.iter().find(|r| r["id"] == p.as_str()).unwrap();
     assert!(!gf_connections(anchor).contains(&fact));
     assert!(!anchor["text"].as_str().unwrap().contains("tide tables"), "{anchor}");
-    // Explicit (non-automatic) recall keeps today's failure on the same Cold outage.
+    // Explicit recall, which searches the archive too, delivers the same live rows on the same
+    // Cold outage and says that the archive is missing.
     let mut vector = [0f32; 768];
     vector[0] = 1.;
     let explicit = RecallRequest { query: "has Odile Brack written".into(), effort: "cheap".into(), limit: 6, ..Default::default() };
-    // Rejecting scorer: the decoy is not admitted, so the archive cut runs and fails.
-    let score = |documents: &[&str], _: Instant| Ok(vec![-10.; documents.len()]);
-    let result = Retrieval::passes(&f.projection, &explicit, &vector, Instant::now() + 5 * SECOND, &score, &RecallTimings::default());
-    assert!(result.is_err());
+    // Rejecting scorer: the decoy is not admitted, so the archive cut runs.
+    let timings = RecallTimings::default();
+    let rows = Retrieval::passes(&f.projection, &explicit, &vector, Instant::now() + 5 * SECOND, &reject, &timings).unwrap();
+    assert_eq!((timings.status(), timings.incomplete_class()), ("archive_incomplete", Some("index_unavailable")));
+    assert!(rows.iter().all(|r| r["id"] != other.as_str()), "{rows:?}");
+    let anchor = rows.iter().find(|r| r["id"] == p.as_str()).unwrap();
+    assert!(!gf_connections(anchor).contains(&fact), "{anchor}");
 }

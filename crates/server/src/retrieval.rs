@@ -3,7 +3,7 @@ mod union;
 use crate::{
     Recall, RecallRequest, anchors,
     period::{self, Eligible, Period},
-    recall_timings::{Count, RecallTimings, Stage},
+    recall_timings::{Count, RecallTimings, Stage, failure_class},
     records,
     text_reranker::{MAX_CANDIDATES, TextReranker},
 };
@@ -581,7 +581,7 @@ impl Retrieval {
     }
     #[cfg(test)]
     fn passes(
-        projection: &Projection,
+        projection: &Arc<Projection>,
         request: &RecallRequest,
         vector: &[f32; 768],
         deadline: Instant,
@@ -591,7 +591,7 @@ impl Retrieval {
         Self::passes_with(projection, request, vector, None, deadline, scorer, timings)
     }
     fn passes_with(
-        projection: &Projection,
+        projection: &Arc<Projection>,
         request: &RecallRequest,
         vector: &[f32; 768],
         keywords: Option<KeywordRows>,
@@ -620,28 +620,17 @@ impl Retrieval {
             timings.count(Count::ScorerMemoHits, reused);
             logits
         };
-        // A stored-memory period never reads raw history, so it needs no Cold cut.
+        // A stored-memory period never reads raw history, so it never searches the archive.
         let deep = request.effort == "deep"
             && !request.automatic
             && request.scope.is_none()
             && Period::of(request)?.is_none();
         let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
-            // Test-only fault injection: the archive cut fails as a Cold stall does (its
-            // lock wait reaches the deadline), deterministically and without waiting.
-            #[cfg(test)]
-            if archive && COLD_STALL.with(std::cell::Cell::get) {
-                wait.failed_tier = Some(Tier::Cold);
-                timings.index(&wait);
-                timings.cut(label, at.elapsed(), &wait, false);
-                timings.count(Count::Passes, 1);
-                return (Err(Error::Unavailable(memento_ann::DEADLINE)), at);
-            }
             // OD2: automatic recall searches a lagging index as last synchronized; every hit
             // is hydrated live and the result is labelled `index_behind` below. Explicit
-            // recall keeps the lag failure (its MCP output carries no partial status).
+            // recall keeps the lag failure.
             let value = projection.snapshot_hot_timed(
-                archive,
                 deadline,
                 request.automatic,
                 &mut wait,
@@ -651,11 +640,27 @@ impl Retrieval {
                     timings.lap(Stage::Period, at);
                     Self::hot_preview(view, request, vector, archive, period?, timings)
                 },
-                |tx, hot, cold| {
+                |tx, hot| {
+                    // The archive is searched beside the work on Hot rows, and for two thirds
+                    // of the time left: the rest is for reading and scoring what it found.
+                    // Whatever keeps it from finishing costs its rows, never this result.
+                    let search = archive.then(|| {
+                        let (n, pool) = Self::archive_ask(request);
+                        let now = Instant::now();
+                        let left = deadline.saturating_duration_since(now);
+                        projection.search_archive(vector, n, pool, now + left * 2 / 3)
+                    });
                     Self::current_owned_scored(
                         tx,
                         hot,
-                        |n, pool| cold.search(vector, n, "episode", pool, None, None),
+                        || {
+                            let Some(search) = search else { return Ok(Vec::new()) };
+                            let (hits, searched) = search.finish();
+                            if let Err(error) = searched {
+                                timings.archive_incomplete(failure_class(&error));
+                            }
+                            Ok(hits)
+                        },
                         request,
                         vector,
                         keywords.take(),
@@ -676,8 +681,8 @@ impl Retrieval {
         timings.pass(if deep { "archive" } else { "hot" });
         let (mut results, need_archive) = value?;
         if need_archive && !deep && !request.automatic {
-            // A new cut, acquired cold->hot, prevents mixing a future index with an old snapshot.
-            // Explicit recall falls back to Cold raw history only when curated Hot memory was insufficient.
+            // Explicit recall falls back to Cold raw history only when curated Hot memory was
+            // insufficient, on a new cut.
             let (value, at) = cut(true, deadline, "archive");
             timings.lap(Stage::ArchivePass, at);
             timings.pass("archive");
@@ -813,7 +818,10 @@ impl Retrieval {
         Self::current_owned_scored(
             tx,
             hot,
-            |n, pool| view.search(Tier::Cold, vector, n, "episode", pool, None, None),
+            || {
+                let (n, pool) = Self::archive_ask(request);
+                view.search(Tier::Cold, vector, n, "episode", pool, None, None)
+            },
             request,
             vector,
             None,
@@ -823,10 +831,22 @@ impl Retrieval {
             &timings,
         )
     }
+    /// What the archive is asked for: how many of its nearest passages, and which kind.
+    fn archive_ask(request: &RecallRequest) -> (usize, Pool) {
+        if request.effort == "deep" {
+            ((request.limit * 20).min(1000), Pool::Ordinary)
+        } else {
+            ((Self::fallback_limit(request) * 4).max(8), Pool::RawFallback)
+        }
+    }
+    fn fallback_limit(request: &RecallRequest) -> usize {
+        if request.automatic { 1 } else { request.limit }
+    }
     fn current_owned_scored(
         tx: &ReadTxn<'_>,
         hot: HotPreview,
-        cold_search: impl FnOnce(usize, Pool) -> Result<Vec<SearchHit>>,
+        // The archive's passages for `archive_ask`; waits for them.
+        archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         request: &RecallRequest,
         vector: &[f32; 768],
         keywords: Option<KeywordRows>,
@@ -869,11 +889,6 @@ impl Retrieval {
         timings.count(Count::Named, named.len() + usize::from(parked.is_some()));
         let mut matches = BTreeMap::<String, Value>::new();
         let mut keyword_targets = HashSet::new();
-        let n = if request.automatic {
-            (limit * 20).clamp(24, 120)
-        } else {
-            (limit * 20).min(1000)
-        };
         let mut hits = curated;
         let hydrations = Hydrations::new(timings);
         let inputs = PassInputs {
@@ -956,26 +971,33 @@ impl Retrieval {
             }
         }
         clock = timings.lap(Stage::Validation, clock);
-        let fallback = if request.effort == "deep"
+        let deep = request.effort == "deep"
             && !request.automatic
             && scope.is_none()
-            && period.is_none()
-        {
-            Self::add_deep_raw(&inputs, cold_search, deep_raw, n, &mut clock, &mut matches)
-        } else if need_archive && archive {
-            Self::add_archive_fallback(
-                &inputs,
-                cold_search,
-                parked_preview,
-                &mut clock,
-                &mut matches,
-            )
+            && period.is_none();
+        if deep || (need_archive && archive) {
+            // Raw passages only add to the rows above. Their own earlier time limit keeps
+            // enough to deliver those when reading or scoring passages takes too long.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let soft = deadline.checked_sub(left / 8).unwrap_or(deadline);
+            let raw = bounded(db, soft, deadline, || {
+                let inputs = PassInputs { deadline: soft, ..inputs };
+                if deep {
+                    Self::add_deep_raw(&inputs, archived, deep_raw, &mut clock, &mut matches)
+                } else {
+                    Self::add_archive_fallback(&inputs, archived, parked_preview, &mut clock, &mut matches)
+                }
+            });
+            clock = timings.lap(Stage::Fallback, clock);
+            match raw {
+                Err(error) if soft_bound(&error) && Instant::now() < deadline => {
+                    timings.archive_incomplete("deadline");
+                }
+                raw => raw?,
+            }
         } else {
-            drop(cold_search);
-            Ok(())
-        };
-        clock = timings.lap(Stage::Fallback, clock);
-        fallback?;
+            drop(archived);
+        }
         let mut emit = Emitter::new(named);
         let emitted = Self::finish_and_emit(
             &inputs, &mut emit, matches, waiting, &keyword_targets, &and_targets, &or_only, clock,
@@ -1079,11 +1101,9 @@ impl Retrieval {
         }
         let now = Instant::now();
         let soft = now + (deadline.saturating_duration_since(now) / 2).min(FIRST_NAME_BUDGET);
-        db.progress_handler(1000, Some(move || Instant::now() >= soft));
-        let outer = memento_core::store::wait_deadline(Some(soft));
-        let found = anchors::first_name_identity(db, &request.query, scope, soft);
-        memento_core::store::wait_deadline(outer);
-        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        let found = bounded(db, soft, deadline, || {
+            anchors::first_name_identity(db, &request.query, scope, soft)
+        });
         match found {
             Ok(Some(found)) => Ok(anchors::place_first_name(output, found, limit, facts)),
             Ok(None) => Ok(false),
@@ -1110,15 +1130,11 @@ impl Retrieval {
         let PassInputs { db, deadline, timings, .. } = *inputs;
         let now = Instant::now();
         let soft = now + deadline.saturating_duration_since(now) / 2;
-        // SQL and any lock wait inside the phase stop at its own bound.
-        db.progress_handler(1000, Some(move || Instant::now() >= soft));
-        let outer = memento_core::store::wait_deadline(Some(soft));
-        let outcome = Self::additive_rows(inputs, allowed, emit, found, or_only, cached_or, soft, reserve);
-        // The cut's own bounds again.
-        memento_core::store::wait_deadline(outer);
-        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        let outcome = bounded(db, soft, deadline, || {
+            Self::additive_rows(inputs, allowed, emit, found, or_only, cached_or, soft, reserve)
+        });
         if let Err(error) = outcome {
-            timings.additive_failed(crate::recall_timings::failure_class(&error));
+            timings.additive_failed(failure_class(&error));
         }
     }
     fn additive_rows(
@@ -1515,12 +1531,15 @@ impl Retrieval {
     // Deep recall: Hot and Cold raw passages plus episode FTS, validated before joining `matches`.
     fn add_deep_raw(
         inputs: &PassInputs<'_, '_, '_>,
-        cold_search: impl FnOnce(usize, Pool) -> Result<Vec<SearchHit>>,
+        archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         deep_raw: Vec<SearchHit>,
-        n: usize,
         clock: &mut Instant,
         matches: &mut BTreeMap<String, Value>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if READ_EVERY_HIT.with(std::cell::Cell::get) {
+            return tests::deep_raw_reading_every_hit(inputs, archived, deep_raw, matches);
+        }
         let PassInputs {
             tx,
             db,
@@ -1531,37 +1550,54 @@ impl Retrieval {
             timings,
             ..
         } = *inputs;
-        let mut raw_matches = BTreeMap::new();
-        let mut raw_hits = deep_raw;
-        let cold = cold_search(n, Pool::Ordinary)?;
+        // Read while the archive is still being searched.
+        let mut passages = Vec::new();
+        for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
+            passages.extend(records::matched_passage(tx, &id, &request.query, false)?);
+        }
+        *clock = timings.lap(Stage::Fallback, *clock);
+        let mut hits = deep_raw;
+        let cold = archived()?;
         timings.count(Count::ColdHits, cold.len());
         *clock = timings.lap(Stage::SearchCold, *clock);
-        raw_hits.extend(cold);
-        for hit in raw_hits {
-            if hit.cosine as f64 >= TEXT_FLOOR {
-                if let Some(mut row) = hydrate(tx, &hit, false)? {
-                    records::merge(
-                        &mut row,
-                        json!({"cosine":hit.cosine,"score":hit.cosine,"match":"semantic"}),
-                    );
-                    raw_matches.entry(key(&row).to_owned()).or_insert(row);
-                }
-            }
+        hits.extend(cold);
+        hits.retain(|hit| f64::from(hit.cosine) >= TEXT_FLOOR);
+        let mut cosines = HashMap::<String, Value>::new();
+        for hit in &hits {
+            cosines.entry(hit.target.clone()).or_insert_with(|| json!(hit.cosine));
         }
-        for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
-            if let Some(mut row) = records::matched_passage(tx, &id, &request.query, false)? {
-                let old = raw_matches.get(key(&row));
-                let cosine = old.and_then(|v| v["cosine"].as_f64());
-                records::merge(
-                    &mut row,
-                    json!({
-                        "score":cosine.unwrap_or(TEXT_FLOOR)+0.25,
-                        "cosine":cosine,
-                        "match":if cosine.is_some(){"hybrid"}else{"keyword"}
-                    }),
-                );
-                raw_matches.insert(key(&row).into(), row);
+        let mut raw_matches = BTreeMap::new();
+        for mut row in passages {
+            // The value a semantic row shows, so that equal distances keep their order.
+            let cosine = cosines.remove(key(&row)).and_then(|v| v.as_f64());
+            records::merge(
+                &mut row,
+                json!({
+                    "score":cosine.unwrap_or(TEXT_FLOOR)+0.25,
+                    "cosine":cosine,
+                    "match":if cosine.is_some(){"hybrid"}else{"keyword"}
+                }),
+            );
+            raw_matches.insert(key(&row).to_owned(), row);
+        }
+        // Passages without the words, nearest first. The scorer takes only so many of them
+        // and the rest is dropped, so the rest is not read.
+        hits.retain(|hit| cosines.remove(&hit.target).is_some());
+        hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.target.cmp(&b.target)));
+        let wanted = if score.is_some() { shortlist(limit) } else { usize::MAX };
+        let mut read = 0;
+        for hit in &hits {
+            if read == wanted {
+                break;
             }
+            let Some(mut row) = hydrate(tx, hit, false)? else { continue };
+            records::merge(
+                &mut row,
+                json!({"cosine":hit.cosine,"score":hit.cosine,"match":"semantic"}),
+            );
+            // The scorer passes over a blank passage.
+            read += usize::from(row["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
+            raw_matches.insert(key(&row).to_owned(), row);
         }
         validate_text_passages(
             db,
@@ -1580,7 +1616,7 @@ impl Retrieval {
     // Archive cut: raw fallback passages and, for automatic recall, at most one parked candidate.
     fn add_archive_fallback(
         inputs: &PassInputs<'_, '_, '_>,
-        cold_search: impl FnOnce(usize, Pool) -> Result<Vec<SearchHit>>,
+        archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         parked_preview: Option<Result<Vec<SearchHit>>>,
         clock: &mut Instant,
         matches: &mut BTreeMap<String, Value>,
@@ -1596,8 +1632,8 @@ impl Retrieval {
             timings,
             ..
         } = *inputs;
-        let fallback_limit = if request.automatic { 1 } else { limit };
-        let fallback_hits = cold_search((fallback_limit * 4).max(8), Pool::RawFallback)?;
+        let fallback_limit = Self::fallback_limit(request);
+        let fallback_hits = archived()?;
         timings.count(Count::ColdHits, fallback_hits.len());
         *clock = timings.lap(Stage::SearchCold, *clock);
         let mut fallback = Self::raw_fallback_scored(
@@ -2402,9 +2438,9 @@ impl Retrieval {
         let at = Instant::now();
         let mut wait = SnapshotTiming::default();
         let result = projection.snapshot_hot_timed(
-            false, deadline, false, &mut wait,
+            deadline, false, &mut wait,
             |_, _| Ok(()),
-            |tx, (), _| {
+            |tx, ()| {
                 timings.absorb_notes(true);
                 let start = Instant::now();
                 let named = anchors::legacy_until(
@@ -2679,8 +2715,6 @@ fn cosine(blob: &F32Blob, vector: &[f32; 768]) -> Option<f32> {
 #[cfg(test)]
 thread_local! {
     static ADDITIVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Fault injection: every archive cut on this thread fails as a Cold stall.
-    static COLD_STALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // J3 early skip of delivered rows: off = the read-then-skip order; count of skipped rows.
     static J3_TRIM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static J3_TRIMMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2718,6 +2752,21 @@ fn follows_up(query: &str, context: &str) -> bool {
     });
     !context.trim().is_empty() && (query.split_whitespace().count() <= 2 || FOLLOW.is_match(query))
 }
+/// Runs one phase of a cut under its own earlier time limit, `soft`: SQL and lock waits of this
+/// connection stop there. Afterwards the cut's own limit holds again.
+fn bounded<T>(
+    db: &rusqlite::Connection,
+    soft: Instant,
+    deadline: Instant,
+    phase: impl FnOnce() -> T,
+) -> T {
+    db.progress_handler(1000, Some(move || Instant::now() >= soft));
+    let outer = memento_core::store::wait_deadline(Some(soft));
+    let value = phase();
+    memento_core::store::wait_deadline(outer);
+    db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    value
+}
 /// J1: EmbeddingGemma tokens of the bounded fallback query (task prefix excluded).
 const AUTO_QUERY_TOKENS: usize = 96;
 /// Exact names have their own small budget so a miss leaves time for ranking.
@@ -2729,7 +2778,7 @@ const FIRST_NAME_BUDGET: Duration = Duration::from_millis(200);
 /// by the phase's progress handler, or a lock still held when its wait ended.
 fn soft_bound(error: &Error) -> bool {
     match error {
-        Error::Unavailable(message) => *message == memento_core::store::READ_DEADLINE,
+        Error::Unavailable(_) => failure_class(error) == "deadline",
         Error::Storage(error) => matches!(
             error.sqlite_error_code(),
             Some(rusqlite::ErrorCode::OperationInterrupted | rusqlite::ErrorCode::DatabaseBusy)
@@ -3194,6 +3243,7 @@ mod tests {
     include!("first_name_recall_tests.rs");
     include!("recall_scale_tests.rs");
     include!("waiting_rows_tests.rs");
+    include!("archive_part_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

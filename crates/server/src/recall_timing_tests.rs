@@ -131,7 +131,8 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     assert!(us(timings, "archive_pass") <= timings["total_us"].as_u64().unwrap());
     let passes: Vec<&Value> = timings["cuts"].as_array().unwrap().iter().map(|c| &c["pass"]).collect();
     assert_eq!(passes, [&json!("hot"), &json!("archive")]);
-    // A failed archive cut (Cold never built) is classified by fixed class and tier only.
+    // An archive that cannot be searched (never built) makes the result partial, by fixed class
+    // and tier only.
     let mut down = Fixture::new();
     down.add("Unrelated harbor schedule note.", "knowledge", "2026-10-18T00:00:00Z", 0.5, 0.2, "personal");
     down.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
@@ -139,16 +140,16 @@ fn explain_reports_stage_timings_and_the_log_line_has_no_request_text() {
     cold_down.recall = Some(Arc::new(TimedRecall(down.projection.clone())));
     // A context length no other test uses identifies this request's line in the shared log.
     let marker = "zq".repeat(173);
-    let (status, failed) = runtime.block_on(call_status(&cold_down, "GET", &format!("/recall?q={query}&context={marker}&automatic=false&explain=true"), None));
-    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    let partial = runtime.block_on(call(&cold_down, "GET", &format!("/recall?q={query}&context={marker}&automatic=false&explain=true"), None));
+    assert_eq!((&partial["recall_status"], &partial["recall_failure"]), (&json!("archive_incomplete"), &json!("index_unavailable")), "{partial}");
     let line = LOGGED.lock().unwrap().iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|line| line["ok"] == false && line["timings"]["counts"]["context_chars"] == marker.len())
+        .filter(|line| line["timings"]["counts"]["context_chars"] == marker.len())
         .collect::<Vec<_>>();
-    assert_eq!(line.len(), 1, "exactly this request's failed line: {line:?}");
+    assert_eq!(line.len(), 1, "exactly this request's line: {line:?}");
     let line = &line[0];
-    assert_eq!((&line["timings"]["failure"], &line["timings"]["failure_tier"], &line["timings"]["status"]), (&json!("index_unavailable"), &json!("cold"), &json!("failed")), "{failed} {line}");
-    assert_eq!(line["timings"]["cuts"][1]["ok"], false);
+    assert_eq!((&line["timings"]["failure"], &line["timings"]["failure_tier"], &line["timings"]["status"]), (&json!("index_unavailable"), &json!("cold"), &json!("archive_incomplete")), "{partial} {line}");
+    assert_eq!((&line["ok"], &line["timings"]["cuts"][1]["ok"]), (&json!(true), &json!(true)));
     // The log line is exactly the response object; no request text reaches it.
     let logged = LOGGED.lock().unwrap().clone();
     for expected in [&body["timings"], &archive["timings"]] {

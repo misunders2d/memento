@@ -278,26 +278,3 @@ fn fix8_identity_hint_alone_never_suppresses_the_parked_fallback() {
     assert_eq!(parked.len(), 1, "hint suppressed the parked fallback: {rows:?}");
     assert!(parked[0]["text"].as_str().unwrap().starts_with("Unverified historical"));
 }
-
-// #11: an error from the Cold query inside the cut's finish step is attributed to Cold.
-#[test]
-fn fix11_cold_query_error_inside_finish_is_attributed_to_cold() {
-    let mut f = Fixture::new();
-    f.add("Odile Brack", "person", "2026-01-01T00:00:00Z", 0.5, 0.1, "personal");
-    gf_rebuild(&f, true);
-    let deadline = Instant::now() + 300 * std::time::Duration::from_millis(1);
-    let mut timing = memento_ann::SnapshotTiming::default();
-    let result = f.projection.snapshot_hot_timed(
-        true,
-        deadline,
-        false,
-        &mut timing,
-        |_, _| Ok(()),
-        |_, (), cold| {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            cold.search(&fp_vector(), 4, "episode", memento_ann::Pool::Ordinary, None, None)
-        },
-    );
-    assert!(result.is_err());
-    assert_eq!(timing.failed_tier, Some(Tier::Cold));
-}

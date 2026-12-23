@@ -21,8 +21,9 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -30,6 +31,10 @@ const BATCH: usize = 256;
 const FOREGROUND_EVENTS: usize = 512;
 /// Longest a few archive changes wait for their save (`Projection::due`).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// Efforts of the quick looks before a full archive search. On 80,000-vector segments read
+/// from disk the first waits for under half as many reads as the full search and still found
+/// the ten nearest; every later step reads only what the earlier ones did not.
+const QUICK_EFFORTS: [usize; 2] = [16, 64];
 // Disposable profile fence: v4 enables HNSW (m=16, ACORN filtered search) and tier-aware memory placement.
 const PROJECTION_FORMAT: u32 = 4;
 fn unavailable() -> Error {
@@ -237,6 +242,8 @@ pub struct Projection {
     signature: ModelSignature,
     hot: Shard,
     cold: Shard,
+    /// Held by the one archive search that runs (`search_archive`).
+    archive_search: Mutex<()>,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Pool {
@@ -277,61 +284,40 @@ pub struct SearchView<'a> {
 /// Where a snapshot spent its time before the caller's first search. Diagnostics only.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SnapshotTiming {
-    pub cold_lock: Duration,
     pub hot_lock: Duration,
     /// SQLite read-cut open.
     pub open: Duration,
     /// Checkpoint validation plus any foreground catch-up and its writer acknowledgment.
-    pub cold_sync: Duration,
     pub hot_sync: Duration,
-    /// A foreground catch-up advanced an index cursor.
+    /// A foreground catch-up advanced the index cursor.
     pub caught_up: bool,
-    /// The tier whose lock or sync failed, when the snapshot failed there.
-    pub failed_tier: Option<Tier>,
-    /// A tier was searched as last synchronized because its backlog exceeded the
+    /// The snapshot failed in the index's lock or sync.
+    pub index_failed: bool,
+    /// The index was searched as last synchronized because its backlog exceeded the
     /// foreground admission (only when the caller allowed it; owner decision OD2).
     pub behind: bool,
 }
-/// Single-use Cold query from the same pinned authority cut as owned Hot hits.
-/// Uses a shared read guard so concurrent explicit/deep recalls do not serialize on Cold.
-pub struct ColdQuery<'a> {
-    guard: Option<RwLockReadGuard<'a, State>>,
-    shard: Option<&'a Shard>,
-    deadline: Instant,
-    /// Set when the query itself fails, so the snapshot attributes the error to Cold.
-    failed: Arc<AtomicBool>,
+/// An archive search on its own thread: its caller can stop waiting, the library cannot stop
+/// searching.
+pub struct ArchiveSearch {
+    // Hits of every finished step, and whether it was the full search.
+    steps: mpsc::Receiver<Result<(Vec<SearchHit>, bool)>>,
+    until: Instant,
 }
-impl Drop for ColdQuery<'_> {
-    fn drop(&mut self) {
-        self.guard.take();
-        if let Some(shard) = self.shard {
-            shard.notify();
+impl ArchiveSearch {
+    /// The best hits found within the time limit, and why the full search is missing if it is.
+    pub fn finish(self) -> (Vec<SearchHit>, Result<()>) {
+        let mut hits = Vec::new();
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            match self.steps.recv_timeout(left) {
+                Ok(Ok((found, true))) => return (found, Ok(())),
+                Ok(Ok((found, false))) => hits = found,
+                Ok(Err(error)) => return (hits, Err(error)),
+                // Out of time, or the search saw that its next step would be.
+                Err(_) => return (hits, Err(Error::Unavailable(DEADLINE))),
+            }
         }
-    }
-}
-impl ColdQuery<'_> {
-    pub fn search(
-        self,
-        vector: &[f32; 768],
-        limit: usize,
-        kind: &str,
-        pool: Pool,
-        scope: Option<&str>,
-        memory_type: Option<&str>,
-    ) -> Result<Vec<SearchHit>> {
-        let result = {
-            let view = SearchView {
-                hot: None,
-                cold: self.guard.as_ref().and_then(|state| state.shard.as_deref()),
-                deadline: self.deadline,
-            };
-            view.search(Tier::Cold, vector, limit, kind, pool, scope, memory_type)
-        };
-        if result.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        drop(self);
-        result
     }
 }
 fn check(deadline: Option<Instant>) -> Result<()> {
@@ -637,6 +623,7 @@ impl Projection {
             signature,
             hot: shard(root.join("hot"), Tier::Hot)?,
             cold: shard(root.join("cold"), Tier::Cold)?,
+            archive_search: Mutex::new(()),
         });
         let loaded = start.elapsed();
         let scan = projection.needs_raw_reconciliation()?;
@@ -996,16 +983,14 @@ impl Projection {
         Ok(())
     }
     /// Own every required Hot hit before releasing Hot. The same SQLite read
-    /// transaction remains pinned through the optional single Cold query and finish.
+    /// transaction remains pinned through finish.
     pub fn snapshot_hot_until<H, T>(
         &self,
-        cold: bool,
         deadline: Instant,
         collect_hot: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<H>,
-        finish: impl FnOnce(&ReadTxn<'_>, H, ColdQuery<'_>) -> Result<T>,
+        finish: impl FnOnce(&ReadTxn<'_>, H) -> Result<T>,
     ) -> Result<T> {
         self.snapshot_hot_timed(
-            cold,
             deadline,
             false,
             &mut SnapshotTiming::default(),
@@ -1014,39 +999,26 @@ impl Projection {
         )
     }
     /// `snapshot_hot_until` that also records lock, open and sync wall time, even on error.
-    /// With `behind_ok`, a tier whose backlog exceeds the foreground admission (`LAGGING`)
+    /// With `behind_ok`, an index whose backlog exceeds the foreground admission (`LAGGING`)
     /// is searched as last synchronized instead of failing, and `timing.behind` is set: its
     /// hits can miss rows written since, and can name rows changed since, so the caller must
     /// revalidate every hit live and label the result partial. Every other sync failure
     /// (invalid checkpoint, rebuild, deadline) still fails the snapshot.
     pub fn snapshot_hot_timed<H, T>(
         &self,
-        cold: bool,
         deadline: Instant,
         behind_ok: bool,
         timing: &mut SnapshotTiming,
         collect_hot: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<H>,
-        finish: impl FnOnce(&ReadTxn<'_>, H, ColdQuery<'_>) -> Result<T>,
+        finish: impl FnOnce(&ReadTxn<'_>, H) -> Result<T>,
     ) -> Result<T> {
         check(Some(deadline))?;
-        // Preserve cold->hot order; waiting for a Cold build never holds Hot.
-        // Fast path acquires shared read guards so concurrent recall requests search in parallel.
+        // Shared read guards, so concurrent recall requests search in parallel.
         let at = Instant::now();
-        let cold_guard = cold
-            .then(|| self.cold.read_until(deadline, true))
-            .transpose();
-        timing.cold_lock = at.elapsed();
-        if cold_guard.is_err() {
-            timing.failed_tier = Some(Tier::Cold);
-        }
-        let mut cold_guard = cold_guard?;
-        let at = Instant::now();
-        let hot_guard = self.hot.read_until(deadline, false);
+        let guard = self.hot.read_until(deadline, false);
         timing.hot_lock = at.elapsed();
-        if hot_guard.is_err() {
-            timing.failed_tier = Some(Tier::Hot);
-        }
-        let mut hot_guard = hot_guard?;
+        timing.index_failed = guard.is_err();
+        let mut guard = guard?;
         fn cursor(state: &State) -> Option<i64> {
             state.checkpoint.as_ref().map(|c| c.cursor.id)
         }
@@ -1054,121 +1026,150 @@ impl Projection {
         // SQL inside the cut is interrupted at the request deadline as well.
         self.store.read_until(deadline, |tx| {
             timing.open = at.elapsed();
-            if let Some(state) = cold_guard.as_ref() {
-                let at = Instant::now();
-                if !self.caught_up(tx, Tier::Cold, state)? {
-                    // Drop hot before cold to preserve cold->hot lock ordering on write upgrade.
-                    drop(hot_guard);
-                    self.hot.notify();
-                    drop(cold_guard);
-                    self.cold.notify();
-                    let mut cold_w = match self.cold.write_until(deadline, true) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            timing.failed_tier = Some(Tier::Cold);
-                            return Err(e);
-                        }
-                    };
-                    let before = cursor(&cold_w);
+            let at = Instant::now();
+            if !self.caught_up(tx, Tier::Hot, &guard)? {
+                drop(guard);
+                self.hot.notify();
+                let caught_up = (|| {
+                    let mut state = self.hot.write_until(deadline, false)?;
+                    let before = cursor(&state);
                     let synced = behind(
-                        self.sync_snapshot(tx, Tier::Cold, &mut cold_w, deadline),
-                        behind_ok,
-                        timing,
-                    );
-                    timing.cold_sync = at.elapsed();
-                    timing.caught_up |= cursor(&cold_w) != before;
-                    drop(cold_w);
-                    self.cold.notify();
-                    if synced.is_err() {
-                        timing.failed_tier = Some(Tier::Cold);
-                    }
-                    synced?;
-                    cold_guard = Some(match self.cold.read_until(deadline, true) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            timing.failed_tier = Some(Tier::Cold);
-                            return Err(e);
-                        }
-                    });
-                    hot_guard = match self.hot.read_until(deadline, false) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            timing.failed_tier = Some(Tier::Hot);
-                            return Err(e);
-                        }
-                    };
-                } else {
-                    self.cold.ready.store(true, Ordering::Release);
-                    timing.cold_sync = at.elapsed();
-                }
-            }
-            {
-                let at = Instant::now();
-                if !self.caught_up(tx, Tier::Hot, &hot_guard)? {
-                    drop(hot_guard);
-                    self.hot.notify();
-                    let mut hot_w = match self.hot.write_until(deadline, false) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            timing.failed_tier = Some(Tier::Hot);
-                            return Err(e);
-                        }
-                    };
-                    let before = cursor(&hot_w);
-                    let synced = behind(
-                        self.sync_snapshot(tx, Tier::Hot, &mut hot_w, deadline),
+                        self.sync_snapshot(tx, Tier::Hot, &mut state, deadline),
                         behind_ok,
                         timing,
                     );
                     timing.hot_sync = at.elapsed();
-                    timing.caught_up |= cursor(&hot_w) != before;
-                    drop(hot_w);
+                    timing.caught_up = cursor(&state) != before;
+                    drop(state);
                     self.hot.notify();
-                    if synced.is_err() {
-                        timing.failed_tier = Some(Tier::Hot);
-                    }
                     synced?;
-                    hot_guard = match self.hot.read_until(deadline, false) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            timing.failed_tier = Some(Tier::Hot);
-                            return Err(e);
-                        }
-                    };
-                } else {
-                    self.hot.ready.store(true, Ordering::Release);
-                    timing.hot_sync = at.elapsed();
-                }
+                    self.hot.read_until(deadline, false)
+                })();
+                timing.index_failed = caught_up.is_err();
+                guard = caught_up?;
+            } else {
+                self.hot.ready.store(true, Ordering::Release);
+                timing.hot_sync = at.elapsed();
             }
             let owned_hot = {
                 let hot_view = SearchView {
-                    hot: hot_guard.shard.as_deref(),
+                    hot: guard.shard.as_deref(),
                     cold: None,
                     deadline,
                 };
                 collect_hot(tx, &hot_view)?
             };
             // The borrowed view is gone; no Hot handle escapes in the owned hits.
-            drop(hot_guard);
+            drop(guard);
             self.hot.notify();
-            let cold_failed = Arc::new(AtomicBool::new(false));
-            let value = finish(
-                tx,
-                owned_hot,
-                ColdQuery {
-                    guard: cold_guard,
-                    shard: cold.then_some(&self.cold),
-                    deadline,
-                    failed: cold_failed.clone(),
-                },
-            );
-            if value.is_err() && cold_failed.load(Ordering::Acquire) {
-                timing.failed_tier = Some(Tier::Cold);
-            }
-            let value = value?;
+            let value = finish(tx, owned_hot)?;
             check(Some(deadline))?;
             Ok(value)
         })
+    }
+    /// Searches the archive's raw passages until `until`, on a thread and snapshot of its own:
+    /// one search reads tens of thousands of places on disk, which can take a minute or more.
+    /// Whoever collected Hot hits before this call misses nothing that moved to the archive
+    /// since. The answer is that of one full search whenever that ends in time; quick looks
+    /// before it are what a slow disk still finds. One search runs at a time, and a step
+    /// starts only while the time the previous one took is left, so an abandoned search is at
+    /// most one step long. Archive changes wait for that step, recalls do not.
+    pub fn search_archive(
+        self: &Arc<Self>,
+        vector: &[f32; 768],
+        limit: usize,
+        pool: Pool,
+        until: Instant,
+    ) -> ArchiveSearch {
+        let (found, steps) = mpsc::channel();
+        let (projection, vector) = (self.clone(), *vector);
+        // Without a thread `found` is dropped with the closure: nothing found.
+        let _ = std::thread::Builder::new()
+            .name("memento-archive-search".into())
+            .spawn(move || {
+                let searched = (projection.archive_turn(until))
+                    .and_then(|_turn| projection.archive_steps(&vector, limit, pool, until, &found));
+                if let Err(error) = searched {
+                    let _ = found.send(Err(error));
+                }
+            });
+        ArchiveSearch { steps, until }
+    }
+    fn archive_turn(&self, until: Instant) -> Result<MutexGuard<'_, ()>> {
+        loop {
+            match self.archive_search.try_lock() {
+                Ok(turn) => return Ok(turn),
+                // The lock guards no data that a failed search could have left half written.
+                Err(TryLockError::Poisoned(turn)) => return Ok(turn.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    check(Some(until))?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    fn archive_steps(
+        &self,
+        vector: &[f32; 768],
+        limit: usize,
+        pool: Pool,
+        until: Instant,
+        found: &mpsc::Sender<Result<(Vec<SearchHit>, bool)>>,
+    ) -> Result<()> {
+        // Nothing found yet. Refused when the caller has gone while this search waited its turn.
+        if found.send(Ok((Vec::new(), false))).is_err() {
+            return Ok(());
+        }
+        let state = self.current_archive(until)?;
+        let view = SearchView {
+            hot: None,
+            cold: state.shard.as_deref(),
+            deadline: until,
+        };
+        let full = hnsw_ef();
+        let mut took = Duration::ZERO;
+        let mut result = Ok(());
+        for effort in QUICK_EFFORTS.into_iter().filter(|e| *e < full).chain([full]) {
+            let at = Instant::now();
+            if at + took >= until {
+                break;
+            }
+            let last = effort == full;
+            let limit = if last { limit } else { limit.min(effort) };
+            let hits = view.search_effort(Tier::Cold, vector, limit, effort, "episode", pool, None, None, None);
+            took = at.elapsed();
+            match hits {
+                Ok(hits) => {
+                    if found.send(Ok((hits, last))).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        drop(state);
+        self.cold.notify();
+        result
+    }
+    /// The archive index with everything committed before this call.
+    fn current_archive(&self, until: Instant) -> Result<RwLockReadGuard<'_, State>> {
+        let state = self.cold.read_until(until, true)?;
+        if self.store.read_until(until, |tx| self.caught_up(tx, Tier::Cold, &state))? {
+            self.cold.ready.store(true, Ordering::Release);
+            return Ok(state);
+        }
+        drop(state);
+        self.cold.notify();
+        let mut state = self.cold.write_until(until, true)?;
+        let synced = (self.store)
+            .read_until(until, |tx| self.sync_snapshot(tx, Tier::Cold, &mut state, until));
+        drop(state);
+        self.cold.notify();
+        synced?;
+        self.cold.read_until(until, true)
     }
     /// Encode query BEFORE calling this method. Hydration uses this same pinned cut.
     pub fn snapshot<T>(
@@ -1285,6 +1286,20 @@ impl SearchView<'_> {
         memory_type: Option<&str>,
         points: Option<&[u64]>,
     ) -> Result<Vec<SearchHit>> {
+        self.search_effort(tier, vector, limit, hnsw_ef(), kind, pool, scope, memory_type, points)
+    }
+    fn search_effort(
+        &self,
+        tier: Tier,
+        vector: &[f32; 768],
+        limit: usize,
+        effort: usize,
+        kind: &str,
+        pool: Pool,
+        scope: Option<&str>,
+        memory_type: Option<&str>,
+        points: Option<&[u64]>,
+    ) -> Result<Vec<SearchHit>> {
         check(Some(self.deadline))?;
         if limit == 0 || points.is_some_and(<[u64]>::is_empty) {
             return Ok(Vec::new());
@@ -1318,7 +1333,7 @@ impl SearchView<'_> {
         let request = QueryRequestBuilder::new(limit)
             .filter(filter)
             .params(SearchParams {
-                hnsw_ef: Some(hnsw_ef()),
+                hnsw_ef: Some(effort),
                 exact: false,
                 acorn: Some(AcornSearchParams {
                     enable: true,
@@ -1852,7 +1867,7 @@ mod recovery_tests {
         let callbacks = Arc::new(AtomicBool::new(false));
         let workers: Vec<_> = [false, true]
             .into_iter()
-            .map(|owned| {
+            .map(|beside| {
                 let index = index.clone();
                 let started = started_tx.clone();
                 let result = result_tx.clone();
@@ -1860,16 +1875,10 @@ mod recovery_tests {
                 std::thread::spawn(move || {
                     started.send(()).unwrap();
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    let value = if owned {
-                        index.snapshot_hot_until(
-                            true,
-                            deadline,
-                            |_, _| {
-                                callbacks.store(true, Ordering::Release);
-                                Ok(())
-                            },
-                            |_, (), _| Ok(()),
-                        )
+                    let value = if beside {
+                        let query = [0.5; 768];
+                        let search = index.search_archive(&query, 1, Pool::Ordinary, deadline);
+                        search.finish().1
                     } else {
                         index.snapshot_until(true, true, deadline, |_, _| {
                             callbacks.store(true, Ordering::Release);
@@ -1921,6 +1930,9 @@ mod recovery_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod archive_search_tests;
 
 #[cfg(test)]
 mod owned_snapshot_tests;

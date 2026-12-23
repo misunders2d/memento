@@ -228,6 +228,68 @@ pub(super) fn admit_every_hit(
     }
     Ok(())
 }
+// Verbatim previous Retrieval::add_deep_raw, with the archive's hits passed in.
+pub(super) fn deep_raw_reading_every_hit(
+    inputs: &PassInputs<'_, '_, '_>,
+    archived: impl FnOnce() -> Result<Vec<SearchHit>>,
+    deep_raw: Vec<SearchHit>,
+    matches: &mut BTreeMap<String, Value>,
+) -> Result<()> {
+    let PassInputs {
+        tx,
+        db,
+        request,
+        limit,
+        deadline,
+        score,
+        timings,
+        ..
+    } = *inputs;
+    let mut raw_matches = BTreeMap::new();
+    let mut raw_hits = deep_raw;
+    let cold = archived()?;
+    timings.count(Count::ColdHits, cold.len());
+    raw_hits.extend(cold);
+    for hit in raw_hits {
+        if hit.cosine as f64 >= TEXT_FLOOR {
+            if let Some(mut row) = hydrate(tx, &hit, false)? {
+                records::merge(
+                    &mut row,
+                    json!({"cosine":hit.cosine,"score":hit.cosine,"match":"semantic"}),
+                );
+                raw_matches.entry(key(&row).to_owned()).or_insert(row);
+            }
+        }
+    }
+    for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
+        if let Some(mut row) = records::matched_passage(tx, &id, &request.query, false)? {
+            let old = raw_matches.get(key(&row));
+            let cosine = old.and_then(|v| v["cosine"].as_f64());
+            records::merge(
+                &mut row,
+                json!({
+                    "score":cosine.unwrap_or(TEXT_FLOOR)+0.25,
+                    "cosine":cosine,
+                    "match":if cosine.is_some(){"hybrid"}else{"keyword"}
+                }),
+            );
+            raw_matches.insert(key(&row).into(), row);
+        }
+    }
+    validate_text_passages(
+        db,
+        &mut raw_matches,
+        limit,
+        deadline,
+        score,
+        &HashSet::new(),
+        request.explain,
+    )?;
+    for (id, row) in raw_matches {
+        matches.entry(id).or_insert(row);
+    }
+    Ok(())
+}
 
 const WR_WORDS: &[&str] = &[
     "kiln", "glaze", "barn", "ledger", "ferry", "harbour", "orchard", "lantern", "survey", "rota",
@@ -360,9 +422,11 @@ fn wr_fixture(state: &mut u64) -> Fixture {
             wr_put(&mut f, part, VectorKind::Segment, &vector);
         }
     }
-    for i in 0..8 {
+    // Raw messages, more of them near a question than the scorer takes.
+    for i in 0..60 {
         let words = wr_text(state, 7);
-        raw_point(&f, &format!("wr-raw-{i}"), ("synthetic", "user", &words), json!({}), 0.9 - i as f32 * 0.03, 90_000 + i);
+        let (vector, tier) = (*wr_pick(state, &directions), *wr_pick(state, &[Tier::Cold, Tier::Cold, Tier::Hot]));
+        raw_point_at(&f, &format!("wr-raw-{i}"), ("synthetic", "user", &words), json!({}), &vector, tier, 90_000 + i);
     }
     wr_change(&f, state, &facts);
     f.store.write(|tx| {
@@ -434,10 +498,24 @@ fn wr_run(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], every: bool
     };
     (json!({"status": status, "rows": rows}), read)
 }
-fn wr_compare(seed: u64, behind: bool, requests: usize) {
-    // `WR_SEED=<n>` runs the same checks on other stores and requests.
+// `WR_SEED=<n>` runs the same checks on other stores and requests.
+fn wr_seed(seed: u64) -> u64 {
     let other = std::env::var("WR_SEED").ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
-    let seed = seed ^ other.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    seed ^ other.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+// Runs one request both ways: the rows of both, and how many each read.
+fn wr_same(f: &Fixture, request: &RecallRequest, vector: &[f32; 768], label: &str) -> (Value, usize, usize) {
+    let (old, read_before) = wr_run(f, request, vector, true);
+    let (new, read_after) = wr_run(f, request, vector, false);
+    let brief = |v: &Value| v["rows"].as_array().map(|rows| {
+        rows.iter().map(|r| format!("{} {} {}", r["id"], r["match"], r["cosine"])).collect::<Vec<_>>()
+    });
+    assert!(new == old, "{label}: {request:?}\nbefore {:#?}\nafter {:#?}", brief(&old), brief(&new));
+    assert!(read_after <= read_before, "{label}: {read_after} > {read_before}");
+    (new["rows"].clone(), read_before, read_after)
+}
+fn wr_compare(seed: u64, behind: bool, requests: usize) {
+    let seed = wr_seed(seed);
     let mut state = seed;
     let f = wr_fixture(&mut state);
     if behind {
@@ -472,20 +550,14 @@ fn wr_compare(seed: u64, behind: bool, requests: usize) {
             ..Default::default()
         };
         let vector = wr_vector(&mut state);
-        let (old, read_before) = wr_run(&f, &request, &vector, true);
-        let (new, read_after) = wr_run(&f, &request, &vector, false);
-        let brief = |v: &Value| v["rows"].as_array().map(|rows| {
-            rows.iter().map(|r| format!("{} {} {}", r["id"], r["match"], r["cosine"])).collect::<Vec<_>>()
-        });
-        assert!(new == old, "seed {seed} request {n}: {request:?}\nbefore {:#?}\nafter {:#?}", brief(&old), brief(&new));
-        assert!(read_after <= read_before, "seed {seed} request {n}: {read_after} > {read_before}");
+        let (rows, read_before, read_after) = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"));
         if automatic {
             before += read_before;
             after += read_after;
         }
-        for row in new["rows"].as_array().into_iter().flatten() {
+        for row in rows.as_array().into_iter().flatten() {
             delivered += 1;
-            kinds.insert(row["category"].as_str().unwrap_or("raw").to_owned());
+            kinds.insert(if row["tier"] == "raw" { "raw" } else { row["category"].as_str().unwrap() }.to_owned());
         }
     }
     println!("WAITING_ROWS {}", json!({"seed": seed, "behind": behind, "read_before": before, "read_after": after, "delivered": delivered, "kinds": kinds}));
@@ -507,4 +579,64 @@ fn reading_only_needed_memories_delivers_the_same_rows_on_another_store() {
 #[test]
 fn reading_only_needed_memories_delivers_the_same_rows_from_a_lagging_index() {
     wr_compare(0xd1b5_4a32_d192_ed03, true, 60);
+}
+// A store of messages alone: the last passage the scorer takes is often the last row.
+#[test]
+fn reading_only_needed_raw_passages_delivers_the_same_rows() {
+    let seed = wr_seed(0x94d0_49bb_1331_11eb);
+    let mut state = seed;
+    let f = Fixture::new();
+    gf_commit(&f);
+    let directions: Vec<[f32; 768]> = (0..25).map(|_| wr_vector(&mut state)).collect();
+    for i in 0..120i64 {
+        // Two passages each; the first of some is blank.
+        let first = if i % 9 == 0 { " ".repeat(12) } else { wr_text(&mut state, 3) };
+        let text = format!("{first} {}", wr_text(&mut state, 5));
+        let (event, tier) = (format!("wr-raw-{i}"), *wr_pick(&mut state, &[Tier::Cold, Tier::Cold, Tier::Hot]));
+        let episode = f.store.capture(serde_json::from_value(json!({
+            "source":"synthetic","event_id":event,"conversation_id":event,"kind":"user","text":text,"metadata":{}
+        })).unwrap()).unwrap().id;
+        let (split, end) = (first.chars().count() as i64, text.chars().count() as i64);
+        f.store.write(|tx| {
+            for (part, start, end) in [(0, 0, split), (1, split, end)] {
+                let chunk = format!("{event}-{part}");
+                tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,?,?)", params![chunk, episode, start, end])?;
+                tx.put_vector(&VectorWrite {
+                    seq: 1_000 + 2 * i + part, target: chunk, kind: VectorKind::Episode, version: 1, current: true, tier,
+                    embedding: F32Blob::from_values(wr_pick(&mut state, &directions))?,
+                })?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    gf_rebuild(&f, true);
+    // The index still names the messages forgotten here.
+    f.store.write(|tx| {
+        for i in 0..15 {
+            tx.sql().execute("INSERT INTO forgotten_sources VALUES('synthetic',?1,?1,'gf-c')", [format!("wr-raw-{}", i * 8)])?;
+        }
+        Ok(())
+    }).unwrap();
+    let (mut before, mut after, mut delivered) = (0, 0, std::collections::BTreeMap::<String, usize>::new());
+    for n in 0..80 {
+        let request = RecallRequest {
+            query: if n % 3 == 0 { "nothing known here".to_owned() } else { wr_text(&mut state, 1 + n % 3) },
+            effort: "deep".into(),
+            limit: *wr_pick(&mut state, &[1, 3, 10, 15]),
+            explain: n % 2 == 0,
+            ..Default::default()
+        };
+        let vector = wr_vector(&mut state);
+        let (rows, read_before, read_after) = wr_same(&f, &request, &vector, &format!("seed {seed} request {n}"));
+        before += read_before;
+        after += read_after;
+        for row in rows.as_array().unwrap() {
+            *delivered.entry(row["match"].as_str().unwrap().to_owned()).or_default() += 1;
+        }
+    }
+    println!("RAW_PASSAGES {}", json!({"seed": seed, "read_before": before, "read_after": after, "delivered": delivered}));
+    for route in ["semantic", "keyword", "hybrid"] {
+        assert!(delivered.contains_key(route), "{route} never delivered: {delivered:?}");
+    }
+    assert!(after * 3 < before, "{after} of {before} passages still read");
 }

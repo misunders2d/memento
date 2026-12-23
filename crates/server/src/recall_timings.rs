@@ -27,10 +27,8 @@ keys!(
     EmbeddingInference = "embedding_inference",
     FirstPass = "first_pass",
     ArchivePass = "archive_pass",
-    IndexColdLock = "index_cold_lock",
     IndexHotLock = "index_hot_lock",
     IndexOpen = "index_open",
-    IndexColdSync = "index_cold_sync",
     IndexHotSync = "index_hot_sync",
     Period = "period",
     SearchNode = "search_node",
@@ -244,24 +242,27 @@ impl RecallTimings {
         ok: bool,
     ) {
         let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-        let tier = wait.failed_tier.map(|t| match t {
-            memento_core::Tier::Hot => "hot",
-            memento_core::Tier::Cold => "cold",
-        });
+        let tier = wait.index_failed.then_some("hot");
         if !ok && tier.is_some() {
             self.failure_tier.set(tier);
         }
         self.cuts.borrow_mut().push(json!({
             "pass": pass,
             "wall_us": us(wall),
-            "index_us": us(wait.cold_lock + wait.hot_lock + wait.open + wait.cold_sync + wait.hot_sync),
+            "index_us": us(wait.hot_lock + wait.open + wait.hot_sync),
             "ok": ok,
             "failed_tier": tier,
         }));
     }
-    /// Marks a returned result as partial, e.g. Hot context kept after the archive cut failed.
+    /// Marks a returned result as partial.
     pub fn incomplete(&self, status: &'static str, class: &'static str) {
         self.incomplete.set(Some((status, class)));
+    }
+    /// The archive was not searched in full, or its passages were not read and scored in time:
+    /// the result has everything else and whatever was found by then.
+    pub fn archive_incomplete(&self, class: &'static str) {
+        self.incomplete("archive_incomplete", class);
+        self.failure_tier.set(Some("cold"));
     }
     /// The additive phase failed; the legacy offer and its status stand.
     pub fn additive_failed(&self, class: &'static str) {
@@ -326,10 +327,8 @@ impl RecallTimings {
         if wait.behind {
             self.behind.set(true);
         }
-        self.add(Stage::IndexColdLock, wait.cold_lock);
         self.add(Stage::IndexHotLock, wait.hot_lock);
         self.add(Stage::IndexOpen, wait.open);
-        self.add(Stage::IndexColdSync, wait.cold_sync);
         self.add(Stage::IndexHotSync, wait.hot_sync);
         if wait.caught_up {
             self.caught_up.set(true);

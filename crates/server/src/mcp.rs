@@ -368,14 +368,22 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            return Ok((
-                json!({"memories":memories}),
-                if lines.is_empty() {
-                    "No matching memories.".into()
-                } else {
-                    lines
-                },
-            ));
+            let mut value = json!({"memories":memories});
+            let mut text = if lines.is_empty() {
+                "No matching memories.".into()
+            } else {
+                lines
+            };
+            // A knowingly partial result says so, in the fields HTTP uses and in words.
+            if let Some(class) = timings.incomplete_class() {
+                value["recall_status"] = json!(timings.status());
+                value["recall_failure"] = json!(class);
+                text.push_str(
+                    "\nPartial result: the archive of older conversations was not searched in \
+                     full, so something may be missing.",
+                );
+            }
+            return Ok((value, text));
         }
         "remember" => {
             let mut outer = arguments

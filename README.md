@@ -527,7 +527,7 @@ The seven ordinary memory tools are:
 | `history` | Inspect versions, differences, reasons and evidence |
 | `loop` | List (including by due date), assign responsibility, open, close, decline false markers, defer or set an explicit reminder time |
 
-`recall(query, effort="normal", scope=...)` performs semantic retrieval; effort can be `cheap`, `normal` or `deep`. Omit the query for recent raw activity; use aware ISO `since` or `source` for literal raw evidence filtering. Raw history has no inferred personal/professional scope.
+`recall(query, effort="normal", scope=...)` performs semantic retrieval; effort can be `cheap`, `normal` or `deep`. A recall that cannot search the archive of older conversations in time returns everything else and says so. Omit the query for recent raw activity; use aware ISO `since` or `source` for literal raw evidence filtering. Raw history has no inferred personal/professional scope.
 
 Explicit recall keeps the 240-character fact summary and reports `text_truncated` when it cuts a stored assertion. MCP marks those lines `[truncated]`; use `history(id)` for complete text and original evidence. HTTP `GET /recall?q=...&explain=true` adds diagnostics for returned rows: retrieval route, gates and passage-validation results, plus the actual sort-key tuple or positional ordering. It adds no search, includes no rejected IDs, and assigns no confidence. It also returns `timings`, the per-stage microseconds and counts the service writes to stderr as one `recall_timing` line for every HTTP recall. Omit `explain` for the ordinary response; it is not an MCP parameter.
 

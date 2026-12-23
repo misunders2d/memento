@@ -2,7 +2,7 @@ use super::*;
 use memento_core::{VectorKind, VectorWrite};
 
 #[test]
-fn owned_hot_releases_guard_and_cold_query_releases_before_return() {
+fn owned_hot_releases_guard_before_finish() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("data")).unwrap();
     let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
@@ -40,7 +40,6 @@ fn owned_hot_releases_guard_and_cold_query_releases_before_return() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let hits = index
         .snapshot_hot_until(
-            true,
             deadline,
             |tx, view| {
                 Ok((
@@ -56,27 +55,11 @@ fn owned_hot_releases_guard_and_cold_query_releases_before_return() {
                     )?,
                 ))
             },
-            |tx, (cut, hits), cold| {
+            |tx, (cut, hits)| {
                 assert_eq!(tx.source_cut(), &cut);
                 assert!(
                     index.hot.state.try_write().is_ok(),
                     "Hot guard survived owned preview"
-                );
-                assert!(
-                    index.cold.state.try_write().is_err(),
-                    "Cold guard released before its query"
-                );
-                assert!(
-                    index.cold.state.try_read().is_ok(),
-                    "Cold shared read guard must allow concurrent readers"
-                );
-                assert!(
-                    cold.search(&q, 1, "episode", Pool::Ordinary, None, None)?
-                        .is_empty()
-                );
-                assert!(
-                    index.cold.state.try_write().is_ok(),
-                    "Cold guard survived owned result return"
                 );
                 Ok(hits)
             },
@@ -124,7 +107,6 @@ fn concurrent_caught_up_hot_readers_do_not_serialize() {
     let other = index.clone();
     let holder = std::thread::spawn(move || {
         other.snapshot_hot_until(
-            false,
             Instant::now() + Duration::from_secs(5),
             |_tx, view| {
                 entered.send(()).unwrap();
@@ -133,7 +115,7 @@ fn concurrent_caught_up_hot_readers_do_not_serialize() {
                 q[0] = 1.;
                 view.search(Tier::Hot, &q, 1, "node", Pool::Ordinary, Some("personal"), None)
             },
-            |_tx, hits, _cold| Ok(hits),
+            |_tx, hits| Ok(hits),
         )
     });
     entered_rx.recv().unwrap();
@@ -142,14 +124,13 @@ fn concurrent_caught_up_hot_readers_do_not_serialize() {
     assert!(index.synchronize_with(Tier::Hot, |_| Ok(())).unwrap());
     let hits = index
         .snapshot_hot_until(
-            false,
             Instant::now() + Duration::from_secs(5),
             |_tx, view| {
                 let mut q = [0.; 768];
                 q[0] = 1.;
                 view.search(Tier::Hot, &q, 1, "node", Pool::Ordinary, Some("personal"), None)
             },
-            |_tx, hits, _cold| Ok(hits),
+            |_tx, hits| Ok(hits),
         )
         .unwrap();
     let elapsed = started.elapsed();

@@ -270,6 +270,18 @@ fn raw_point(
     cosine: f32,
     seq: i64,
 ) -> RawPoint {
+    let mut vector = [0.;768]; vector[0]=cosine; vector[1]=(1.-cosine*cosine).sqrt();
+    raw_point_at(f, event, origin, metadata, &vector, Tier::Cold, seq)
+}
+fn raw_point_at(
+    f: &Fixture,
+    event: &str,
+    origin: (&str, &str, &str),
+    metadata: Value,
+    vector: &[f32; 768],
+    tier: Tier,
+    seq: i64,
+) -> RawPoint {
     let (source, kind, text) = origin;
     let episode = f.store.capture(serde_json::from_value(json!({
         "source":source,
@@ -280,10 +292,9 @@ fn raw_point(
         "metadata":metadata
     })).unwrap()).unwrap();
     let chunk = format!("chunk-{event}");
-    let mut vector = [0.;768]; vector[0]=cosine; vector[1]=(1.-cosine*cosine).sqrt();
     f.store.write(|tx| {
         tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,0,?)",params![chunk,episode.id,text.chars().count() as i64])?;
-        tx.put_vector(&VectorWrite{seq,target:chunk.clone(),kind:VectorKind::Episode,version:1,current:true,tier:Tier::Cold,embedding:F32Blob::from_values(&vector)?})?;
+        tx.put_vector(&VectorWrite{seq,target:chunk.clone(),kind:VectorKind::Episode,version:1,current:true,tier,embedding:F32Blob::from_values(vector)?})?;
         Ok(())
     }).unwrap();
     RawPoint { episode:episode.id, chunk }
