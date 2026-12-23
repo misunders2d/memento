@@ -121,7 +121,7 @@ fn concurrent_caught_up_hot_readers_do_not_serialize() {
     entered_rx.recv().unwrap();
     let started = Instant::now();
     // The periodic idle sync must let a second reader join the first one.
-    assert!(index.synchronize_with(Tier::Hot, |_| Ok(())).unwrap());
+    assert!(index.synchronize_with(Tier::Hot, |_| Ok(false)).unwrap());
     let hits = index
         .snapshot_hot_until(
             Instant::now() + Duration::from_secs(5),

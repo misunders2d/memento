@@ -552,9 +552,22 @@ impl Application {
                             .lock()
                             .map_err(|_| Error::Unavailable("Search lifecycle is unavailable"))?
                             .push(cold_thread);
+                        let mut saved = Instant::now();
                         while !background_services.stop.load(Ordering::Acquire) {
                             let step = active("hot_index_sync");
-                            if projection.synchronize(Tier::Hot).is_err() {
+                            // Recalls find a change as soon as it is applied. Its save makes the
+                            // next changes wait, and whoever asks after them.
+                            let applied = if projection
+                                .due(Tier::Hot, saved.elapsed())
+                                .unwrap_or(true)
+                            {
+                                let applied = projection.synchronize(Tier::Hot);
+                                saved = Instant::now();
+                                applied
+                            } else {
+                                projection.follow(Tier::Hot)
+                            };
+                            if applied.is_err() {
                                 rebuild_until_ready(
                                     &projection,
                                     Tier::Hot,

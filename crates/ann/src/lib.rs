@@ -29,7 +29,7 @@ use std::{
 };
 const BATCH: usize = 256;
 const FOREGROUND_EVENTS: usize = 512;
-/// Longest a few archive changes wait for their save (`Projection::due`).
+/// Longest a few changes wait for their save (`Projection::due`).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 /// Efforts of the quick looks before a full archive search. On 80,000-vector segments read
 /// from disk the first waits for under half as many reads as the full search and still found
@@ -155,25 +155,33 @@ pub struct ProjectionRow {
     pub current: bool,
     pub generation: i64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     format: u32,
     db_uuid: String,
     signature: ModelSignature,
     tier: Tier,
+    /// Every change up to here is in the index.
     cursor: EventFence,
+    /// The index may also hold some of the changes after `cursor`, up to here.
     pending: Option<EventFence>,
     building: bool,
 }
 struct State {
     shard: Option<Arc<EdgeShard>>,
+    /// What the index holds in memory; `Shard::saved` can be behind it.
     checkpoint: Option<Checkpoint>,
 }
 struct Shard {
     // Background-only ownership of the absolute Edge path through optimization
     // and rebuild publication. Foreground reads never acquire this permit.
     maintenance: Mutex<()>,
+    /// The checkpoint on disk. Whoever changes, saves or replaces the index holds this, so no
+    /// change ever meets a save: the library makes it wait until the save ends, and every new
+    /// search behind it. Taken before the SQLite snapshot a change comes from and before
+    /// `state`, the archive's before Hot's.
+    saved: Mutex<Option<Checkpoint>>,
     state: RwLock<State>,
     wait: Mutex<()>,
     wake: Condvar,
@@ -181,14 +189,32 @@ struct Shard {
     path: PathBuf,
 }
 impl Shard {
+    fn new(path: PathBuf, shard: Option<Arc<EdgeShard>>, checkpoint: Option<Checkpoint>) -> Self {
+        Self {
+            maintenance: Mutex::new(()),
+            saved: Mutex::new(checkpoint.clone()),
+            state: RwLock::new(State { shard, checkpoint }),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
+            ready: AtomicBool::new(false),
+            path,
+        }
+    }
     fn notify(&self) {
         if let Ok(_g) = self.wait.lock() {
             self.wake.notify_all();
         }
     }
-    fn read_until(&self, deadline: Instant, check_ready: bool) -> Result<RwLockReadGuard<'_, State>> {
+    /// Repeats `attempt` until it gets its lock or `deadline` passes. With `check_ready`, a tier
+    /// that is not ready is refused instead of waited for.
+    fn wait_for<G>(
+        &self,
+        deadline: Instant,
+        check_ready: bool,
+        attempt: impl Fn() -> std::result::Result<G, TryLockError<G>>,
+    ) -> Result<G> {
         loop {
-            match self.state.try_read() {
+            match attempt() {
                 Ok(g) => return Ok(g),
                 Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
                 Err(TryLockError::WouldBlock) => {
@@ -200,7 +226,7 @@ impl Shard {
                         return Err(Error::Unavailable(DEADLINE));
                     }
                     let wait = self.wait.lock().map_err(|_| unavailable())?;
-                    if let Ok(g) = self.state.try_read() {
+                    if let Ok(g) = attempt() {
                         return Ok(g);
                     }
                     if check_ready && !self.ready.load(Ordering::Acquire) {
@@ -211,30 +237,55 @@ impl Shard {
             }
         }
     }
-    fn write_until(&self, deadline: Instant, check_ready: bool) -> Result<RwLockWriteGuard<'_, State>> {
-        loop {
-            match self.state.try_write() {
-                Ok(g) => return Ok(g),
-                Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
-                Err(TryLockError::WouldBlock) => {
-                    if check_ready && !self.ready.load(Ordering::Acquire) {
-                        return Err(unavailable());
-                    }
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(Error::Unavailable(DEADLINE));
-                    }
-                    let wait = self.wait.lock().map_err(|_| unavailable())?;
-                    if let Ok(g) = self.state.try_write() {
-                        return Ok(g);
-                    }
-                    if check_ready && !self.ready.load(Ordering::Acquire) {
-                        return Err(unavailable());
-                    }
-                    let _ = self.wake.wait_timeout(wait, left.min(Duration::from_millis(20)));
-                }
-            }
+    fn read_until(&self, deadline: Instant, check_ready: bool) -> Result<RwLockReadGuard<'_, State>> {
+        self.wait_for(deadline, check_ready, || self.state.try_read())
+    }
+    fn saved_until(
+        &self,
+        deadline: Instant,
+        check_ready: bool,
+    ) -> Result<MutexGuard<'_, Option<Checkpoint>>> {
+        self.wait_for(deadline, check_ready, || self.saved.try_lock())
+    }
+    /// Waits for the running searches. Only for a holder of `saved`.
+    fn write(&self, deadline: Option<Instant>) -> Result<RwLockWriteGuard<'_, State>> {
+        match deadline {
+            Some(deadline) => self.wait_for(deadline, false, || self.state.try_write()),
+            None => self.state.write().map_err(|_| unavailable()),
         }
+    }
+    /// The index and what it holds in memory. Never waits for a holder of `saved`, who alone
+    /// writes `state`.
+    fn current(&self) -> Result<(Arc<EdgeShard>, Checkpoint)> {
+        let state = self.state.read().map_err(|_| unavailable())?;
+        let checkpoint = state.checkpoint.clone().ok_or_else(unavailable)?;
+        Ok((state.shard.clone().ok_or_else(unavailable)?, checkpoint))
+    }
+    /// Makes what the index holds in memory durable and returns its cursor: changes up to that
+    /// need no replay after a crash. Every segment is forced to disk, however little changed,
+    /// which takes seconds on a slow one. Searches go on; changes wait. `optimized`: segments
+    /// were replaced since the last save.
+    fn save(&self, optimized: bool) -> Result<EventFence> {
+        self.save_with(optimized, |shard| edge(shard.flush()))
+    }
+    fn save_with(
+        &self,
+        optimized: bool,
+        flush: impl FnOnce(&EdgeShard) -> Result<()>,
+    ) -> Result<EventFence> {
+        let mut saved = self.saved.lock().map_err(|_| unavailable())?;
+        let (native, applied) = self.current()?;
+        let advanced = saved.as_ref() != Some(&applied);
+        if advanced || optimized {
+            flush(&native)?; // Edge update acknowledgment alone is NOT durable.
+        }
+        if advanced {
+            persist(&self.path, &applied)?;
+            *saved = Some(applied.clone());
+        }
+        drop(saved);
+        self.notify();
+        Ok(applied.cursor)
     }
 }
 pub struct Projection {
@@ -327,7 +378,8 @@ pub struct SnapshotTiming {
     pub hot_lock: Duration,
     /// SQLite read-cut open.
     pub open: Duration,
-    /// Checkpoint validation plus any foreground catch-up and its writer acknowledgment.
+    /// Checkpoint validation, and for an index that was behind its catch-up: the wait for a
+    /// running save or catch-up, the new cut and the changes this request applied itself.
     pub hot_sync: Duration,
     /// A foreground catch-up advanced the index cursor.
     pub caught_up: bool,
@@ -411,17 +463,7 @@ fn shard(path: PathBuf, tier: Tier) -> Result<Shard> {
     } else {
         None
     };
-    Ok(Shard {
-        maintenance: Mutex::new(()),
-        state: RwLock::new(State {
-            shard: loaded,
-            checkpoint,
-        }),
-        wait: Mutex::new(()),
-        wake: Condvar::new(),
-        ready: AtomicBool::new(false),
-        path,
-    })
+    Ok(Shard::new(path, loaded, checkpoint))
 }
 fn known(tx: &ReadTxn<'_>, tier: Tier, fence: &EventFence) -> Result<bool> {
     Ok(tx.sql().query_row(
@@ -495,7 +537,7 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ProjectionRow>> 
     }))
 }
 
-fn upsert(shard: &EdgeShard, tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result<()> {
+fn points(tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result<Vec<PointStructPersisted>> {
     let mut points = Vec::with_capacity(rows.len());
     for row in rows {
         let vector = row.embedding.values();
@@ -510,6 +552,9 @@ fn upsert(shard: &EdgeShard, tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result
             payload: Some(Payload::from(payload.as_object().unwrap().clone())),
         });
     }
+    Ok(points)
+}
+fn upsert(shard: &EdgeShard, points: Vec<PointStructPersisted>) -> Result<()> {
     if !points.is_empty() {
         edge(shard.update(UpdateOperation::PointOperation(
             PointOperations::UpsertPoints(PointInsertOperations::PointsList(points)),
@@ -561,11 +606,9 @@ fn indices(shard: &EdgeShard) -> Result<()> {
     }
     Ok(())
 }
-fn optimize(shard: &EdgeShard) -> Result<()> {
-    if edge(shard.optimize_with_budget(ResourceBudget::new(index_threads(), 1)))? {
-        edge(shard.flush())?;
-    }
-    Ok(())
+/// Whether segments were replaced, which only a flush makes durable.
+fn optimize(shard: &EdgeShard) -> Result<bool> {
+    edge(shard.optimize_with_budget(ResourceBudget::new(index_threads(), 1)))
 }
 fn finish_build(shard: &EdgeShard, path: &Path, checkpoint: &mut Checkpoint) -> Result<()> {
     optimize(shard)?;
@@ -748,18 +791,20 @@ impl Projection {
         // its events. A pinned reader cannot see another reader's later ACK.
         Ok(checkpoint.cursor == cut && checkpoint.pending.is_none())
     }
+    /// Applies what the snapshot has past the index's cursor, in memory: searches find it now,
+    /// `Shard::save` makes it durable later. True when the index then stands at the snapshot.
+    /// `saved` is that of `shard`, held since before the snapshot was opened: so the index is
+    /// not ahead of the snapshot. A recall gives its `deadline`, a background step has none.
     fn sync(
         &self,
         tx: &ReadTxn<'_>,
         tier: Tier,
-        state: &mut State,
-        path: &Path,
+        shard: &Shard,
+        saved: &mut Option<Checkpoint>,
         deadline: Option<Instant>,
-        foreground: bool,
     ) -> Result<bool> {
         check(deadline)?;
-        let shard = state.shard.as_ref().ok_or_else(unavailable)?;
-        let mut checkpoint = state.checkpoint.clone().ok_or_else(unavailable)?;
+        let (native, mut checkpoint) = shard.current()?;
         if !self.valid(tx, tier, &checkpoint)? {
             return Err(unavailable());
         }
@@ -769,7 +814,7 @@ impl Projection {
         }
         // Background pages yield to optimization every 256 points. Foreground
         // retains its existing bounded 512-event admission and never optimizes.
-        let limit = if foreground { FOREGROUND_EVENTS } else { BATCH };
+        let limit = if deadline.is_some() { FOREGROUND_EVENTS } else { BATCH };
         let mut query = tx.sql().prepare("SELECT id,nonce,generation,vector_seq FROM projection_events WHERE tier=? AND id>? AND \
             id<=? ORDER BY id LIMIT ?")?;
         let events = query
@@ -790,43 +835,61 @@ impl Projection {
         if events.is_empty() {
             return Err(unavailable());
         }
-        if foreground && events.len() > FOREGROUND_EVENTS {
+        if deadline.is_some() && events.len() > FOREGROUND_EVENTS {
             return Err(Error::Unavailable(LAGGING));
         }
         let events = &events[..events.len().min(limit)];
         let through = events.last().unwrap().0.clone();
-        checkpoint.pending = Some(through.clone());
-        persist(path, &checkpoint)?;
-        state.checkpoint = Some(checkpoint.clone()); // durable intent BEFORE any point mutation
+        // Durable intent BEFORE any point mutation: the library's files can hold a change long
+        // before its save, and an older database put in place must not meet it unnoticed. The
+        // cursor on disk stays the saved one, and an announcement is never taken back here.
+        let mut intent = saved.clone().ok_or_else(unavailable)?;
+        if intent.pending.as_ref().is_none_or(|p| p.id < through.id) {
+            intent.pending = Some(through.clone());
+            persist(&shard.path, &intent)?;
+            *saved = Some(intent.clone());
+        }
         let ids = events.iter().map(|v| v.1).collect::<BTreeSet<_>>();
-        for chunk in ids.iter().copied().collect::<Vec<_>>().chunks(BATCH) {
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut chunks = ids.chunks(BATCH).peekable();
+        while let Some(chunk) = chunks.next() {
             check(deadline)?;
             let batch = chunk.iter().copied().collect::<BTreeSet<_>>();
             let rows = rows(tx, tier, Some(&batch), None)?;
             let present = rows.iter().map(|r| r.seq).collect::<BTreeSet<_>>();
-            remove(
-                shard,
-                batch
-                    .difference(&present)
-                    .map(|v| PointId::NumId(*v as u64))
-                    .collect(),
-            )?;
-            upsert(shard, tx, &rows)?;
+            let gone = batch.difference(&present).map(|v| PointId::NumId(*v as u64)).collect();
+            let points = points(tx, &rows)?;
+            // All reading is done: searches wait only while memory changes.
+            let mut state = shard.write(deadline)?;
+            checkpoint.pending = intent.pending.clone();
+            state.checkpoint = Some(checkpoint.clone());
+            remove(&native, gone)?;
+            upsert(&native, points)?;
+            if chunks.peek().is_none() {
+                checkpoint.cursor = through.clone();
+                checkpoint.pending = checkpoint.pending.filter(|p| p.id > through.id);
+                state.checkpoint = Some(checkpoint.clone());
+            }
+            drop(state);
+            shard.notify();
         }
-        edge(shard.flush())?; // Edge update acknowledgment alone is NOT durable.
-        checkpoint.cursor = through.clone();
-        checkpoint.pending = None;
-        persist(path, &checkpoint)?;
-        state.checkpoint = Some(checkpoint);
         check(deadline)?;
         Ok(through == cut)
+    }
+    fn apply(&self, tier: Tier, shard: &Shard) -> Result<bool> {
+        let mut saved = shard.saved.lock().map_err(|_| unavailable())?;
+        let applied = self.store.read(|tx| self.sync(tx, tier, shard, &mut saved, None));
+        drop(saved);
+        shard.notify();
+        applied
     }
     /// Whether a background step on `tier` is worth its save, `since` after its last one.
     /// Every save forces each segment of the shard to disk, however few points changed: with
     /// one new episode every couple of seconds the archive was saved without a break, and
-    /// everything else waited for that disk. Changes therefore wait for a full batch or for
-    /// `SAVE_EVERY`; unfinished or failed work continues at once. Answers do not change: a
-    /// search applies what still waits before it reads.
+    /// everything else waited for that disk; a recall that came with a change saved Hot itself.
+    /// Changes therefore wait for a full batch or for `SAVE_EVERY`; unfinished or failed work
+    /// continues at once. Answers do not change: a search applies what still waits before it
+    /// reads. After a crash the changes since the last save are applied again.
     pub fn due(&self, tier: Tier, since: Duration) -> Result<bool> {
         if !self.ready(tier) {
             return Ok(true);
@@ -840,6 +903,16 @@ impl Projection {
         })?;
         Ok(waiting >= BATCH || (waiting > 0 && since >= SAVE_EVERY))
     }
+    /// Applies a batch of committed changes in memory, without the save `synchronize` ends with:
+    /// the next recall finds them in place.
+    pub fn follow(&self, tier: Tier) -> Result<bool> {
+        let shard = self.tier(tier);
+        let applied = self.apply(tier, shard);
+        shard
+            .ready
+            .store(matches!(applied, Ok(true)), Ordering::Release);
+        applied
+    }
     /// One short background step. Large backlogs are never reported healthy-empty.
     pub fn synchronize(&self, tier: Tier) -> Result<bool> {
         self.synchronize_with(tier, optimize)
@@ -847,53 +920,32 @@ impl Projection {
     fn synchronize_with(
         &self,
         tier: Tier,
-        maintenance: impl FnOnce(&EdgeShard) -> Result<()>,
+        maintenance: impl FnOnce(&EdgeShard) -> Result<bool>,
     ) -> Result<bool> {
         let shard = self.tier(tier);
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
-        let (result, native, ack) = {
-            // An idle poll must not queue a writer behind a long-running search.
-            let state = shard.state.read().map_err(|_| unavailable())?;
-            let current = self.store.read(|tx| {
-                if !self.caught_up(tx, tier, &state)? {
-                    return Ok(None);
-                }
-                // Includes a foreground catch-up or a crash after checkpoint publication.
-                let dirty: bool = tx.sql().query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projection_events WHERE tier=?)",
-                    [tier.as_str()], |r| r.get(0),
-                )?;
-                Ok(Some(dirty))
-            });
-            match current {
-                Ok(None) => {
-                    // A foreground sync can win the upgrade. Recheck on a fresh cut.
-                    drop(state);
-                    let mut state = shard.state.write().map_err(|_| unavailable())?;
-                    let result = self.store.read(|tx| {
-                        self.sync(tx, tier, &mut state, &shard.path, None, false)
-                    });
-                    (result, state.shard.clone(), state.checkpoint.as_ref().map(|c| c.cursor.clone()))
-                }
-                Ok(Some(dirty)) => {
-                    let ack = state.checkpoint.as_ref().filter(|_| dirty).map(|c| c.cursor.clone());
-                    (Ok(true), state.shard.clone(), ack)
-                }
-                Err(e) => (Err(e), None, None),
-            }
-        };
-        shard.notify();
-        // Same-tier foreground reads/updates may use the native Arc during vendor
-        // optimization. No SQL snapshot or State guard survives this boundary.
-        // The maintenance permit prevents rebuild from reusing its absolute path.
-        let result = result.and_then(|ready| {
+        let result = self.apply(tier, shard).and_then(|ready| {
+            let cursor = shard.save(false)?;
             // Only maintenance and rebuild acknowledge, serialized by the same
             // permit. A newer foreground cursor leaves its later events intact.
-            // Never wait for the SQLite writer while holding the search lock.
-            if let Some(cursor) = ack {
+            // Never wait for the SQLite writer while holding a lock searches need.
+            let dirty: bool = self.store.read(|tx| {
+                Ok(tx.sql().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projection_events WHERE tier=? AND id<=?)",
+                    params![tier.as_str(), cursor.id],
+                    |r| r.get(0),
+                )?)
+            })?;
+            if dirty {
                 self.store.write(|writer| writer.acknowledge(tier, &cursor))?;
             }
-            maintenance(native.as_deref().ok_or_else(unavailable)?)?;
+            // Same-tier foreground reads/updates may use the native Arc during vendor
+            // optimization. No SQL snapshot or lock of this shard survives this boundary.
+            // The maintenance permit prevents rebuild from reusing its absolute path.
+            let (native, _) = shard.current()?;
+            if maintenance(&native)? {
+                shard.save(true)?;
+            }
             Ok(ready)
         });
         shard
@@ -906,6 +958,7 @@ impl Projection {
     pub fn rebuild(&self, tier: Tier, stop: &AtomicBool) -> Result<()> {
         let target = self.tier(tier);
         let _maintenance = target.maintenance.lock().map_err(|_| unavailable())?;
+        let mut saved = target.saved.lock().map_err(|_| unavailable())?;
         let mut state = target.state.write().map_err(|_| unavailable())?;
         target.ready.store(false, Ordering::Release);
         target.notify();
@@ -938,7 +991,7 @@ impl Projection {
                 }
                 let next = self.store.read(|tx| {
                     let batch = rows(tx, tier, None, after)?;
-                    upsert(&shard, tx, &batch)?;
+                    upsert(&shard, points(tx, &batch)?)?;
                     Ok(batch.last().map(|r| r.seq))
                 })?;
                 match next {
@@ -948,7 +1001,9 @@ impl Projection {
                         if stop.load(Ordering::Acquire) {
                             return Err(unavailable());
                         }
-                        optimize(&shard)?;
+                        if optimize(&shard)? {
+                            edge(shard.flush())?;
+                        }
                     }
                 }
             }
@@ -956,27 +1011,25 @@ impl Projection {
                 return Err(unavailable());
             }
             finish_build(&shard, &staging, &mut checkpoint)?;
-            let mut staging_state = State {
-                shard: Some(shard),
-                checkpoint: Some(checkpoint),
-            };
+            let staged = Shard::new(staging.clone(), Some(shard), Some(checkpoint));
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
-                let synced = self.store.read(|tx| {
-                    self.sync(tx, tier, &mut staging_state, &staging, None, false)
-                })?;
+                let synced = self.apply(tier, &staged)?;
+                staged.save(false)?;
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
-                optimize(staging_state.shard.as_deref().ok_or_else(unavailable)?)?;
+                if optimize(&staged.current()?.0)? {
+                    staged.save(true)?;
+                }
                 if synced {
                     break;
                 }
             }
-            let final_checkpoint = staging_state.checkpoint.clone().unwrap();
-            drop(staging_state);
+            let final_checkpoint = staged.current()?.1;
+            drop(staged);
             state.shard = None;
             let retired = target.path.with_file_name(format!(
                 "{}.retired-{}",
@@ -992,6 +1045,7 @@ impl Projection {
                 &target.path.join("edge"),
                 None,
             ))?));
+            *saved = Some(final_checkpoint.clone());
             state.checkpoint = Some(final_checkpoint.clone());
             self.store
                 .write(|writer| writer.acknowledge(tier, &final_checkpoint.cursor))?;
@@ -1005,25 +1059,100 @@ impl Projection {
             std::fs::remove_dir_all(&staging)?;
         }
         drop(state);
+        drop(saved);
         target.notify();
         result
     }
-    fn sync_snapshot(
-        &self,
-        tx: &ReadTxn<'_>,
-        tier: Tier,
-        state: &mut State,
+    fn guards(&self, tiers: &[Tier], deadline: Instant) -> Result<Vec<RwLockReadGuard<'_, State>>> {
+        let guard = |tier: &Tier| self.tier(*tier).read_until(deadline, *tier == Tier::Cold);
+        tiers.iter().map(guard).collect()
+    }
+    fn notify(&self, tiers: &[Tier]) {
+        tiers.iter().for_each(|tier| self.tier(*tier).notify());
+    }
+    /// Runs `work` on a snapshot with the indexes of `tiers` (the archive before Hot) at that
+    /// snapshot; each stands still until its guard is dropped. An index that is there already
+    /// is used at once, also while it is being saved. One that is behind is caught up first.
+    fn at_one_cut<'s, T>(
+        &'s self,
+        tiers: &[Tier],
         deadline: Instant,
-    ) -> Result<()> {
-        let shard = self.tier(tier);
-        let synced = self.sync(tx, tier, state, &shard.path, Some(deadline), true);
-        shard
-            .ready
-            .store(matches!(synced, Ok(true)), Ordering::Release);
-        if !synced? {
-            return Err(unavailable());
-        }
-        Ok(())
+        behind_ok: bool,
+        timing: &mut SnapshotTiming,
+        work: impl FnOnce(&ReadTxn<'_>, Vec<RwLockReadGuard<'s, State>>) -> Result<T>,
+    ) -> Result<T> {
+        check(Some(deadline))?;
+        // Shared read guards, so concurrent recall requests search in parallel.
+        let at = Instant::now();
+        let guards = self.guards(tiers, deadline);
+        timing.hot_lock = at.elapsed();
+        timing.index_failed = guards.is_err();
+        let mut waiting = Some((guards?, work));
+        let at = Instant::now();
+        // SQL inside the cut is interrupted at the request deadline as well.
+        let done = self.store.read_until(deadline, |tx| {
+            timing.open = at.elapsed();
+            let at = Instant::now();
+            for (tier, state) in tiers.iter().zip(&waiting.as_ref().unwrap().0) {
+                if !self.caught_up(tx, *tier, state)? {
+                    return Ok(None);
+                }
+                self.tier(*tier).ready.store(true, Ordering::Release);
+            }
+            timing.hot_sync = at.elapsed();
+            let (guards, work) = waiting.take().unwrap();
+            work(tx, guards).map(Some)
+        })?;
+        let value = match waiting {
+            None => done.unwrap(),
+            Some((guards, work)) => {
+                drop(guards);
+                self.notify(tiers);
+                self.at_new_cut(tiers, deadline, behind_ok, timing, work)?
+            }
+        };
+        check(Some(deadline))?;
+        Ok(value)
+    }
+    /// `at_one_cut` for an index that is behind. It can have moved past the first snapshot by
+    /// now, but it stands still while `saved` is held: a snapshot opened then has all it holds.
+    fn at_new_cut<'s, T>(
+        &'s self,
+        tiers: &[Tier],
+        deadline: Instant,
+        behind_ok: bool,
+        timing: &mut SnapshotTiming,
+        work: impl FnOnce(&ReadTxn<'_>, Vec<RwLockReadGuard<'s, State>>) -> Result<T>,
+    ) -> Result<T> {
+        let at = Instant::now();
+        let hold = |tier: &Tier| self.tier(*tier).saved_until(deadline, *tier == Tier::Cold);
+        let saved = tiers.iter().map(hold).collect::<Result<Vec<_>>>();
+        timing.hot_sync = at.elapsed();
+        timing.index_failed = saved.is_err();
+        let mut saved = saved?;
+        self.store.read_until(deadline, |tx| {
+            let caught_up = (|| {
+                for (tier, saved) in tiers.iter().zip(&mut saved) {
+                    let shard = self.tier(*tier);
+                    let cursor = || shard.current().ok().map(|(_, checkpoint)| checkpoint.cursor.id);
+                    let before = cursor();
+                    let synced = self.sync(tx, *tier, shard, saved, Some(deadline));
+                    shard
+                        .ready
+                        .store(matches!(synced, Ok(true)), Ordering::Release);
+                    timing.caught_up |= cursor() != before;
+                    let synced = synced.and_then(|all| if all { Ok(()) } else { Err(unavailable()) });
+                    behind(synced, behind_ok, timing)?;
+                }
+                self.guards(tiers, deadline)
+            })();
+            timing.hot_sync = at.elapsed();
+            timing.index_failed = caught_up.is_err();
+            let guards = caught_up?;
+            drop(saved);
+            self.notify(tiers);
+            work(tx, guards)
+        })
     }
     /// Own every required Hot hit before releasing Hot. The same SQLite read
     /// transaction remains pinned through finish.
@@ -1055,45 +1184,8 @@ impl Projection {
         collect_hot: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<H>,
         finish: impl FnOnce(&ReadTxn<'_>, H) -> Result<T>,
     ) -> Result<T> {
-        check(Some(deadline))?;
-        // Shared read guards, so concurrent recall requests search in parallel.
-        let at = Instant::now();
-        let guard = self.hot.read_until(deadline, false);
-        timing.hot_lock = at.elapsed();
-        timing.index_failed = guard.is_err();
-        let mut guard = guard?;
-        fn cursor(state: &State) -> Option<i64> {
-            state.checkpoint.as_ref().map(|c| c.cursor.id)
-        }
-        let at = Instant::now();
-        // SQL inside the cut is interrupted at the request deadline as well.
-        self.store.read_until(deadline, |tx| {
-            timing.open = at.elapsed();
-            let at = Instant::now();
-            if !self.caught_up(tx, Tier::Hot, &guard)? {
-                drop(guard);
-                self.hot.notify();
-                let caught_up = (|| {
-                    let mut state = self.hot.write_until(deadline, false)?;
-                    let before = cursor(&state);
-                    let synced = behind(
-                        self.sync_snapshot(tx, Tier::Hot, &mut state, deadline),
-                        behind_ok,
-                        timing,
-                    );
-                    timing.hot_sync = at.elapsed();
-                    timing.caught_up = cursor(&state) != before;
-                    drop(state);
-                    self.hot.notify();
-                    synced?;
-                    self.hot.read_until(deadline, false)
-                })();
-                timing.index_failed = caught_up.is_err();
-                guard = caught_up?;
-            } else {
-                self.hot.ready.store(true, Ordering::Release);
-                timing.hot_sync = at.elapsed();
-            }
+        self.at_one_cut(&[Tier::Hot], deadline, behind_ok, timing, |tx, mut guards| {
+            let guard = guards.remove(0);
             let owned_hot = {
                 let hot_view = SearchView {
                     hot: guard.shard.as_deref(),
@@ -1105,9 +1197,7 @@ impl Projection {
             // The borrowed view is gone; no Hot handle escapes in the owned hits.
             drop(guard);
             self.hot.notify();
-            let value = finish(tx, owned_hot)?;
-            check(Some(deadline))?;
-            Ok(value)
+            finish(tx, owned_hot)
         })
     }
     /// What the active index holds of the vectors `seqs`: in memory, where the database has each on
@@ -1221,20 +1311,8 @@ impl Projection {
     }
     /// The archive index with everything committed before this call.
     fn current_archive(&self, until: Instant) -> Result<RwLockReadGuard<'_, State>> {
-        let state = self.cold.read_until(until, true)?;
-        if self.store.read_until(until, |tx| self.caught_up(tx, Tier::Cold, &state))? {
-            self.cold.ready.store(true, Ordering::Release);
-            return Ok(state);
-        }
-        drop(state);
-        self.cold.notify();
-        let mut state = self.cold.write_until(until, true)?;
-        let synced = (self.store)
-            .read_until(until, |tx| self.sync_snapshot(tx, Tier::Cold, &mut state, until));
-        drop(state);
-        self.cold.notify();
-        synced?;
-        self.cold.read_until(until, true)
+        let mut unused = SnapshotTiming::default();
+        self.at_one_cut(&[Tier::Cold], until, false, &mut unused, |_, mut guards| Ok(guards.remove(0)))
     }
     /// Encode query BEFORE calling this method. Hydration uses this same pinned cut.
     pub fn snapshot<T>(
@@ -1254,69 +1332,26 @@ impl Projection {
         deadline: Instant,
         apply: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<T>,
     ) -> Result<T> {
-        check(Some(deadline))?;
         // Fixed cold->hot ordering. A cold build never monopolizes the hot lock.
-        let mut cold_guard = if cold {
-            Some(self.cold.read_until(deadline, true)?)
-        } else {
-            None
-        };
-        let mut hot_guard = if hot {
-            Some(self.hot.read_until(deadline, false)?)
-        } else {
-            None
-        };
-        let result = self.store.read_until(deadline, |tx| {
-            if let Some(state) = cold_guard.as_ref() {
-                if !self.caught_up(tx, Tier::Cold, state)? {
-                    if hot_guard.take().is_some() {
-                        self.hot.notify();
-                    }
-                    cold_guard.take();
-                    self.cold.notify();
-                    let mut cold_w = self.cold.write_until(deadline, true)?;
-                    let synced = self.sync_snapshot(tx, Tier::Cold, &mut cold_w, deadline);
-                    drop(cold_w);
-                    self.cold.notify();
-                    synced?;
-                    cold_guard = Some(self.cold.read_until(deadline, true)?);
-                    if hot {
-                        hot_guard = Some(self.hot.read_until(deadline, false)?);
-                    }
-                } else {
-                    self.cold.ready.store(true, Ordering::Release);
-                }
-            }
-            if let Some(state) = hot_guard.as_ref() {
-                if !self.caught_up(tx, Tier::Hot, state)? {
-                    hot_guard.take();
-                    self.hot.notify();
-                    let mut hot_w = self.hot.write_until(deadline, false)?;
-                    let synced = self.sync_snapshot(tx, Tier::Hot, &mut hot_w, deadline);
-                    drop(hot_w);
-                    self.hot.notify();
-                    synced?;
-                    hot_guard = Some(self.hot.read_until(deadline, false)?);
-                } else {
-                    self.hot.ready.store(true, Ordering::Release);
-                }
-            }
+        let mut tiers = Vec::new();
+        tiers.extend(cold.then_some(Tier::Cold));
+        tiers.extend(hot.then_some(Tier::Hot));
+        let mut unused = SnapshotTiming::default();
+        self.at_one_cut(&tiers, deadline, false, &mut unused, |tx, guards| {
+            let shard = |tier| {
+                let at = tiers.iter().position(|t| *t == tier)?;
+                guards[at].shard.as_deref()
+            };
             let view = SearchView {
-                hot: hot_guard.as_ref().and_then(|s| s.shard.as_deref()),
-                cold: cold_guard.as_ref().and_then(|s| s.shard.as_deref()),
+                hot: shard(Tier::Hot),
+                cold: shard(Tier::Cold),
                 deadline,
             };
-            let value = apply(tx, &view)?;
-            check(Some(deadline))?;
-            Ok(value)
-        });
-        if hot_guard.take().is_some() {
-            self.hot.notify();
-        }
-        if cold_guard.take().is_some() {
-            self.cold.notify();
-        }
-        result
+            let value = apply(tx, &view);
+            drop(guards);
+            self.notify(&tiers);
+            value
+        })
     }
 }
 impl Projection {
@@ -1548,7 +1583,7 @@ mod recovery_tests {
                 persist(&index.hot.path, &checkpoint)?;
                 state.checkpoint = Some(checkpoint);
                 let all = rows(tx, Tier::Hot, None, None)?;
-                upsert(state.shard.as_ref().unwrap(), tx, &all)?;
+                upsert(state.shard.as_ref().unwrap(), points(tx, &all)?)?;
                 edge(state.shard.as_ref().unwrap().flush())?;
                 Ok(())
             })
@@ -1564,9 +1599,9 @@ mod recovery_tests {
         drop(index);
         let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
         assert_eq!(top(&index).unwrap(), "new");
+        assert!(index.synchronize(Tier::Hot).unwrap());
         let cp = load_checkpoint(&index.hot.path).unwrap().unwrap();
         assert!(cp.pending.is_none());
-        assert!(index.synchronize(Tier::Hot).unwrap());
         assert!(
             store
                 .read(|tx| Ok(tx.dirty(Tier::Hot, i64::MAX)?.is_empty()))
@@ -1662,22 +1697,8 @@ mod recovery_tests {
         add(&store, "old", 1, 0.7);
         index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
         add(&store, "new", 2, 0.9);
-        {
-            let mut state = index.hot.state.write().unwrap();
-            store
-                .read(|tx| {
-                    assert!(index.sync(
-                        tx,
-                        Tier::Hot,
-                        &mut state,
-                        &index.hot.path,
-                        None,
-                        false
-                    )?);
-                    Ok(())
-                })
-                .unwrap();
-        }
+        assert!(index.apply(Tier::Hot, &index.hot).unwrap());
+        index.hot.save(false).unwrap();
         assert!(
             !store
                 .read(|tx| Ok(tx.dirty(Tier::Hot, i64::MAX)?.is_empty()))
@@ -1875,7 +1896,7 @@ mod recovery_tests {
                     building: true,
                 };
                 persist(&path, &checkpoint)?;
-                upsert(&native, tx, &rows(tx, Tier::Hot, None, None)?)?;
+                upsert(&native, points(tx, &rows(tx, Tier::Hot, None, None)?)?)?;
                 Ok(checkpoint)
             })
             .unwrap();
@@ -2004,6 +2025,9 @@ mod indexed_tests;
 
 #[cfg(test)]
 mod owned_snapshot_tests;
+
+#[cfg(test)]
+mod save_tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
