@@ -489,9 +489,30 @@ pub(super) mod equivalence {
             json!({"item": p.item, "rare": rare, "cosine": p.cosine, "pure": p.pure_name})
         }).collect::<Vec<_>>())
     }
-    pub(crate) fn compare(db: &Connection, prompts: &[String], scopes: &[Option<&str>]) -> Result<usize> {
+    fn query() -> [f32; 768] {
         let mut rng = Rng(5);
-        let query: [f32; 768] = std::array::from_fn(|_| rng.next(2001) as f32 / 1000. - 1.);
+        std::array::from_fn(|_| rng.next(2001) as f32 / 1000. - 1.)
+    }
+    // Explicit recall keeps main's partial-name tokens on every prompt (review B F4);
+    // automatic recall (item 4a) drops a possessive "s", so it is compared only where
+    // the prompt has none.
+    fn compare_partials(db: &Connection, prompt: &str, query: &[f32; 768], scope: Option<&str>) -> Result<usize> {
+        let mut found = 0;
+        for floor in [-1.0, 0.0] {
+            let main = partials_main(db, prompt, query, scope, floor)?;
+            found += main.len();
+            let main = partial_view(main);
+            let explicit = partial_view(partials(db, prompt, query, scope, floor, &mut NamePopulation::default(), false)?);
+            assert_eq!(main, explicit, "explicit partials {prompt:?} {scope:?} {floor}");
+            if super::without_possessive(prompt) == *prompt {
+                let automatic = partial_view(partials(db, prompt, query, scope, floor, &mut NamePopulation::default(), true)?);
+                assert_eq!(main, automatic, "automatic partials {prompt:?} {scope:?} {floor}");
+            }
+        }
+        Ok(found)
+    }
+    pub(crate) fn compare(db: &Connection, prompts: &[String], scopes: &[Option<&str>]) -> Result<usize> {
+        let query = query();
         let ends = rows(db, "SELECT id,text AS name FROM node_versions WHERE state='active' AND type<>'knowledge' ORDER BY id LIMIT 400", [])?;
         let mut compared = 0;
         for prompt in prompts {
@@ -508,18 +529,7 @@ pub(super) mod equivalence {
                     let view = |l: &Legacy| json!({"anchors": l.anchors, "parked": l.parked, "gate": l.gate, "found": l.found});
                     assert_eq!(view(&main), view(&new), "legacy {prompt:?} {scope:?} {defer}");
                 }
-                // Explicit recall keeps main's partial-name tokens on every prompt (review B F4);
-                // automatic recall (item 4a) drops a possessive "s", so it is compared only where
-                // the prompt has none.
-                for floor in [-1.0, 0.0] {
-                    let main = partial_view(partials_main(db, prompt, &query, *scope, floor)?);
-                    let explicit = partial_view(partials(db, prompt, &query, *scope, floor, &mut NamePopulation::default(), false)?);
-                    assert_eq!(main, explicit, "explicit partials {prompt:?} {scope:?} {floor}");
-                    if super::without_possessive(prompt) == *prompt {
-                        let automatic = partial_view(partials(db, prompt, &query, *scope, floor, &mut NamePopulation::default(), true)?);
-                        assert_eq!(main, automatic, "automatic partials {prompt:?} {scope:?} {floor}");
-                    }
-                }
+                compare_partials(db, prompt, &query, *scope)?;
                 // The partial lookup can reuse the common-word check's work on this snapshot
                 // without changing its output.
                 for floor in [-1.0, 0.0] {
@@ -571,6 +581,68 @@ pub(super) mod equivalence {
                     Ok(())
                 })
                 .unwrap();
+        }
+    }
+    /// With the name index ready only entities among the keyword matches are read; the partial
+    /// names stay those of reading every match, also for names stored after the index was built.
+    #[test]
+    fn partial_names_read_from_marked_entities_are_byte_identical_to_main() {
+        for filler in [0, 2100] {
+            let (_dir, store) = store(filler);
+            crate::name_index::build_now(&store);
+            let check = |marked: (i64, i64)| {
+                store
+                    .read(|tx| {
+                        let db = tx.sql();
+                        let until = Instant::now() + std::time::Duration::from_secs(60);
+                        let rows = crate::name_index::entities(db, until)?.expect("the index is ready");
+                        let count = |rows: &[u8]| rows.iter().map(|row| i64::from(*row)).sum::<i64>();
+                        assert_eq!((count(&rows.nodes), count(&rows.candidates)), marked);
+                        let (query, mut found) = (query(), 0);
+                        for prompt in PROMPTS.iter().chain(&["zorbel vantry", "Plavik Vantry Ulmer"]) {
+                            for scope in [None, Some("personal"), Some("professional")] {
+                                found += compare_partials(db, prompt, &query, scope)?;
+                            }
+                        }
+                        Ok(found)
+                    })
+                    .unwrap()
+            };
+            let names = store
+                .read(|tx| {
+                    let names = "SELECT count(*) FROM node_versions WHERE type<>'knowledge'";
+                    Ok(tx.sql().query_row(names, [], |r| r.get::<_, i64>(0))?)
+                })
+                .unwrap();
+            let before = check((names, 3));
+            assert!(before > 100, "{before}");
+            store
+                .write(|tx| {
+                    let db = tx.sql();
+                    let mut rng = Rng(23);
+                    db.execute("INSERT INTO memory_types VALUES('vessel','entity',0,'c0')", [])?;
+                    // A new name, one of a new entity type, a fact, a name that becomes a fact and
+                    // a fact that becomes a name.
+                    for (id, version, kind, text) in [
+                        ("n-vantry", 1, "person", "Zorbel Vantry"), ("n-vessel", 1, "vessel", "Plavik Vantry"),
+                        ("n-fact", 1, "knowledge", "Zorbel Vantry sails on Plavik."),
+                        ("r-Zorbel-01", 2, "knowledge", "Zorbel Vantry is a rota."),
+                        ("n-fact", 2, "tool", "Vantry Ulmer"),
+                    ] {
+                        db.execute("INSERT INTO node_versions VALUES(?1,?2,'c0',?3,?4,'active',NULL,NULL,NULL,0,'[\"personal\"]')", params![id, version, kind, text])?;
+                        db.execute("INSERT INTO vector_items(target,kind,version) VALUES(?1,'node',?2)", params![id, version])?;
+                        db.execute("INSERT INTO vector_blobs(seq,embedding,current,generation,tier) VALUES(?1,?2,1,0,'hot')", params![db.last_insert_rowid(), vector(&mut rng)])?;
+                    }
+                    for (id, kind, text) in [("c-ulmer", "entity", "Ulmer Zorbel"), ("c-claim", "memory", "Ulmer Zorbel said so")] {
+                        db.execute("INSERT INTO candidates VALUES(?1,'run-park',?2,'person',?3,'Synthetic fixture candidate',NULL,NULL,0.8,NULL,NULL,'[\"personal\"]')", params![id, kind, text])?;
+                        db.execute("INSERT INTO vector_items(target,kind,version) VALUES(?1,'candidate',1)", [id])?;
+                        db.execute("INSERT INTO vector_blobs(seq,embedding,current,generation,tier) VALUES(?1,?2,1,0,'hot')", params![db.last_insert_rowid(), vector(&mut rng)])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let after = check((names + 3, 4));
+            assert!(after > before, "{before} {after}");
         }
     }
 }

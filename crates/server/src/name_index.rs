@@ -27,19 +27,20 @@ pub enum Kind {
 // Each source reads strictly in rowid order and its watermark follows the last row
 // indexed, so a read interrupted part-way (deadline, error) resumes after that row and
 // never indexes a row twice. Nodes index the same 240-character spelling the live
-// containment check reads.
+// containment check reads. The last column is the row's place in its keyword table.
 const SOURCES: [(Kind, &str); 3] = [
     // Every version of every entity node: the caller keeps only current names.
     (
         Kind::Node,
-        "SELECT rowid,substr(text,1,240) FROM node_versions n WHERE rowid>?1 AND rowid<=?2 AND (n.type IN \
+        "SELECT rowid,substr(text,1,240),(SELECT d.seq FROM node_fts_documents d WHERE d.id=n.id) \
+        FROM node_versions n WHERE rowid>?1 AND rowid<=?2 AND (n.type IN \
         ('person','organization','project','concept','place','tool') OR EXISTS(SELECT 1 FROM memory_types t \
         WHERE t.name=n.type AND t.category='entity')) ORDER BY rowid",
     ),
-    (Kind::Alias, "SELECT rowid,text FROM alias_fts WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid"),
+    (Kind::Alias, "SELECT rowid,text,rowid FROM alias_fts WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid"),
     (
         Kind::Candidate,
-        "SELECT rowid,text FROM candidates WHERE rowid>?1 AND rowid<=?2 AND kind='entity' ORDER BY rowid",
+        "SELECT rowid,text,rowid FROM candidates WHERE rowid>?1 AND rowid<=?2 AND kind='entity' ORDER BY rowid",
     ),
 ];
 const TABLES: [&str; 3] = ["node_versions", "alias_fts", "candidates"];
@@ -95,6 +96,31 @@ impl TrieNode {
     }
 }
 
+/// Which rows of the keyword tables are entities, one byte each: SQL tests a match with
+/// `substr(?,rowid,1)=x'01'` and reads nothing of the many matches that are other memories.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Entities {
+    /// `node_fts` rows. A node that was an entity in any version stays marked.
+    pub nodes: Vec<u8>,
+    /// `candidate_fts` rows.
+    pub candidates: Vec<u8>,
+}
+impl Entities {
+    fn mark(&mut self, kind: Kind, row: Option<i64>) {
+        let rows = match kind {
+            Kind::Node => &mut self.nodes,
+            Kind::Candidate => &mut self.candidates,
+            Kind::Alias => return,
+        };
+        if let Some(row) = row.and_then(|row| usize::try_from(row).ok()).filter(|row| *row > 0) {
+            if rows.len() < row {
+                rows.resize(row, 0);
+            }
+            rows[row - 1] = 1;
+        }
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct NameIndex {
     // rowid watermarks per source.
@@ -110,6 +136,7 @@ pub struct NameIndex {
     by_token: HashMap<String, Vec<(Kind, i64)>>,
     // Exact name tokens for alias_fts rows -> alias rowids (speeds up connection_name_matches).
     alias_by_token: HashMap<String, Vec<i64>>,
+    entities: Entities,
     // Set while a build from scratch is incomplete; cleared and logged when it completes.
     building: Option<Instant>,
 }
@@ -145,6 +172,7 @@ impl NameIndex {
                 let mut found = statement.query(rusqlite::params![self.marks[i], upper])?;
                 while let Some(row) = found.next()? {
                     let (rowid, text): (i64, String) = (row.get(0)?, row.get(1)?);
+                    self.entities.mark(*kind, row.get(2)?);
                     let mut spelled = collision_tokens(&text);
                     spelled.sort();
                     spelled.dedup();
@@ -263,7 +291,7 @@ impl NameIndex {
         for (token, postings) in &self.alias_by_token {
             bytes += 64 + token.len() + 8 * postings.capacity();
         }
-        (rows, bytes)
+        (rows, bytes + self.entities.nodes.capacity() + self.entities.candidates.capacity())
     }
 }
 
@@ -476,6 +504,11 @@ pub fn alias_candidates(
     until: Instant,
 ) -> Result<Option<Vec<i64>>> {
     Ok(with_ready(db, until, |index| Ok(index.alias_candidates_inner(tokens)))?.ok())
+}
+/// The entity rows of the keyword tables, holding at least every one this cut sees; `None` when
+/// the index is not ready or busy (the caller reads every match).
+pub fn entities(db: &Connection, until: Instant) -> Result<Option<Entities>> {
+    Ok(with_ready(db, until, |index| Ok(index.entities.clone()))?.ok())
 }
 // Runs `read` on this database's ready index after catching it up to the caller's cut;
 // `Err(Building | Busy)` when it cannot, never building one itself.

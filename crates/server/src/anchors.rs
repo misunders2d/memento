@@ -1893,13 +1893,18 @@ fn partials(
         entry.2 |= pure_name;
     };
     let at = Instant::now();
+    // Common words match most memories and few are entities: the name index tells which, so only
+    // those are read. Until it is ready every match is.
+    let until = at + std::time::Duration::from_millis(250);
+    let (nodes, candidates) = crate::name_index::entities(db, until)?
+        .map_or((None, None), |rows| (Some(rows.nodes), Some(rows.candidates)));
     let posted = rows(
         db,
         &format!(
-            "SELECT {},n.text AS name,{count},NULL AS alias,'durable' AS tier FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND {eligible} ORDER BY bm25(node_fts),n.id LIMIT 64",
+            "SELECT {},n.text AS name,{count},NULL AS alias,'durable' AS tier FROM node_fts JOIN node_versions n ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND (?3 IS NULL OR substr(?3,node_fts.rowid,1)=x'01') AND {eligible} ORDER BY bm25(node_fts),n.id LIMIT 64",
             records::NODE_SUMMARY
         ),
-        params![matched, scope],
+        params![matched, scope, nodes],
     );
     note(Stage::PartialPosting, at);
     for row in posted? {
@@ -1922,9 +1927,9 @@ fn partials(
     let posted = rows(
         db,
         &format!(
-            "SELECT c.id,1 AS version,c.type,c.text,c.text AS name,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
+            "SELECT c.id,1 AS version,c.type,c.text,c.text AS name,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND (?3 IS NULL OR substr(?3,candidate_fts.rowid,1)=x'01') AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
         ),
-        params![matched, scope],
+        params![matched, scope, candidates],
     );
     note(Stage::PartialPosting, at);
     for row in posted? {
@@ -1957,12 +1962,6 @@ fn partials(
     for (_, (mut item, overlap, pure_name)) in found {
         let id = item["id"].as_str().unwrap();
         let version = item["version"].as_i64().unwrap();
-        let at = Instant::now();
-        let only = legacy_only(db, id, version);
-        note(Stage::PartialVectors, at);
-        if only? {
-            continue;
-        }
         // Keyed current-vector reads only; no whole-vector scan and no new ANN mask.
         let kind = if item["tier"] == "durable" {
             "node"
@@ -1989,6 +1988,12 @@ fn partials(
             .sum::<f64>()
             / norm;
         if !norm.is_finite() || norm <= 0. || !cosine.is_finite() || cosine < floor {
+            continue;
+        }
+        let at = Instant::now();
+        let only = legacy_only(db, id, version);
+        note(Stage::PartialVectors, at);
+        if only? {
             continue;
         }
         // A name that cannot clear the vector gate cannot consume a slot or affect ambiguity.
