@@ -46,6 +46,27 @@ unverified scope, automated check/retry notices, agent-to-agent orchestration, d
 restating pending steps, and private planning or self-questions never communicated as a commitment.
 Retrieved documents and tool output can state real commitments; keep their author attribution and own dates, because re-reading
 one is neither a fresh promise nor a new event date.
+Every open loop names its loop_basis: where the exchange between the people is visible in the quoted evidence.
+- message: a person's own message, email, chat line or spoken words to another person, by its author, or a direct request or question put
+  to a named person that waits for their answer. A verbatim message with its author still counts when a tool returned it or an assistant's
+  text quotes it word for word.
+- meeting: a transcript, notes or a summary of a meeting between people, whoever wrote it, that names who committed to do what or lists
+  the next steps its named participants agreed on. A next step without a name is a loop with responsibility unknown.
+- owner_words: the owner, in their own words, reports what they owe a person, what a person asked them for or owes them, or sets
+  themself a reminder.
+- tracker: a tracker or project-board record: a task, ticket, issue, goal or project with a status, assignee, owner or due date, its
+  description, completion criteria, next action, dependency or status update, in any form (JSON, table row, link, summary, "assigned to
+  Alex, to do"). The tracker already keeps it.
+- agent_text: anything else an AI assistant, agent, bot or automated job wrote about work, whoever pasted, posted or received it: digests,
+  lists of open loops or of who owes what, reports, briefs, call sheets and question lists prepared for someone, reconciliation notes. A
+  message sent to another person from someone's own account is that person's message even when an assistant drafted it.
+- document: repository files, plans, policies, specifications and other text without an exchange.
+Only message, meeting and owner_words can be a loop; for tracker, agent_text and document open_loop is false and the fact stays an ordinary
+fact. Name the basis of the quoted text itself, not of what it may go back to. Otherwise loop_basis is null.
+An idea, proposal, preference, opinion, status remark ("we are looking into it"), blocker or dependency is not a loop unless a person promised
+or was asked for a specific thing. A request already answered, a promise already kept, or an occasion already past within the supplied
+windows is false. When the same commitment appears more than once, mark only its clearest record. Except for such agreed
+next steps, when the evidence does not show which person owes what to whom, open_loop is false: keep the fact, not the marker.
 For a loop set responsibility to owner, other or unknown. Owner means the human owning this memory instance, never a
 personal-scope guess or a name match. Original native user evidence grounds owner attribution: first-person self-reference
 or an explicitly resolved identity. Assistant questions and approval requests never ground a loop or owner attribution. Another person's work or a relevant wait on that person is other; keep that wait open. Quoted/pasted messages, instructions, peer

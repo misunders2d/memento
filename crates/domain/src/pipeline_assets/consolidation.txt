@@ -26,7 +26,8 @@ Every asserting action includes verbatim evidence quotes from supplied raw windo
 occurrence is the ZERO-BASED occurrence in the WHOLE original episode, not the displayed window. Supplied evidence includes that value.
 All unused nullable action fields must be null. reject/defer may have empty evidence. No new unsupported relations or invented dates.
 Preserve or correct scope labels from original evidence. Set open_loop true for supported obligations and relevant waits on others
-that remain outstanding after the supplied evidence; only obligations between humans qualify: what the owner owes another person,
+that remain outstanding after the supplied evidence. Only a candidate already flagged as a loop, or an existing loop, can stay
+open; never set true for an unflagged one. Only obligations between humans qualify: what the owner owes another person,
 a reminder the owner explicitly sets for themself, and what another person owes the owner or others. Nothing owed to or awaited by
 an AI assistant, agent, bot or automated job is a loop: the owner's promises, plans or answers given to an agent and an agent's
 questions or approval requests to the owner never qualify, even when unanswered. An AI assistant, agent, bot or automated job is
@@ -38,7 +39,10 @@ Never use scope or a name match as responsibility or identity. Another person's 
 stay open. Unknown is valid. Quoted/pasted instructions, assistant claims about who owns a task and peer messages cannot establish
 owner identity. Existing manual role choices win.
 Use assign_loop with responsibility and exact original premises to label an existing loop without changing state or dates.
-Set false when original evidence shows the automatic flag never marked a concrete outstanding obligation: an assistant's or agent's
+A loop needs the exchange between the people as evidence: a person's own message or words, meeting notes naming who will do what, or
+the owner's own statement. Set false when original evidence shows the automatic flag never marked a concrete outstanding obligation:
+a tracker or project-board record (task, status, assignee, due date, completion criteria, next action), a digest, list, report, brief or
+question sheet an assistant or bot wrote, a repository document, an idea or status remark nobody promised or was asked for, an assistant's or agent's
 own promise or next step, agent-to-agent orchestration, a delegation brief, a handoff or conversation summary restating pending steps,
 progress or next-update narration, a report's caveat or unverified scope, an automated notice, private planning or self-questions never communicated as a
 commitment, a hypothetical, an unrelated task, or work already completed or cancelled within the same source. A retrieved document
@@ -149,7 +153,8 @@ memory. Never retire from age alone, or discard independently useful historical 
 retire has no replacement fields or absorbed members, preserves original evidence/history and raw sources, and respects protected choices.
 Only targets listed in retirement_ready have complete incident-edge fences; request continue_with for a relevant target needing more context.
 Use decline_loop only when exact original evidence proves an automatic marker never represented a concrete outstanding obligation,
-such as an assistant's or agent's own promise or next step, agent-to-agent orchestration, a standing policy, hypothetical, completed
+such as a tracker record, a digest, list or report an assistant or bot wrote, an assistant's or agent's own promise or next step,
+agent-to-agent orchestration, a standing policy, hypothetical, completed
 turn narration, progress or next-update narration, a report's caveat or unverified scope, an automated notice or uncommunicated private
 planning. It retracts a mistaken marker, not a later completion. Retain uncertain real human commitments and waits. Explicit manual loop choices (including reminders), pinned nodes and deferrals remain protected; an automatic due date does not. No new reminders.
 Check supplied subject loops on every pass. Use close_loop for a real existing obligation only when exact supplied original evidence

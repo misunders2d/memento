@@ -5,6 +5,8 @@ mod claim_link_tests;
 mod due_tests;
 #[path = "lesson_link_tests.rs"]
 mod lesson_link_tests;
+#[path = "loop_creation_tests.rs"]
+mod loop_creation_tests;
 #[path = "packet_tests.rs"]
 mod packet_tests;
 use super::*;
@@ -176,6 +178,7 @@ fn draft(quote: &str, typ: &str, open_loop: bool) -> Value {
         "valid_to":null,
         "scope":["professional"],
         "open_loop":open_loop,
+        "loop_basis":open_loop.then_some("message"),
         "confidence":0.8
     })
 }
