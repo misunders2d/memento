@@ -1233,15 +1233,7 @@ fn apply_candidate(
             )?;
         }
     } else if state == "review" {
-        loops::mark(
-            tx,
-            commit,
-            candidate_id,
-            action["open_loop"].as_bool(),
-            None,
-            None,
-            action["_due_at"].as_str(),
-        )?;
+        // Only extraction, which saw the exchange itself, opens a loop.
         if let Some(due) = action["_due_at"].as_str() {
             loops::automatic_due(tx, commit, candidate_id, 1, due, &[], true, None)?;
         }
@@ -1283,11 +1275,14 @@ fn transfer_promoted_loop(
         loops::transfer(tx, commit, candidate_id, target)?;
     }
     importance::transfer_usage(tx, candidate_id, target)?;
+    // Keeps or reopens a loop; one that extraction never marked is not created here.
     loops::mark(
         tx,
         commit,
         target,
-        action["open_loop"].as_bool(),
+        action["open_loop"]
+            .as_bool()
+            .filter(|_| marker.is_some() || !fresh),
         Some(candidate_id),
         marker.as_ref(),
         None,

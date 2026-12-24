@@ -71,6 +71,26 @@
           "title": "Kind",
           "type": "string"
         },
+        "loop_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "message",
+                "meeting",
+                "owner_words",
+                "tracker",
+                "agent_text",
+                "document"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loop Basis"
+        },
         "occurrence": {
           "anyOf": [
             {
@@ -237,6 +257,26 @@
           ],
           "title": "Kind",
           "type": "string"
+        },
+        "loop_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "message",
+                "meeting",
+                "owner_words",
+                "tracker",
+                "agent_text",
+                "document"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loop Basis"
         },
         "occurrence": {
           "anyOf": [

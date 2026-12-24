@@ -1265,7 +1265,7 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
             continue;
         }
         let mut payload = json!({
-            "version":crate::extraction::VERSION,
+            "version":crate::extraction::JOB_VERSION,
             "source":source,
             "conversation_id":conversation,
             "windows":windows,

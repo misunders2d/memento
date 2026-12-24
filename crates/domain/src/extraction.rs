@@ -7,7 +7,17 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub const VERSION: &str = "extract-v3";
+pub const VERSION: &str = "extract-v4";
+/// Names queued windows, not the policy: changing it queues every still pending window again.
+pub const JOB_VERSION: &str = "extract-v3";
+/// The only evidence that can open a loop: people's own exchange, never a copy or a list of work.
+const LOOP_BASES: [&str; 3] = ["message", "meeting", "owner_words"];
+fn opens_loop(draft: &Value) -> bool {
+    draft["open_loop"] == true
+        && draft["loop_basis"]
+            .as_str()
+            .is_some_and(|basis| LOOP_BASES.contains(&basis))
+}
 #[derive(Clone)]
 pub struct Extractor {
     pub graph: Graph,
@@ -121,6 +131,14 @@ impl Extractor {
             .collect::<HashSet<_>>();
         if batches.len() != windows.len() || supplied != expected {
             return Err(coverage_rejection(leased, batches, &windows));
+        }
+        let refused = batches
+            .iter()
+            .flat_map(|batch| batch["candidates"].as_array().unwrap())
+            .filter(|draft| draft["open_loop"] == true && !opens_loop(draft))
+            .count();
+        if refused > 0 {
+            crate::work_timing::count("loops_refused", refused as u64);
         }
         let dues = resolve_dues(batches, &windows, leased)?;
         let prepared = self
@@ -270,7 +288,8 @@ fn resolve_dues(
     for batch in batches {
         let handle = batch["id"].as_str().unwrap();
         for draft in batch["candidates"].as_array().unwrap() {
-            if draft["due"].is_null() {
+            // A refused marker drops its date too; the fact itself stays.
+            if draft["due"].is_null() || (draft["open_loop"] == true && !opens_loop(draft)) {
                 continue;
             }
             let resolved = if draft["open_loop"] == true {
@@ -411,7 +430,7 @@ fn candidate_item(
         "text":draft["text"],
         "why":draft["why"],
         "scope":labels,
-        "open_loop":draft["open_loop"],
+        "open_loop":opens_loop(draft),
         "responsibility":draft["responsibility"],
         "start":begin+start,
         "end":begin+end,
