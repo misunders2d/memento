@@ -4,6 +4,8 @@ Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is 
 
 For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–8) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
 
+`MEMENTO_ARCHIVE_DROP_UNSAID=1` (off by default; **owner approval needed on a deployment**) takes the vectors of pieces that say nothing (encoded signatures, tool work repeated in approval reviews) out of the archive search index, then merges what is left into few large segments once. It works in the background in one-minute slices, survives restarts and never deletes from the database: text, word search and the stored vectors stay. Unset it and restart, and the same pieces are put back from the database without encoding. A stop during the final merge repeats that merge after the start.
+
 ## Service (local Linux storage only)
 
 Writes taking at least 250 ms emit `write_timing` after the writer is released. `wait_us` measures the local mutex wait, `apply_us` includes SQLite admission and the transaction body, and `commit_us` is null when commit was never attempted. File and line identify the source call site. These events contain no SQL or request data.

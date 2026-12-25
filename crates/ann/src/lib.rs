@@ -1,6 +1,7 @@
 //! Disposable native hot/cold vector indexes. SQLite remains the sole authority.
 pub mod discovery;
 pub mod eligibility;
+mod thin;
 pub mod unsaid;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
@@ -16,7 +17,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -296,6 +297,8 @@ pub struct Projection {
     cold: Shard,
     /// Held by the one archive search that runs (`search_archive`).
     archive_search: Mutex<()>,
+    /// Pieces that say nothing are kept out of the archive (`thin`).
+    drop_unsaid: AtomicBool,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Pool {
@@ -538,12 +541,16 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ProjectionRow>> 
     }))
 }
 
-fn points(tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result<Vec<PointStructPersisted>> {
+/// `drop_unsaid`: without the pieces of messages that say nothing.
+fn points(tx: &ReadTxn<'_>, rows: &[ProjectionRow], drop_unsaid: bool) -> Result<Vec<PointStructPersisted>> {
+    let mut reader = thin::Reader::default();
     let mut points = Vec::with_capacity(rows.len());
     let mut blank = tx.sql().prepare_cached("SELECT 1 FROM episode_chunks WHERE id=? AND start=end")?;
     for row in rows {
         // It only says that a message without words is done; thousands would be equally near.
-        if row.kind == "episode" && blank.exists([&row.target])? {
+        if row.kind == "episode"
+            && (blank.exists([&row.target])? || (drop_unsaid && reader.unsaid(tx, &row.target)?))
+        {
             continue;
         }
         let vector = row.embedding.values();
@@ -713,6 +720,7 @@ impl Projection {
             hot: shard(root.join("hot"), Tier::Hot)?,
             cold: shard(root.join("cold"), Tier::Cold)?,
             archive_search: Mutex::new(()),
+            drop_unsaid: AtomicBool::new(thin::wanted()),
         });
         let loaded = start.elapsed();
         let scan = projection.needs_raw_reconciliation()?;
@@ -862,9 +870,9 @@ impl Projection {
             check(deadline)?;
             let batch = chunk.iter().copied().collect::<BTreeSet<_>>();
             let rows = rows(tx, tier, Some(&batch), None)?;
-            let present = rows.iter().map(|r| r.seq).collect::<BTreeSet<_>>();
-            let gone = batch.difference(&present).map(|v| PointId::NumId(*v as u64)).collect();
-            let points = points(tx, &rows)?;
+            let points = points(tx, &rows, self.drop_unsaid.load(Ordering::Relaxed))?;
+            let present = points.iter().map(|p| p.id).collect::<HashSet<_>>();
+            let gone = batch.iter().map(|v| PointId::NumId(*v as u64)).filter(|id| !present.contains(id)).collect();
             // All reading is done: searches wait only while memory changes.
             let mut state = shard.write(deadline)?;
             checkpoint.pending = intent.pending.clone();
@@ -921,6 +929,9 @@ impl Projection {
     }
     /// One short background step. Large backlogs are never reported healthy-empty.
     pub fn synchronize(&self, tier: Tier) -> Result<bool> {
+        if tier == Tier::Cold && self.thinning_out() {
+            return self.synchronize_with(tier, |_| Ok(false));
+        }
         self.synchronize_with(tier, optimize)
     }
     fn synchronize_with(
@@ -990,6 +1001,10 @@ impl Projection {
                 building: true,
             };
             persist(&staging, &checkpoint)?;
+            let drop_unsaid = self.drop_unsaid.load(Ordering::Relaxed);
+            if drop_unsaid && tier == Tier::Cold {
+                thin::Thinning::built().save(&staging)?;
+            }
             let mut after = None;
             loop {
                 if stop.load(Ordering::Acquire) {
@@ -997,7 +1012,7 @@ impl Projection {
                 }
                 let next = self.store.read(|tx| {
                     let batch = rows(tx, tier, None, after)?;
-                    upsert(&shard, points(tx, &batch)?)?;
+                    upsert(&shard, points(tx, &batch, drop_unsaid)?)?;
                     Ok(batch.last().map(|r| r.seq))
                 })?;
                 match next {
@@ -1615,7 +1630,7 @@ mod recovery_tests {
                 persist(&index.hot.path, &checkpoint)?;
                 state.checkpoint = Some(checkpoint);
                 let all = rows(tx, Tier::Hot, None, None)?;
-                upsert(state.shard.as_ref().unwrap(), points(tx, &all)?)?;
+                upsert(state.shard.as_ref().unwrap(), points(tx, &all, false)?)?;
                 edge(state.shard.as_ref().unwrap().flush())?;
                 Ok(())
             })
@@ -1928,7 +1943,7 @@ mod recovery_tests {
                     building: true,
                 };
                 persist(&path, &checkpoint)?;
-                upsert(&native, points(tx, &rows(tx, Tier::Hot, None, None)?)?)?;
+                upsert(&native, points(tx, &rows(tx, Tier::Hot, None, None)?, false)?)?;
                 Ok(checkpoint)
             })
             .unwrap();

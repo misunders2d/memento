@@ -548,6 +548,17 @@ impl Application {
                                         drop(step);
                                         saved = Instant::now();
                                     }
+                                    if cold_projection.thin_due() {
+                                        let step = active("cold_index_thinning");
+                                        if let Err(error) = cold_projection.thin(&stop) {
+                                            eprintln!(
+                                                "Archive thinning failed ({}); tried again",
+                                                memento_domain::jobs::error_category(&error)
+                                            );
+                                            pause(&stop, Duration::from_secs(60));
+                                        }
+                                        drop(step);
+                                    }
                                     pause(&stop, Duration::from_millis(250));
                                 }
                             })?;

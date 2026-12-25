@@ -27,6 +27,10 @@ impl Unsaid {
         let repeated = if kind == "user" && text.starts_with(REVIEW) { repeated(text) } else { Vec::new() };
         Self { encoded, repeated }
     }
+    /// Whether any piece can be.
+    pub fn any(&self) -> bool {
+        !(self.encoded.is_empty() && self.repeated.is_empty())
+    }
     /// Whether `piece`, which starts at `start`, says nothing: it holds no word but encoded text
     /// and the names of the fields that is stored in, or it lies in a repeated part.
     pub fn is(&self, piece: &str, start: usize) -> bool {
