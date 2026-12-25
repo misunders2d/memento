@@ -30,17 +30,23 @@ const SOURCES: usize = 64;
 const FILE: &str = "status-counts-v1.json";
 const INDEX: [(&str, Part); 1] =
     [("indexing", |db, _, _| crate::indexing::status(db, None, false, false, false))];
+const MESSAGES: [(&str, Part); 1] = [("messages", |db, _, _| crate::indexing::waiting_messages(db))];
 
-/// What is counted: the search index, all stored rows or those of one source.
+/// What is counted: the search index, new messages waiting for it, all stored rows or those of one source.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Of {
     Index,
+    Messages,
     Store,
     Source(String),
 }
 impl Of {
     fn parts(&self) -> &'static [(&'static str, Part)] {
-        if *self == Of::Index { &INDEX } else { &STORED }
+        match self {
+            Of::Index => &INDEX,
+            Of::Messages => &MESSAGES,
+            _ => &STORED,
+        }
     }
     fn source(&self) -> Option<&str> {
         match self {

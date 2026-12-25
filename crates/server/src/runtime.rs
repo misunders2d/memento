@@ -30,6 +30,10 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// The indexing part of each background round. The rest of a round is one job, for example
+/// one attachment of about five seconds, so neither backlog can hold back the other.
+const INDEX_SHARE: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
@@ -488,7 +492,7 @@ impl Application {
                             }
                             drop(step);
                             let step = active("indexing");
-                            let indexed = indexer.run_once();
+                            let indexed = indexer.run_for(INDEX_SHARE);
                             drop(step);
                             let step = active("captured_media");
                             let attachments = captured.step();

@@ -83,9 +83,8 @@ fn archive_cut_reuses_hot_cut_passage_scores_and_returns_the_same_rows() {
     let counts = &timings.json(&request, Duration::ZERO)["counts"];
     assert_eq!(counts["passes"], 2);
     assert_eq!(counts["scored_passages"], 5);
-    // The archive cut took the four hot passages from the first cut, and the message search
-    // took the raw passage from the archive.
-    assert_eq!(counts["scorer_memo_hits"], 5);
+    // The archive cut took the four hot passages from the first cut.
+    assert_eq!(counts["scorer_memo_hits"], 4);
 }
 
 #[test]

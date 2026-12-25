@@ -474,6 +474,19 @@ impl Indexer {
     }
     /// One unit at most. Also feeds the aggregated `index_timing` line: counts and
     /// durations only.
+    /// Index units one after another until `share` is used up or nothing waits. One unit a
+    /// round let a backlog of attachments, seconds each, keep new messages out of the index.
+    pub fn run_for(&self, share: Duration) -> Result<bool> {
+        let started = Instant::now();
+        let mut worked = false;
+        while self.run_once()? {
+            worked = true;
+            if started.elapsed() >= share {
+                break;
+            }
+        }
+        Ok(worked)
+    }
     pub fn run_once(&self) -> Result<bool> {
         let (tally, started) = (Tally::default(), Instant::now());
         let result = self.step(&tally);
@@ -1206,6 +1219,28 @@ mod tests {
         }
         panic!("indexer did not go idle");
     }
+    #[test]
+    fn one_turn_indexes_the_waiting_messages_behind_memories_and_ends_with_its_share() {
+        let messages = |store: &Store| -> i64 {
+            store.read(|tx| Ok(tx.sql().query_row(
+                "SELECT count(*) FROM vector_items v JOIN episode_chunks c ON c.id=v.target", [], |r| r.get(0),
+            )?)).unwrap()
+        };
+        let (_dir, store, indexer) = timed();
+        let waiting = |store: &Store| store.read(|tx| waiting_messages(tx.sql())).unwrap();
+        assert_eq!(waiting(&store)["waiting"], 3);
+        assert!(waiting(&store)["oldest_seconds"].as_i64().is_some_and(|age| (0..60).contains(&age)));
+        // No time left still does one unit, and no more: the memory comes before messages.
+        assert!(indexer.run_for(Duration::ZERO).unwrap());
+        assert_eq!(messages(&store), 0);
+        // One turn of the background thread, whatever job it runs next.
+        assert!(indexer.run_for(Duration::from_secs(60)).unwrap());
+        assert_eq!(messages(&store), 2);
+        // The third one cannot be encoded: a failure, counted as such, and not a wait.
+        assert_eq!(waiting(&store)["waiting"], 0);
+        assert!(waiting(&store)["oldest_seconds"].is_null());
+        assert!(!indexer.run_for(Duration::from_secs(60)).unwrap());
+    }
     fn only_line(lines: &Mutex<Vec<String>>) -> (String, Value) {
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1557,6 +1592,26 @@ pub fn status(
         .ok_or(Error::Unavailable("Index counts are unavailable"))?;
     records::merge(&mut result, live_fields(error, hot_ready, cold_ready));
     Ok(result)
+}
+/// Newest records looked at for messages that wait for their vector.
+const RECENT: i64 = 100_000;
+/// Messages among the newest records that cannot be found by meaning yet, and since when the
+/// oldest of them waits. The count of the whole store above takes minutes on a large one and
+/// is hours old when it is read, so it did not show that new messages got no vectors.
+pub fn waiting_messages(db: &Connection) -> Result<Value> {
+    let sql = concat!(
+        "SELECT count(*) AS waiting,CAST(round((julianday('now')-min(julianday(e.captured_at)))*86400) AS INTEGER) AS \
+        oldest_seconds,?1 AS among_newest_records FROM episodes e \
+        WHERE e.seq>(SELECT coalesce(max(seq),0) FROM episodes)-?1 AND EXISTS(SELECT 1 FROM episodes m \
+        INDEXED BY episodes_status_indexable_v2 WHERE m.id=e.id AND ",
+        message!("m"),
+        ") AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) \
+        AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN vector_items i ON i.target=x.id AND i.kind='episode' \
+        AND i.version=1 JOIN vector_blobs b INDEXED BY vector_blobs_status_current_v1 ON b.seq=i.seq \
+        AND b.current=1 WHERE x.episode_id=e.id) AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN \
+        index_failures f ON f.target=x.id AND f.version=1 AND f.resolved=0 WHERE x.episode_id=e.id)"
+    );
+    records::one(db, sql, [RECENT])?.ok_or(Error::Unavailable("Index counts are unavailable"))
 }
 /// Live worker/search readiness, independent of the unit counts.
 pub fn live_fields(error: bool, hot_ready: bool, cold_ready: bool) -> Value {

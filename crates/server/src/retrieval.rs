@@ -1026,10 +1026,10 @@ impl Retrieval {
         }
         // Messages themselves keep some of the last places. A name only half known here ("Pi"
         // for "Pi Roam") is no answer, so messages holding the whole name come before it.
-        let said = if need_archive && !archive { Vec::new() } else { Self::messages(&inputs, near.take())? };
+        let (said, whole) =
+            if need_archive && !archive { (Vec::new(), 0) } else { Self::messages(&inputs, near.take())? };
         clock = timings.lap(Stage::Messages, clock);
         timings.count(Count::Messages, said.len());
-        let whole = said.iter().filter(|(_, whole)| *whole).count();
         let asked = unicode::name_tokens(&request.query);
         let known = |row: &&Value| {
             if row["tier"] == "raw" {
@@ -1038,7 +1038,7 @@ impl Retrieval {
             let words = unicode::name_tokens(row["text"].as_str().unwrap_or(""));
             asked.iter().all(|word| words.contains(word))
         };
-        let lead = if whole > 0 && asked.len() <= NAME_WORDS && !named.iter().chain(matches.values()).any(|row| known(&row)) {
+        let lead = if whole > 0 && !named.iter().chain(matches.values()).any(|row| known(&row)) {
             whole.min(limit.div_ceil(2))
         } else {
             0
@@ -1131,7 +1131,7 @@ impl Retrieval {
         if !said.is_empty() {
             output.truncate(limit);
             let mut messages = Emitter::new(Vec::new());
-            let rows = Self::finish_rows(&full, said.into_iter().map(|(row, _)| row))?;
+            let rows = Self::finish_rows(&full, said)?;
             Self::emit_rows(&full, &mut messages, rows, &and_targets, &or_only)?;
             let mut messages = messages.output;
             // Passages the archive search placed among the memories come after these.
@@ -1147,7 +1147,9 @@ impl Retrieval {
             output.splice(0..0, messages);
             output.extend(rest);
             for row in older {
-                if output.iter().all(|old| old["episode_id"] != row["episode_id"]) {
+                if !messages::just_asked(&request.query, &row)
+                    && output.iter().all(|old| old["episode_id"] != row["episode_id"])
+                {
                     output.push(row);
                 }
             }
@@ -2559,6 +2561,8 @@ impl Recall for Retrieval {
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
+        // Indexing and attachments start nothing new until this answer is out.
+        let _live = self.model.live();
         if let Some(rows) = Self::early_names(&self.store, request, deadline, timings)? {
             return Ok(rows);
         }

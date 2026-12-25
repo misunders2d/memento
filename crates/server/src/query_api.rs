@@ -188,6 +188,9 @@ fn indexing(state: &AppState) -> Value {
     let counted = latest.as_object_mut().unwrap().remove("indexing");
     let mut value = counted.unwrap_or(latest);
     value["scope"] = json!("global");
+    if let Some(waiting) = state.status_counts.latest(&Of::Messages).get("messages") {
+        value["waiting_messages"] = waiting.clone();
+    }
     let live = crate::indexing::live_fields(failed, ready(Tier::Hot), ready(Tier::Cold));
     crate::records::merge(&mut value, live);
     value
@@ -206,6 +209,7 @@ pub async fn status(
     let counts = state.status_counts.get(&state.store, &of, until).await?;
     if state.recall.is_some() {
         // Its failure keeps the latest count, which `indexing` shows with its age.
+        let _ = state.status_counts.get(&state.store, &Of::Messages, until).await;
         let _ = state.status_counts.get(&state.store, &Of::Index, until).await;
     }
     Ok(protect(

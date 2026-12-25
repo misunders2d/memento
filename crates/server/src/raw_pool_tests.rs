@@ -213,8 +213,7 @@ fn relevance_first_raw_lexical_passages_are_validated_and_positive_history_stays
         assert!((number(&rows[0],"score",0.)-(TEXT_FLOOR+0.25)).abs()<1e-12);
         if effort=="normal" {assert_eq!(rows[0]["historical"],true);}
         let calls=calls.borrow();
-        // The messages search asks again; a real request answers that from its memo.
-        assert_eq!(calls.len(),2);
+        assert_eq!(calls.len(),1);
         assert_eq!(calls[0].len(),2);
         assert!(calls[0].iter().any(|text|text.contains("unrelated distraction")&&!text.contains("omega")));
         assert!(calls[0].iter().any(|text|text.contains("exact supporting recollection")));
@@ -447,7 +446,7 @@ fn messages_use_only_the_last_places_of_a_result_full_of_memories() {
         say(&f, &format!("copy{i}"), "chat", "native_record", "when the orchard gate opens");
         say(&f, &format!("echo{i}"), "chat", "assistant", &format!("orchard gate, note {i}"));
     }
-    let rows = ask(&f, "when does the orchard gate open for visitors", "normal", 10);
+    let rows = ask(&f, "remind me when the orchard gate opens", "normal", 10);
     let raw: Vec<usize> = (0..rows.len()).filter(|i| rows[*i]["tier"] == "raw").collect();
     assert_eq!(rows.iter().take(7).map(key).collect::<Vec<_>>(), nodes[..7].iter().collect::<Vec<_>>());
     assert!(!raw.is_empty() && raw.iter().all(|i| *i >= 7), "{raw:?}");
@@ -469,5 +468,5 @@ fn a_quoted_message_is_found_behind_newer_ones_with_the_same_common_words() {
     let asked = say(&f, "asked", "this chat", "user", "Save them to the project's working folder");
     let rows = ask(&f, "save them to the project's working folder", "normal", 10);
     assert_eq!(rows[0]["episode_id"], message);
-    assert!(rows.iter().all(|row| row["episode_id"] != asked));
+    assert!(rows.iter().all(|row| row["episode_id"] != asked), "{asked} {rows:?}");
 }

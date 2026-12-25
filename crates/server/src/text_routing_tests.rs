@@ -389,7 +389,9 @@ fn semantic_text_rejection_precedes_raw_fallback_without_changing_literal_or_sco
         })
         .unwrap()
         .0;
-    assert!(rows.is_empty());
+    // What the scorer rejects is no answer. The messages nearest to the question are shown as
+    // what was said, by nearness alone.
+    assert!(rows.iter().all(|row| row["tier"] == "raw" && row["match"] == "semantic"), "{rows:?}");
 }
 
 #[test]

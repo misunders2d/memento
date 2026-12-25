@@ -24,6 +24,7 @@ fn short_queries_keep_their_vectors_while_the_long_session_is_busy() {
             foreground: Lane::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
             short_queries: None,
             background: Mutex::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
+            live: Live::default(),
         }),
     };
     let question = "Who maintains the kiln schedule?";
