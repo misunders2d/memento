@@ -581,7 +581,7 @@ impl Retrieval {
         request: &RecallRequest,
         query: &str,
         vector: &[f32; 768],
-        keywords: Option<KeywordRows>,
+        ahead: Ahead<'_>,
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
@@ -598,7 +598,7 @@ impl Retrieval {
                 run()
             }
         };
-        Self::passes_with(&self.projection, request, vector, keywords, deadline, &score, timings)
+        Self::passes_with(&self.projection, request, vector, ahead, deadline, &score, timings)
     }
     #[cfg(test)]
     fn passes(
@@ -609,19 +609,17 @@ impl Retrieval {
         scorer: &TextScore<'_>,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
-        Self::passes_with(projection, request, vector, None, deadline, scorer, timings)
+        Self::passes_with(projection, request, vector, Ahead::default(), deadline, scorer, timings)
     }
     fn passes_with(
         projection: &Arc<Projection>,
         request: &RecallRequest,
         vector: &[f32; 768],
-        keywords: Option<KeywordRows>,
+        ahead: Ahead<'_>,
         deadline: Instant,
         scorer: &TextScore<'_>,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
-        // Read ahead for the first cut only; an archive cut reads its own.
-        let keywords = std::cell::Cell::new(keywords);
         // Every scorer call on either cut and the passages sent with it. A call past its
         // deadline (expired already, or while waiting for the scorer) returns before
         // inference but is still counted.
@@ -697,7 +695,7 @@ impl Retrieval {
                         },
                         request,
                         vector,
-                        keywords.take(),
+                        &ahead,
                         archive,
                         deadline,
                         Some(&score),
@@ -861,7 +859,7 @@ impl Retrieval {
             },
             request,
             vector,
-            None,
+            &Ahead::default(),
             archive,
             deadline,
             score,
@@ -887,7 +885,7 @@ impl Retrieval {
         archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         request: &RecallRequest,
         vector: &[f32; 768],
-        keywords: Option<KeywordRows>,
+        ahead: &Ahead<'_>,
         archive: bool,
         deadline: Instant,
         score: Option<&TextScore<'_>>,
@@ -953,7 +951,7 @@ impl Retrieval {
         let lexical = Self::lexical_discovery(
             &inputs,
             allowed,
-            keywords,
+            ahead.keywords.take(),
             &curated_map,
             &mut matches,
             &mut keyword_targets,
@@ -1056,7 +1054,7 @@ impl Retrieval {
         // Messages themselves keep some of the last places. A name only half known here ("Pi"
         // for "Pi Roam") is no answer, so messages holding the whole name come before it.
         let (said, whole) =
-            if need_archive && !archive { (Vec::new(), 0) } else { Self::messages(&inputs, near.take())? };
+            if need_archive && !archive { (Vec::new(), 0) } else { Self::messages(&inputs, near.take(), ahead.said())? };
         clock = timings.lap(Stage::Messages, clock);
         timings.count(Count::Messages, said.len());
         let asked = unicode::name_tokens(&request.query);
@@ -2639,31 +2637,32 @@ impl Recall for Retrieval {
         };
         let short = long_prompt::shorten(&self.store, request, &tokens, deadline)?;
         let request = short.as_ref().unwrap_or(request);
-        let ahead = request.automatic
-            && request.since.is_none()
-            && request.source.is_none()
-            && Period::of(request)?.is_none();
-        let (encoded, keywords) = std::thread::scope(|scope| {
-            let keywords = ahead
-                .then(|| {
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, || KeywordRows::ahead(&self.store, request, deadline))
-                        .ok()
-                })
+        let period = Period::of(request)?.is_some();
+        let keywords = request.automatic && request.since.is_none() && request.source.is_none() && !period;
+        let words = Self::asks_messages(request, period);
+        // Neither search needs the query's vector, so both run while it is encoded. The one for
+        // words in messages goes on beside the work on memories.
+        std::thread::scope(|scope| {
+            let spawn = std::thread::Builder::new;
+            let said = words
+                .then(|| spawn().spawn_scoped(scope, || messages::Said::ahead(&self.store, request, deadline)).ok())
+                .flatten();
+            let keywords = keywords
+                .then(|| spawn().spawn_scoped(scope, || KeywordRows::ahead(&self.store, request, deadline)).ok())
                 .flatten();
             let at = Instant::now();
             let encoded = self.encode(request, deadline, timings);
             let at = timings.lap(Stage::Embedding, at);
             let keywords = keywords.and_then(|search| search.join().ok().flatten());
             timings.lap(Stage::Lexical, at);
-            (encoded, keywords)
-        });
-        if let Some(rows) = &keywords {
-            timings.add(Stage::KeywordSql, rows.took);
-        }
-        let (vector, query) = encoded?;
-        check(deadline)?;
-        self.recall_vector(request, &query, &vector, keywords, deadline, timings)
+            if let Some(rows) = &keywords {
+                timings.add(Stage::KeywordSql, rows.took);
+            }
+            let (vector, query) = encoded?;
+            check(deadline)?;
+            let ahead = Ahead { keywords: keywords.into(), said: said.into() };
+            self.recall_vector(request, &query, &vector, ahead, deadline, timings)
+        })
     }
     fn ready(&self) -> bool {
         self.projection.ready(Tier::Hot)
@@ -3170,6 +3169,20 @@ thread_local! {
 }
 fn take_keyword_sql() -> Duration {
     KEYWORD_SQL.with(|t| t.replace(Duration::ZERO))
+}
+/// What was started beside the query encoding and is taken by the cut that needs it.
+#[derive(Default)]
+struct Ahead<'a> {
+    /// For the first cut only; an archive cut reads its own.
+    keywords: std::cell::Cell<Option<KeywordRows>>,
+    /// For the cut whose messages are delivered.
+    said: std::cell::Cell<Option<std::thread::ScopedJoinHandle<'a, messages::Said>>>,
+}
+impl Ahead<'_> {
+    /// Waits for the word search; `None` leaves it to the cut.
+    fn said(&self) -> Option<messages::Said> {
+        self.said.take().and_then(|search| search.join().ok())
+    }
 }
 /// The keyword search of one request, read inside its cut or ahead of it.
 struct KeywordRows {

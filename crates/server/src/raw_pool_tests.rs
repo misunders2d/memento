@@ -582,3 +582,43 @@ fn an_original_statement_wins_over_what_repeats_it_later_in_its_chat() {
     searchable(&f);
     assert_eq!(ask(&f, "Pi Roam", "normal", 10)[0]["episode_id"], alone);
 }
+
+#[test]
+fn words_searched_beside_the_recall_name_messages_that_the_cut_checks_again() {
+    let f = Fixture::new();
+    let kept = say(&f, "kept", "one chat", "user", "the walnut shelf goes in the hallway");
+    let dropped = say(&f, "dropped", "other chat", "user", "walnut shelf again: hallway or kitchen?");
+    searchable(&f);
+    let request = RecallRequest { query: "walnut shelf hallway".into(), limit: 10, ..Default::default() };
+    let mut vector = [0.; 768];
+    vector[0] = 1.;
+    let score = |docs: &[&str], _: Instant| Ok(vec![-2.; docs.len()]);
+    let run = |search: Duration, between: &dyn Fn()| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let timings = RecallTimings::default();
+        let rows = std::thread::scope(|scope| {
+            let said = scope.spawn(|| messages::Said::ahead(&f.store, &request, Instant::now() + search));
+            while !said.is_finished() {
+                std::thread::yield_now();
+            }
+            between();
+            let ahead = Ahead { said: Some(said).into(), ..Default::default() };
+            Retrieval::passes_with(&f.projection, &request, &vector, ahead, deadline, &score, &timings).unwrap()
+        });
+        let ids: HashSet<String> = rows.iter().map(|row| row["episode_id"].as_str().unwrap().to_owned()).collect();
+        (ids, timings.status())
+    };
+    let both = HashSet::from([kept.clone(), dropped.clone()]);
+    assert_eq!(run(Duration::from_secs(5), &|| ()), (both, "complete"));
+    // A search without time to end says so.
+    assert_eq!(run(Duration::ZERO, &|| ()).1, "archive_incomplete");
+    // Forgotten after the search saw it.
+    let forget = || {
+        f.store.write(|tx| {
+            tx.sql().execute("INSERT INTO forgotten_sources VALUES('native:synthetic:pi','dropped',?,'fixture')", [&dropped])?;
+            tx.touch_source("native:synthetic:pi", "dropped")?;
+            Ok(())
+        }).unwrap();
+    };
+    assert_eq!(run(Duration::from_secs(5), &forget), (HashSet::from([kept]), "complete"));
+}

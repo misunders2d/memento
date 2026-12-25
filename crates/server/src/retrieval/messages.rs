@@ -13,8 +13,11 @@ pub(super) const GLANCE: Duration = Duration::from_secs(3);
 pub(super) const ARCHIVE_WAIT: Duration = Duration::from_millis(6500);
 /// Its share while other such questions are under way.
 pub(super) const ARCHIVE_SHARE: Duration = Duration::from_millis(2500);
-/// The longest search for messages holding every word.
-const WORDS: Duration = Duration::from_millis(1000);
+/// The longest search for messages holding every word. It runs beside everything else from the
+/// start of the recall, so it is seldom waited for.
+const WORDS: Duration = Duration::from_secs(3);
+/// The same inside a cut, where everything else waits for it.
+const WORDS_INSIDE: Duration = Duration::from_secs(1);
 /// Newest messages holding every word that are looked at.
 const READ: usize = 1000;
 /// Passages of one chat this close are about the same thing: the first one said it.
@@ -83,8 +86,33 @@ pub(super) fn just_asked(tx: &ReadTxn<'_>, query: &str, row: &Value) -> Result<b
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
         .is_some_and(|at| Utc::now().signed_duration_since(at) < chrono::Duration::minutes(15));
     let Some(episode) = row["episode_id"].as_str().filter(|_| recent) else { return Ok(false) };
-    let words = |text: &str| positions(text).into_iter().map(|(_, word)| word).collect::<Vec<_>>();
     Ok(tx.original_text(episode)?.is_some_and(|text| words(&text) == words(query)))
+}
+/// Messages holding every word of a question: which, where in the text, and whether nobody
+/// said it.
+#[derive(Default)]
+pub(super) struct Said {
+    found: Vec<(String, usize, bool)>,
+    /// Whether the search reached its end.
+    whole: bool,
+}
+impl Said {
+    /// Searches in its own snapshot, beside the rest of the recall. The rows only name messages:
+    /// the cut reads each one's state live, so one forgotten in between is dropped there.
+    pub(super) fn ahead(store: &Store, request: &RecallRequest, deadline: Instant) -> Self {
+        let mut said = Self::default();
+        let until = deadline.min(Instant::now() + WORDS);
+        let query = words(&request.query);
+        let searched = store.read_until(until, |tx| {
+            Retrieval::messages_with_words(tx.sql(), &query, until, request.limit, &mut said.found)
+        });
+        // A search that ran out of time between two rows ends without an error.
+        said.whole = searched.is_ok() && Instant::now() < until;
+        said
+    }
+}
+fn words(text: &str) -> Vec<String> {
+    positions(text).into_iter().map(|(_, word)| word).collect()
 }
 impl Retrieval {
     /// Whether this recall also looks at the messages: an explicit question of two or more
@@ -96,22 +124,37 @@ impl Retrieval {
     /// Messages answering the query, at most one per conversation, and how many of the first
     /// ones hold a whole short name. Nearest and exact ones take turns otherwise: either
     /// search alone can miss, the nearest ones a message that waits for its vector.
-    pub(super) fn messages(inputs: &PassInputs<'_, '_, '_>, near: Vec<SearchHit>) -> Result<(Vec<Value>, usize)> {
+    pub(super) fn messages(
+        inputs: &PassInputs<'_, '_, '_>,
+        near: Vec<SearchHit>,
+        ahead: Option<Said>,
+    ) -> Result<(Vec<Value>, usize)> {
         let PassInputs { tx, db, request, limit, deadline, timings, .. } = *inputs;
         if !Self::asks_messages(request, inputs.period.is_some()) {
             return Ok((Vec::new(), 0));
         }
-        let query: Vec<String> = positions(&request.query).into_iter().map(|(_, word)| word).collect();
-        let now = Instant::now();
-        let soft = now + (deadline.saturating_duration_since(now) / 3).min(WORDS);
-        let mut said = Vec::new();
-        match bounded(db, soft, deadline, || Self::messages_with_words(inputs, &query, soft, limit, &mut said)) {
-            Err(error) if soft_bound(&error) && Instant::now() < deadline => timings.archive_incomplete("deadline"),
-            searched => searched?,
+        let said = match ahead {
+            Some(said) => said,
+            None => {
+                let now = Instant::now();
+                let soft = now + (deadline.saturating_duration_since(now) / 3).min(WORDS_INSIDE);
+                let (query, mut found) = (words(&request.query), Vec::new());
+                let searched =
+                    bounded(db, soft, deadline, || Self::messages_with_words(db, &query, soft, limit, &mut found));
+                let whole = searched.is_ok() && Instant::now() < soft;
+                match searched {
+                    Err(error) if soft_bound(&error) && Instant::now() < deadline => {}
+                    searched => searched?,
+                }
+                Said { found, whole }
+            }
+        };
+        if !said.whole {
+            timings.archive_incomplete("deadline");
         }
         let mut exact = Vec::new();
         let mut exact_aside = HashSet::new();
-        for (id, at, aside) in said {
+        for (id, at, aside) in said.found {
             let Some(historical) = Self::raw_fallback_state(tx, &id)? else { continue };
             if let Some(mut row) = records::passage_at(tx, &id, at, historical)? {
                 records::merge(&mut row, json!({"score":TEXT_FLOOR+0.25,"cosine":null,"match":"keyword"}));
@@ -190,13 +233,12 @@ impl Retrieval {
     /// message that said it first: a long chat repeats it in replies, thinking and summaries. Tool calls
     /// are no messages.
     fn messages_with_words(
-        inputs: &PassInputs<'_, '_, '_>,
+        db: &rusqlite::Connection,
         query: &[String],
         until: Instant,
         limit: usize,
         found: &mut Vec<(String, usize, bool)>,
     ) -> Result<()> {
-        let db = inputs.db;
         let asked: HashSet<&str> = query.iter().map(String::as_str).collect();
         let width = query.len() * 2 + SLACK;
         // The index checks that the words stand together. Reading the text of every message

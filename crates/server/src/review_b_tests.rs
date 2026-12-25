@@ -228,7 +228,7 @@ fn keywords_read_ahead_match_the_cut_and_never_deliver_a_row_changed_since() {
     let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
     let run = |request: &RecallRequest, keywords: Option<KeywordRows>| {
         let timings = RecallTimings::default();
-        let mut rows = Retrieval::passes_with(&f.projection, request, &fp_vector(), keywords, Instant::now() + 5 * SECOND, &score, &timings).unwrap();
+        let mut rows = Retrieval::passes_with(&f.projection, request, &fp_vector(), Ahead { keywords: keywords.into(), ..Default::default() }, Instant::now() + 5 * SECOND, &score, &timings).unwrap();
         // Follows the clock, not the search.
         rows.iter_mut().for_each(|row| row["decay"] = Value::Null);
         rows
