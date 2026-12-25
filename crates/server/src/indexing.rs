@@ -1,6 +1,6 @@
 //! Bounded background text indexing. Model and ANN hint work never hold the writer.
 use crate::{index_cleanup::Cleanup, records, state_file};
-use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE};
+use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE, unsaid::Unsaid};
 use memento_core::{CharSpan, Error, F32Blob, Result, Store, Tier, VectorKind, VectorWrite, raw};
 use memento_domain::{self as domain, jobs::timestamp};
 use memento_embedding::EmbeddingModel;
@@ -259,7 +259,10 @@ impl Encoder {
                 .map(|chunk| (chunk.start, chunk.end))
                 .collect()),
             #[cfg(test)]
-            Self::Fixed(_) => Ok(vec![(0, text.chars().count())]),
+            Self::Fixed(_) => {
+                let all = text.chars().count();
+                Ok((0..all.max(1)).step_by(200).map(|at| (at, all.min(at + 200))).collect())
+            }
         }
     }
     fn encode(&self, text: &str) -> Result<[f32; 768]> {
@@ -374,9 +377,14 @@ impl Indexer {
     fn prepare(&self, id: &str, tally: &Tally) -> Result<()> {
         // Full original hydration and tokenization happen outside the writer transaction.
         let mut at = Instant::now();
-        let text = self.store.read(|tx| tx.original_text(id));
+        let source = self.store.read(|tx| {
+            let kind: String = tx.sql().query_row("SELECT kind FROM episodes WHERE id=?", [id], |r| r.get(0))?;
+            Ok((kind, tx.original_text(id)?))
+        });
         tally.lap(Stage::PrepareHydrate, &mut at);
-        let text = text?.ok_or(Error::Unavailable("Index source is unavailable"))?;
+        let (kind, text) = source?;
+        let text = text.ok_or(Error::Unavailable("Index source is unavailable"))?;
+        let unsaid = Unsaid::new(&kind, &text);
         let mut spans = Vec::new();
         for (left, right) in domain::source_text_ranges(&text) {
             let part = CharSpan {
@@ -385,9 +393,13 @@ impl Indexer {
             }
             .slice(&text)?;
             for (start, end) in self.model.chunks(&part)? {
-                spans.push((left + start, left + end));
+                let piece = CharSpan { start, end }.slice(&part)?;
+                if !unsaid.is(&piece, left + start) {
+                    spans.push((left + start, left + end));
+                }
             }
         }
+        // A blank piece marks a message as done when it says nothing.
         if spans.is_empty() {
             spans.push((0, 0));
         }
@@ -1563,6 +1575,39 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "{status}");
+    }
+    #[test]
+    fn a_signature_gets_no_vectors_and_the_thought_beside_it_does() {
+        let (_dir, store, indexer) = timed();
+        let code = |seed: u32| (0..6000u32).map(|n| char::from(b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnop"[(n * n + n * seed) as usize % 39])).collect::<String>();
+        let capture = |event: &str, thought: &str, code: &str| {
+            let text = json!([{"type":"thinking","thinking":thought,"signature":code}]).to_string();
+            store.capture(serde_json::from_value(json!({
+                "source":"native:synthetic:claude","event_id":event,"conversation_id":"thinking","kind":"assistant","text":text,"metadata":{}
+            })).unwrap()).unwrap().id
+        };
+        let empty = capture("empty", "", &code(3));
+        let thought = capture("thought", "The boiler needs a new valve before winter.", &code(5));
+        drain(&indexer);
+        let chunks = |id: &str| store.read(|tx| records::rows(tx.sql(), "SELECT x.start,x.end,b.seq FROM episode_chunks x JOIN vector_items i ON \
+            i.target=x.id JOIN vector_blobs b ON b.seq=i.seq WHERE x.episode_id=? ORDER BY x.start", [id])).unwrap();
+        // Not one for every piece of the signature.
+        for id in [&empty, &thought] {
+            let rows = chunks(id);
+            assert!((1..=2).contains(&rows.len()), "{rows:?}");
+        }
+        let text = store.read(|tx| tx.original_text(&thought)).unwrap().unwrap();
+        let first = &chunks(&thought)[0];
+        let kept = CharSpan { start: first["start"].as_u64().unwrap() as usize, end: first["end"].as_u64().unwrap() as usize }.slice(&text).unwrap();
+        assert!(kept.contains("new valve before winter"), "{kept}");
+        // The blank piece of the message without a thought is in no index.
+        indexer.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+        let mut vector = [0f32; 768];
+        vector[0] = 1.;
+        let (hits, searched) = indexer.projection.search_archive(&vector, 50, Pool::RawFallback, Instant::now() + Duration::from_secs(5)).finish();
+        searched.unwrap();
+        let of = |id: &str| chunks(id).iter().filter(|row| hits.iter().any(|hit| row["seq"] == hit.seq)).count();
+        assert_eq!((of(&empty), of(&thought) > 0), (0, true));
     }
     #[test]
     fn prepared_counts_only_chunks_this_call_inserted() {
