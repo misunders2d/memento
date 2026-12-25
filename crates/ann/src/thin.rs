@@ -255,7 +255,7 @@ mod tests {
             let mut vector = [0.; 768];
             vector[0] = 1.;
             let (hits, searched) =
-                index.search_archive(&vector, 10, Pool::RawFallback, Instant::now() + Duration::from_secs(5)).finish();
+                index.search_archive(&vector, 10, Pool::RawFallback, Instant::now() + Duration::from_secs(5), Duration::from_secs(5)).finish();
             searched.unwrap();
             hits.into_iter().map(|hit| hit.seq).collect::<BTreeSet<_>>()
         };
