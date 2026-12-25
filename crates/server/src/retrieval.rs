@@ -80,8 +80,8 @@ struct FilePart {
     memory: String,
     modality: String,
     sha256: String,
-    /// Taken from a chat; nobody described it.
-    captured: bool,
+    /// A picture from a chat, as `captured_image` sees it in the row.
+    captured_image: bool,
 }
 /// What a hit tells about its memory before the memory is read.
 struct Hint {
@@ -116,11 +116,11 @@ impl<'a> Hydrations<'a> {
         let part = tx
             .sql()
             .prepare_cached(
-                "SELECT s.node_id,s.modality,f.sha256,EXISTS(SELECT 1 FROM captured_media c WHERE \
-                c.node_id=s.node_id) FROM segments s JOIN media_files f ON f.node_id=s.node_id WHERE s.id=?",
+                "SELECT s.node_id,s.modality,f.sha256,s.modality='image' AND s.page IS NULL AND trim(s.text)='' AND \
+                EXISTS(SELECT 1 FROM captured_media c WHERE c.node_id=s.node_id) FROM segments s JOIN media_files f ON f.node_id=s.node_id WHERE s.id=?",
             )?
             .query_row([segment], |r| {
-                Ok(FilePart { memory: r.get(0)?, modality: r.get(1)?, sha256: r.get(2)?, captured: r.get(3)? })
+                Ok(FilePart { memory: r.get(0)?, modality: r.get(1)?, sha256: r.get(2)?, captured_image: r.get(3)? })
             })
             .optional()?;
         self.parts.borrow_mut().insert(segment.to_owned(), part.clone());
@@ -135,7 +135,7 @@ impl<'a> Hydrations<'a> {
             }
             "segment" if hit.memory_type.as_deref() == Some("media") => {
                 // A picture from a chat has no words: nobody who did not ask needs its file name.
-                let shown = |part: &FilePart| !(automatic && part.captured && part.modality == "image");
+                let shown = |part: &FilePart| !(automatic && part.captured_image);
                 self.part(tx, &hit.target)?.filter(shown).map(|part| Hint {
                     id: part.memory,
                     floor: file_floor(Some(&part.modality)),
@@ -167,9 +167,14 @@ fn number(v: &Value, key: &str, default: f64) -> f64 {
 fn key(v: &Value) -> &str {
     v["id"].as_str().unwrap_or("")
 }
-/// A picture taken from a chat, which nobody described.
+/// A picture taken from a chat, which nobody described. The page of a document is none, even when
+/// it was read as a picture.
 fn captured_image(row: &Value) -> bool {
-    row["type"] == "media" && row["tier"] == "reference" && row["modality"] == "image"
+    row["type"] == "media"
+        && row["tier"] == "reference"
+        && row["modality"] == "image"
+        && row["page"].is_null()
+        && row["match_text"].as_str().is_none_or(|words| words.trim().is_empty())
 }
 fn text_floor(automatic: bool) -> f64 {
     if automatic { AUTO_FLOOR } else { TEXT_FLOOR }

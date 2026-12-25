@@ -1,5 +1,8 @@
 // Rows that say nothing: pictures from chats, which nobody described, and the same words twice.
 fn chat_picture(f: &Fixture, n: i64, cosine: f32) -> String {
+    chat_image(f, n, cosine, "image", "", None)
+}
+fn chat_image(f: &Fixture, n: i64, cosine: f32, kind: &str, words: &str, page: Option<i64>) -> String {
     let (id, sha) = (format!("picture-{n}"), format!("{n:064}"));
     let segment = format!("{id}-segment");
     let source = f.store.capture(serde_json::from_value(json!({
@@ -12,9 +15,9 @@ fn chat_picture(f: &Fixture, n: i64, cosine: f32) -> String {
         let db = tx.sql();
         db.execute("INSERT INTO node_versions(id,version,commit_id,type,text,state,pinned,scope) \
             VALUES(?,1,?,'media',?,'active',0,'[\"personal\"]')", params![id, commit, format!("{sha}.png")])?;
-        db.execute("INSERT INTO media_files VALUES(?,?,'synthetic.png','image',?)", params![id, sha, commit])?;
-        db.execute("INSERT INTO segments(id,node_id,modality,text,artifact_sha256) VALUES(?,?,'image','',?)", params![segment, id, sha])?;
-        db.execute("INSERT INTO captured_media VALUES(?,'image','synthetic.png','indexed',NULL,?,NULL)", params![sha, id])?;
+        db.execute("INSERT INTO media_files VALUES(?,?,'synthetic.png',?,?)", params![id, sha, kind, commit])?;
+        db.execute("INSERT INTO segments(id,node_id,modality,text,artifact_sha256,page) VALUES(?,?,'image',?,?,?)", params![segment, id, words, sha, page])?;
+        db.execute("INSERT INTO captured_media VALUES(?,?,'synthetic.png','indexed',NULL,?,NULL)", params![sha, kind, id])?;
         db.execute("INSERT INTO captured_media_refs VALUES(?,?,0,3,'See')", params![sha, source.id])?;
         Ok(json!({"id":id}))
     }).unwrap();
@@ -52,4 +55,17 @@ fn an_explicit_answer_says_the_same_words_once() {
     let found = ids(&rows);
     assert!([&first, &other_kind, &other_scope, &next].iter().all(|id| found.contains(id)), "{rows:?}");
     assert_eq!(row(&rows, &first)["duplicate_ids"], json!([again]));
+}
+
+#[test]
+fn a_document_page_read_as_a_picture_is_no_undescribed_picture() {
+    // Few words, so the page was read as a picture; a scan has none, and words can stand alone.
+    let pages = [("Quartz invoice", Some(1)), ("", Some(2)), ("Quartz label", None)];
+    for (n, (words, page)) in (0..).zip(pages) {
+        let mut f = Fixture::new();
+        let document = chat_image(&f, 10 + n, 0.95, "document", words, page);
+        f.add("Quartz fact", "knowledge", "2026-10-20T00:00:00Z", 0.5, 0.9, "personal");
+        assert_eq!(ids(&f.recall("quartz", 6, false, None))[0], document, "{words} {page:?}");
+        assert!(ids(&f.recall("quartz", 6, true, None)).contains(&document), "{words} {page:?}");
+    }
 }
