@@ -170,7 +170,7 @@ impl Queue {
             && self.extractions.fetch_add(1, Ordering::Relaxed) % LONGEST_WAIT_EVERY
                 != LONGEST_WAIT_EVERY - 1;
         let order = if latest {
-            "attempts>0,(SELECT coalesce(e.occurred_at,e.captured_at) FROM episodes e WHERE \
+            "attempts>0,(SELECT julianday(coalesce(e.occurred_at,e.captured_at)) FROM episodes e WHERE \
                 e.id=json_extract(jobs.payload,'$.windows[#-1].episode_id')) DESC,"
         } else {
             ""

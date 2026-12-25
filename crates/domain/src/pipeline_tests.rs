@@ -4283,10 +4283,12 @@ fn deterministic_preparation_failure_is_held_and_never_blocks_healthy_work() {
 #[test]
 fn the_latest_words_are_read_first_and_the_longest_waiting_job_keeps_its_turn() {
     let f = Fixture::new();
-    // Said on days 9, 1, 8, 2, 7, 3 and piled up in that order.
+    // Said on days 9, 1, 8, 2, 7, 3 and piled up in that order. The one of day 7
+    // carries a clock 14 hours ahead: as text it would come before day 9, as a time it does not.
     for (n, day) in [9, 1, 8, 2, 7, 3].iter().enumerate() {
         let chat = format!("day{day}");
-        f.capture(&format!("said-{n}"), &chat, FACT, "user", "contract", json!({}), &format!("2026-10-0{day}T10:00:00Z"));
+        let said = if *day == 7 { "2026-10-09T11:00:00+14:00".into() } else { format!("2026-10-0{day}T10:00:00Z") };
+        f.capture(&format!("said-{n}"), &chat, FACT, "user", "contract", json!({}), &said);
         assert_eq!(f.claim("contract", &chat, Some(vec!["consolidate".into()]))["work"], json!([]));
     }
     assert_eq!(f.stored::<i64>("SELECT count(*) FROM jobs WHERE kind='extract' AND state='pending'"), 6);
