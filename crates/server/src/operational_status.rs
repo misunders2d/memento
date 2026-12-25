@@ -235,7 +235,8 @@ fn candidate_counts(
         candidate_decisions x WHERE x.candidate_id=c.id) AND {awaiting}) AS ready,EXISTS(SELECT 1 \
         FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT max(x.rowid) FROM \
         candidate_decisions x WHERE x.candidate_id=c.id) AND d.decision='defer' AND \
-        d.next_review_at>?1+3600) AS set_aside,EXISTS(SELECT 1 \
+        d.next_review_at>?1 AND d.next_review_at-(SELECT unixepoch(g.recorded_at) FROM graph_commits g WHERE \
+        g.id=d.commit_id)>7200) AS set_aside,EXISTS(SELECT 1 \
         FROM historical_parked_candidates h WHERE h.candidate_id=c.id AND h.released_at IS NULL) AS \
         parked FROM candidates c WHERE {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM \
         graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND \

@@ -4464,6 +4464,37 @@ fn a_candidate_no_plan_gets_right_is_set_aside_and_its_batch_goes_on() {
 }
 
 #[test]
+fn a_step_that_fails_after_it_wrote_leaves_nothing_and_the_next_one_stays() {
+    let f = Fixture::new();
+    let source = f.capture("old", "thread", OLD_FACT, "user", "contract", json!({}), "2026-10-18T10:00:00Z");
+    let rows = "SELECT (SELECT count(*) FROM node_versions)+(SELECT count(*) FROM graph_evidence)";
+    let commits = f.stored::<i64>("SELECT count(*) FROM graph_commits");
+    let write = |tx: &memento_core::WriteTxn, typ: &str| {
+        crate::TxGraph::remember(tx, "steps", &json!({
+            "type":typ,
+            "text":OLD_FACT,
+            "scope":["professional"],
+            "evidence":[{"episode_id":source,"quote":OLD_FACT}]
+        }), false)
+    };
+    f.graph.store.write(|tx| {
+        let count = || tx.sql().query_row(rows, [], |row| row.get::<_, i64>(0)).unwrap();
+        let before = count();
+        let failed = crate::consolidation::step(tx, || {
+            write(tx, "decision")?;
+            assert!(count() > before, "the step wrote before it failed");
+            Err::<(), _>(memento_core::Error::Validation("a rule found late"))
+        })?;
+        assert_eq!((failed, count()), (Err("a rule found late"), before));
+        crate::consolidation::step(tx, || write(tx, "knowledge"))?.unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='decision'"), 0);
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='knowledge'"), 1);
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM graph_commits"), commits);
+}
+
+#[test]
 fn a_repair_only_batch_gets_one_correction_before_a_failed_repair_is_dropped() {
     let f = Fixture::new();
     let (absorb, survivor, other) = plan_with_existing(&f);

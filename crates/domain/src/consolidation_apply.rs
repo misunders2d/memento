@@ -77,7 +77,7 @@ fn put_off(action: &Value, code: &str) -> Value {
     })
 }
 /// `work` as one step of the open transaction: a broken rule undoes that step alone.
-fn step<T>(tx: &WriteTxn, work: impl FnOnce() -> Result<T>) -> Result<std::result::Result<T, &'static str>> {
+pub(crate) fn step<T>(tx: &WriteTxn, work: impl FnOnce() -> Result<T>) -> Result<std::result::Result<T, &'static str>> {
     // Everything this transaction writes carries one number, which outlives an undone step.
     tx.generation()?;
     tx.sql().execute_batch("SAVEPOINT plan_step")?;
