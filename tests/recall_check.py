@@ -7,9 +7,11 @@ Reads only. Asks short questions, automatic and explicit, then real long prompts
 short questions alone hid that long prompts were slow. The prompts are messages of users and
 agents from the newest records of the given store, opened read-only; none is printed. The
 line "prompts up to record SEQ" names the choice: pass --up-to SEQ to ask the same again.
-An automatic prompt is timed as the client waits: the early request, and the full one only
-when the early answer is not final. GO: at most 5 % of the prompts of each length, or one of
-them, takes over 3 seconds, and every --find is among the first ten. It never asks /status,
+An automatic prompt is timed until its full result: the early request, and the full one when
+the early answer is not final. The client may show an early offer sooner; that is not counted,
+so a slow full search cannot hide behind it. GO: at most 5 % of the prompts of each length, or
+one of them, takes over 3 seconds, every --find is among the first ten, and at most one explicit
+question fails (its time is only shown). It never asks /status,
 which can start a count of the whole store. Takes about two minutes.
 """
 import argparse, json, sqlite3, sys, time, urllib.error, urllib.parse, urllib.request
@@ -19,7 +21,7 @@ QUESTIONS = ['why is it slow today', 'what did we decide about the backup', 'ope
              'which model should review this', 'did the upload finish', 'status of the forecast',
              'how do I restart the agent', 'what changed in the script', 'where are the design notes']
 CLASSES = [(200, 400), (400, 1200), (1200, 2300), (2300, 4001)]
-EACH, NEWEST, LIMIT = 10, 100_000, 3.
+EACH, NEWEST, LIMIT, FAILED = 10, 100_000, 3., 99.
 arguments = argparse.ArgumentParser()
 arguments.add_argument('database')
 arguments.add_argument('--url', default='http://127.0.0.1:8765')
@@ -50,13 +52,13 @@ def automatic(query):
     return time.time() - began
 
 
-def measure(name, queries, run):
+def measure(name, queries, run, limit=LIMIT):
     times = []
     for query in queries:
         try:
             times.append(run(query))
         except OSError as error:
-            times.append(99.)
+            times.append(FAILED)
             print(name, 'failed:', type(error).__name__)
         time.sleep(.3)
     if not times:
@@ -65,7 +67,7 @@ def measure(name, queries, run):
     times.sort()
     slow = sum(took > LIMIT for took in times)
     print(f'{name}: median {times[len(times) // 2]:.2f} s, max {times[-1]:.2f} s, over 3 s {slow} of {len(times)}')
-    return slow <= max(1, len(times) // 20)
+    return sum(took > limit for took in times) <= max(1, len(times) // 20)
 
 
 def prompts():
@@ -88,7 +90,7 @@ for wanted in options.find:
     good &= bool(places)
 long = prompts()
 good &= measure('automatic, short question', QUESTIONS, automatic)
-measure('explicit, short question', QUESTIONS, lambda query: ask(query, limit=10)[1])
+good &= measure('explicit, short question', QUESTIONS, lambda query: ask(query, limit=10)[1], limit=FAILED - 1)
 for (low, high), queries in zip(CLASSES, long):
     good &= measure(f'automatic, {low} to {high - 1} characters', queries, automatic)
 print('messages still on their way:', ask(QUESTIONS[0], limit=1)[0].get('late_messages', 0))
