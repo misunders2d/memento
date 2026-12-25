@@ -112,7 +112,7 @@ fn deep_recall_keeps_its_memories_when_reading_raw_passages_runs_out_of_time() {
 #[test]
 fn a_tool_reply_says_when_the_archive_part_is_missing() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let reply = |p: &ArchivePart| {
+    let reply = |p: &ArchivePart, query: &str, effort: &str| {
         use tower::ServiceExt;
         let mut state = crate::AppState::new(p.f.store.clone()).unwrap();
         state.recall = Some(Arc::new(TimedRecall(p.f.projection.clone())));
@@ -122,7 +122,7 @@ fn a_tool_reply_says_when_the_archive_part_is_missing() {
             .header("accept", "application/json, text/event-stream")
             .body(axum::body::Body::from(
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-                    "name":"recall","arguments":{"query":"quartz","effort":"deep"}}})
+                    "name":"recall","arguments":{"query":query,"effort":effort}}})
                 .to_string(),
             ))
             .unwrap();
@@ -135,11 +135,17 @@ fn a_tool_reply_says_when_the_archive_part_is_missing() {
     let label = "Partial result: the archive of older conversations was not searched in full, so something may be missing.";
     for (built, partial) in [(true, false), (false, true)] {
         let p = ap_fixture(built);
-        let value = reply(&p);
+        let value = reply(&p, "quartz", "deep");
         let text = value["content"][0]["text"].as_str().unwrap();
         assert_eq!(value["isError"], false, "{value}");
         assert!(text.contains(&p.memory) && text.contains(&p.by_words), "{text}");
         assert_eq!(text.lines().last() == Some(label), partial, "{text}");
+        // Without an answering memory an ordinary question needs the archive too, and says how
+        // to search it in full.
+        let ordinary = reply(&p, "zeppelin mooring", "normal");
+        let ordinary = ordinary["content"][0]["text"].as_str().unwrap();
+        let hint = format!("{label} Ask with effort=deep for the full search.");
+        assert_eq!(ordinary.lines().last() == Some(hint.as_str()), partial, "{ordinary}");
         let fields = &value["structuredContent"];
         let shown = [&fields["recall_status"], &fields["recall_failure"]];
         let expected = if partial { [json!("archive_incomplete"), json!("index_unavailable")] } else { [Value::Null, Value::Null] };

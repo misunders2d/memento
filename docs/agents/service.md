@@ -2,7 +2,7 @@
 
 Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is binding.
 
-For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–8) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
+For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–16) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
 
 ## Service (local Linux storage only)
 

@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -32,10 +32,11 @@ const BATCH: usize = 256;
 const FOREGROUND_EVENTS: usize = 512;
 /// Longest a few changes wait for their save (`Projection::due`).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
-/// Efforts of the quick looks before a full archive search. On 80,000-vector segments read
-/// from disk the first waits for under half as many reads as the full search and still found
-/// the ten nearest; every later step reads only what the earlier ones did not.
-const QUICK_EFFORTS: [usize; 2] = [16, 64];
+/// Efforts of the looks before a full archive search. On 80,000-vector segments read from disk
+/// the first waits for under half as many reads as the full search and still found the ten
+/// nearest; every later one reads only what the earlier ones did not. Small steps, because a
+/// look that its caller stops waiting for gives nothing and still keeps the disk busy.
+const QUICK_EFFORTS: [usize; 6] = [16, 24, 32, 48, 64, 96];
 // Disposable profile fence: v4 enables HNSW (m=16, ACORN filtered search) and tier-aware memory placement.
 const PROJECTION_FORMAT: u32 = 4;
 fn unavailable() -> Error {
@@ -69,7 +70,7 @@ fn cold_threads(tier: Tier) -> Option<usize> {
     std::env::var("MEMENTO_COLD_SEARCH_THREADS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| n.clamp(1, 8))
+        .map(|n| n.clamp(1, 16))
 }
 
 // Only override the archive's segment pool. Keep stored vectors, filters,
@@ -296,6 +297,10 @@ pub struct Projection {
     cold: Shard,
     /// Held by the one archive search that runs (`search_archive`).
     archive_search: Mutex<()>,
+    /// First quick looks waiting for `archive_search`; every other step lets them pass.
+    archive_looks: AtomicUsize,
+    /// Archive searches under way or waiting for their turn, without single looks.
+    archive_searches: AtomicUsize,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Pool {
@@ -390,6 +395,19 @@ pub struct SnapshotTiming {
     /// foreground admission (only when the caller allowed it; owner decision OD2).
     pub behind: bool,
 }
+/// One more of something, until this is dropped.
+struct Counted<'a>(&'a AtomicUsize);
+impl<'a> Counted<'a> {
+    fn one(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// An archive search on its own thread: its caller can stop waiting, the library cannot stop
 /// searching.
 pub struct ArchiveSearch {
@@ -407,7 +425,7 @@ impl ArchiveSearch {
                 Ok(Ok((found, true))) => return (found, Ok(())),
                 Ok(Ok((found, false))) => hits = found,
                 Ok(Err(error)) => return (hits, Err(error)),
-                // Out of time, or the search saw that its next step would be.
+                // Out of time, or the search saw that its next step would be, or made way.
                 Err(_) => return (hits, Err(Error::Unavailable(DEADLINE))),
             }
         }
@@ -713,6 +731,8 @@ impl Projection {
             hot: shard(root.join("hot"), Tier::Hot)?,
             cold: shard(root.join("cold"), Tier::Cold)?,
             archive_search: Mutex::new(()),
+            archive_looks: AtomicUsize::new(0),
+            archive_searches: AtomicUsize::new(0),
         });
         let loaded = start.elapsed();
         let scan = projection.needs_raw_reconciliation()?;
@@ -1232,17 +1252,22 @@ impl Projection {
     /// one search reads tens of thousands of places on disk, which can take a minute or more.
     /// Whoever collected Hot hits before this call misses nothing that moved to the archive
     /// since. The answer is that of one full search whenever that ends in time; quick looks
-    /// before it are what a slow disk still finds. One search runs at a time, and a step
-    /// starts only while the time the previous one took is left, so an abandoned search is at
-    /// most one step long. Archive changes wait for that step, recalls do not.
+    /// before it are what a slow disk still finds. One step runs at a time, whoever it is for,
+    /// and first looks go before every deeper one: several questions at once all get what a
+    /// quick look finds before the disk is spent on one of them. A search that had its first
+    /// turn longer than `share` ago stops between two steps while another one is under way; one
+    /// that is alone goes on. A step starts only while the time the previous one took is left,
+    /// so an abandoned search is at most one step long. Archive changes wait for that step,
+    /// recalls do not.
     pub fn search_archive(
         self: &Arc<Self>,
         vector: &[f32; 768],
         limit: usize,
         pool: Pool,
         until: Instant,
+        share: Duration,
     ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, false)
+        self.archive_thread(vector, limit, pool, until, share, false)
     }
     /// One quick look at the archive as it stands, for a caller that reads and checks every hit
     /// itself: neither a catch-up nor a second step is waited for.
@@ -1253,7 +1278,7 @@ impl Projection {
         pool: Pool,
         until: Instant,
     ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, true)
+        self.archive_thread(vector, limit, pool, until, Duration::MAX, true)
     }
     fn archive_thread(
         self: &Arc<Self>,
@@ -1261,6 +1286,7 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        share: Duration,
         glance: bool,
     ) -> ArchiveSearch {
         let (found, steps) = mpsc::channel();
@@ -1269,16 +1295,21 @@ impl Projection {
         let _ = std::thread::Builder::new()
             .name("memento-archive-search".into())
             .spawn(move || {
-                let searched = (projection.archive_turn(until))
-                    .and_then(|_turn| projection.archive_steps(&vector, limit, pool, until, glance, &found));
+                let searched = projection.archive_steps(&vector, limit, pool, until, share, glance, &found);
                 if let Err(error) = searched {
                     let _ = found.send(Err(error));
                 }
             });
         ArchiveSearch { steps, until }
     }
-    fn archive_turn(&self, until: Instant) -> Result<MutexGuard<'_, ()>> {
+    fn archive_turn(&self, until: Instant, first: bool) -> Result<MutexGuard<'_, ()>> {
+        let _waiting = first.then(|| Counted::one(&self.archive_looks));
         loop {
+            if !first && self.archive_looks.load(Ordering::Acquire) > 0 {
+                check(Some(until))?;
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             match self.archive_search.try_lock() {
                 Ok(turn) => return Ok(turn),
                 // The lock guards no data that a failed search could have left half written.
@@ -1296,50 +1327,52 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        share: Duration,
         glance: bool,
         found: &mpsc::Sender<Result<(Vec<SearchHit>, bool)>>,
     ) -> Result<()> {
+        let _under_way = (!glance).then(|| Counted::one(&self.archive_searches));
+        let mut turn = Some(self.archive_turn(until, true)?);
         // Nothing found yet. Refused when the caller has gone while this search waited its turn.
         if found.send(Ok((Vec::new(), false))).is_err() {
             return Ok(());
         }
-        let state = if glance {
-            self.cold.read_until(until, true)?
-        } else {
-            self.current_archive(until)?
-        };
-        let view = SearchView {
-            hot: None,
-            cold: state.shard.as_deref(),
-            deadline: until,
-        };
+        let begun = Instant::now();
         let full = hnsw_ef();
         let mut took = Duration::ZERO;
-        let mut result = Ok(());
         for effort in QUICK_EFFORTS.into_iter().filter(|e| *e < full).chain([full]) {
+            let first = turn.is_some();
+            let _turn = match turn.take() {
+                Some(turn) => turn,
+                None => self.archive_turn(until, false)?,
+            };
             let at = Instant::now();
-            if at + took >= until {
+            let others = self.archive_searches.load(Ordering::Acquire) > 1;
+            if !first && (at + took >= until || others && begun.elapsed() >= share) {
                 break;
             }
+            // Later looks take the archive as it stands: what their caller asked about is in it.
+            let state = if first && !glance {
+                self.current_archive(until)?
+            } else {
+                self.cold.read_until(until, true)?
+            };
+            let view = SearchView {
+                hot: None,
+                cold: state.shard.as_deref(),
+                deadline: until,
+            };
             let last = glance || effort == full;
             let limit = if effort == full { limit } else { limit.min(effort) };
             let hits = view.search_effort(Tier::Cold, vector, limit, effort, "episode", pool, None, None, None);
             took = at.elapsed();
-            match hits {
-                Ok(hits) => {
-                    if found.send(Ok((hits, last))).is_err() || last {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+            drop(state);
+            self.cold.notify();
+            if found.send(Ok((hits?, last))).is_err() || last {
+                break;
             }
         }
-        drop(state);
-        self.cold.notify();
-        result
+        Ok(())
     }
     /// The archive index with everything committed before this call.
     fn current_archive(&self, until: Instant) -> Result<RwLockReadGuard<'_, State>> {
@@ -1995,7 +2028,7 @@ mod recovery_tests {
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let value = if beside {
                         let query = [0.5; 768];
-                        let search = index.search_archive(&query, 1, Pool::Ordinary, deadline);
+                        let search = index.search_archive(&query, 1, Pool::Ordinary, deadline, Duration::from_secs(10));
                         search.finish().1
                     } else {
                         index.snapshot_until(true, true, deadline, |_, _| {
