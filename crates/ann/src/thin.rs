@@ -206,7 +206,7 @@ mod tests {
         let code = "EqoBCkgIBRABGAIiQA+/".repeat(10);
         let text = format!(r#"[{{"type":"thinking","thinking":"The boiler needs a new valve.","signature":"{code}"}}]"#);
         let thought = text.find(&code).unwrap() as i64;
-        let review = "The following is the Codex agent history\n[1] tool exec call: ls\n[2] user: Order the oak planks.\n";
+        let review = "The following is the Codex agent history\n>>> TRANSCRIPT START\n[1] tool exec call: ls\n\n[2] user: Order the oak planks.\n";
         let user = review.find("[2]").unwrap() as i64;
         let put = |seq: i64, message: &str, start: i64, end: i64| {
             store
