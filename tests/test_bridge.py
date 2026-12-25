@@ -2204,3 +2204,18 @@ def test_codex_child_partly_read_under_its_parent_recovers_only_its_dropped_mess
     # Raw copies already captured under the parent are not sent twice.
     assert len([b for b in added if b['kind'] == 'native_record']) == 1
     spool.close()
+
+
+def test_only_one_background_upload_waits_for_a_running_one(tmp_path):
+    import fcntl
+
+    config = {'url': 'http://127.0.0.1:9', 'client_uid': 'test', 'agent': 'claude'}
+    path = tmp_path / 'runner.json'
+    with open(path.with_suffix('.bridge.lock'), 'w') as running:
+        fcntl.flock(running, fcntl.LOCK_EX)
+        waiter = threading.Thread(target=bridge.upload, args=(path, config), kwargs={'background': True}, daemon=True)
+        waiter.start()
+        time.sleep(.5)
+        started = time.monotonic()
+        assert bridge.upload(path, config, background=True) is None
+        assert time.monotonic() - started < 1 and waiter.is_alive()

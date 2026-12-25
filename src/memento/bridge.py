@@ -947,16 +947,23 @@ def upload(config_path, config, *, background=False, paths=()):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w') as lock:
         if background:
-            # Detached contenders stay bounded, never blocking a native callback.
+            # Detached contenders stay bounded, never blocking a native callback. The running
+            # upload reads every registered chat, so one waiting process is enough: with a
+            # long backlog every hook would otherwise leave another one here.
             wait_until = time.monotonic() + 22
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= wait_until:
-                        return
-                    time.sleep(.05)
+            with open(os.open(lock_path.with_suffix('.wait'), os.O_CREAT | os.O_RDWR, 0o600), 'w') as waiting:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        try:
+                            fcntl.flock(waiting, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return
+                        if time.monotonic() >= wait_until:
+                            return
+                        time.sleep(.05)
         else:
             fcntl.flock(lock, fcntl.LOCK_EX)
         spool = Spool(config_path, config)
