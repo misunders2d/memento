@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -58,13 +58,19 @@ pub struct Queue {
     pub graph: Graph,
     pub lease_seconds: u64,
     shutdown: Arc<AtomicBool>,
+    /// Extraction claims so far, shared by all clones: decides whose turn it is.
+    extractions: Arc<AtomicUsize>,
 }
+/// Every this many extraction claims, the job that has waited longest gets its turn; the
+/// others go to the chat with the most recent words.
+const LONGEST_WAIT_EVERY: usize = 4;
 impl Queue {
     pub fn new(graph: Graph) -> Self {
         Self {
             graph,
             lease_seconds: 180,
             shutdown: Arc::new(AtomicBool::new(false)),
+            extractions: Arc::new(AtomicUsize::new(0)),
         }
     }
     /// Signal between-unit cancellation before a lifecycle owner joins other workers.
@@ -80,6 +86,7 @@ impl Queue {
             graph,
             lease_seconds,
             shutdown: Arc::new(AtomicBool::new(false)),
+            extractions: Arc::new(AtomicUsize::new(0)),
         })
     }
     pub fn insert(tx: &WriteTxn, key: &str, kind: &str, payload: &Value) -> Result<String> {
@@ -147,20 +154,37 @@ impl Queue {
             Ok(row)
         })
     }
+    #[cfg(test)]
+    pub(crate) fn next_turn(&self, turn: usize) {
+        self.extractions.store(turn, Ordering::Relaxed);
+    }
+    /// The next due job. Extraction jobs pile up when chats arrive faster than one lane reads
+    /// them, and automatic recall knows a chat only once it was read: so most turns go to the
+    /// words said last, not to the job added first. A job that was already tried waits for the
+    /// other turns, in which the longest waiting job is next, so nothing is left behind.
     pub fn claim(&self, kinds: &[String], exclude: &[String]) -> Result<Option<Job>> {
         if kinds.is_empty() {
             return Ok(None);
         }
+        let latest = kinds == ["extract"]
+            && self.extractions.fetch_add(1, Ordering::Relaxed) % LONGEST_WAIT_EVERY
+                != LONGEST_WAIT_EVERY - 1;
+        let order = if latest {
+            "attempts>0,(SELECT julianday(coalesce(e.occurred_at,e.captured_at)) FROM episodes e WHERE \
+                e.id=json_extract(jobs.payload,'$.windows[#-1].episode_id')) DESC,"
+        } else {
+            ""
+        };
         let now = timestamp();
         let owner = id();
         let row = self.graph.store.write(|tx| {
             let row = one(
                 tx.sql(),
-                "SELECT * FROM jobs WHERE kind IN (SELECT value FROM json_each(?1)) AND ((state='pending' \
+                &format!("SELECT * FROM jobs WHERE kind IN (SELECT value FROM json_each(?1)) AND ((state='pending' \
                     AND available_at<=?2) OR (state='leased' AND lease_until<=?2)) AND id NOT IN (SELECT value \
                     FROM json_each(?3)) AND NOT (kind='consolidate' AND EXISTS (SELECT 1 FROM jobs live WHERE \
                     live.kind='consolidate' AND live.state='leased' AND live.lease_until>?2)) ORDER BY \
-                    available_at,id LIMIT 1",
+                    {order}available_at,id LIMIT 1"),
                 params![encode_json(&json!(kinds))?, now, encode_json(&json!(exclude))?],
             )?;
             if let Some(row) = &row {
