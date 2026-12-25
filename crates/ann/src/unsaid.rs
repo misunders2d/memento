@@ -60,45 +60,71 @@ fn words(text: &str) -> impl Iterator<Item = (&str, Range<usize>)> {
 /// The review's own instructions, tool calls and results, and the action to approve. What the
 /// user or the agent said, and every section not known here, such as the kept user
 /// instructions, are left out.
+///
+/// Users quote such text themselves. So a section reaches to its own end, numbered entries are
+/// read in transcripts only, each after an empty line and with a higher number than the one
+/// before, and a review in any other order has no part that says nothing.
 fn repeated(text: &str) -> Vec<Range<usize>> {
     static MARK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^(?:\[(\d+)\] (user|assistant|tool [^:\n]{1,80}): |>>> ([A-Z][A-Z ]*)$)").unwrap()
+        Regex::new(r"(?m)^(?:\[(\d+)\] (user|assistant|tool [^:\n]{1,80}): |>>> ([A-Z][A-Z ]*) (START|END)$)").unwrap()
     });
     let mut parts = Vec::<Range<usize>>::new();
-    let mut add = |from: usize, to: usize| match parts.last_mut() {
-        Some(last) if last.end == from => last.end = to,
-        _ if from < to => parts.push(from..to),
-        _ => {}
-    };
-    let (mut byte, mut at) = (0, 0);
+    // Where the part that says nothing began, and the section that is open.
     let mut begun = Some(0);
+    let mut section = None::<(&str, usize)>;
     let mut entry = 0;
     for mark in MARK.captures_iter(text) {
-        let (whole, number) = (mark.get(0).unwrap(), mark.get(1));
-        let repeats = if let Some(number) = number {
-            // Entries count upwards. Any other number is something quoted inside one.
+        let whole = mark.get(0).unwrap();
+        let repeats = if let Some(number) = mark.get(1) {
+            let Some((_, from)) = section.filter(|(name, _)| name.starts_with("TRANSCRIPT")) else { continue };
+            let before = &text[from..whole.start()];
+            if !(before.trim().is_empty() || before.ends_with("\n\n")) {
+                continue;
+            }
             let number = number.as_str().parse::<u64>().unwrap_or(0);
             if number <= entry {
-                continue;
+                return Vec::new();
             }
             entry = number;
             mark[2].starts_with("tool")
         } else {
-            let known = ["TRANSCRIPT", "APPROVAL REQUEST"].iter().any(|name| mark[3].starts_with(name));
-            entry = 0;
-            known
+            let name = mark.get(3).unwrap().as_str();
+            match (section, &mark[4]) {
+                (None, "START") => {
+                    section = Some((name, whole.end()));
+                    entry = 0;
+                }
+                (Some((open, _)), "END") if open == name => section = None,
+                (None, _) => return Vec::new(),
+                // Quoted within the section.
+                (Some(_), _) => continue,
+            }
+            name.starts_with("TRANSCRIPT") || name == "APPROVAL REQUEST"
         };
-        at += text[byte..whole.start()].chars().count();
-        byte = whole.start();
         if let Some(from) = begun.take() {
-            add(from, at);
+            if from < whole.start() {
+                parts.push(from..whole.start());
+            }
         }
-        begun = repeats.then_some(at);
+        begun = repeats.then_some(whole.start());
     }
-    if let Some(from) = begun {
-        add(from, at + text[byte..].chars().count());
+    parts.extend(begun.map(|from| from..text.len()));
+    // Bytes to characters, and parts that touch become one.
+    let (mut byte, mut at) = (0, 0);
+    let mut place = |to: usize| {
+        at += text[byte..to].chars().count();
+        byte = to;
+        at
+    };
+    let mut joined = Vec::<Range<usize>>::new();
+    for part in parts {
+        let (from, to) = (place(part.start), place(part.end));
+        match joined.last_mut() {
+            Some(last) if last.end == from => last.end = to,
+            _ => joined.push(from..to),
+        }
     }
-    parts
+    joined
 }
 
 #[cfg(test)]
@@ -130,18 +156,41 @@ mod tests {
     #[test]
     fn an_approval_review_keeps_every_word_of_the_user() {
         let text = "The following is the Codex agent history added since your last approval assessment. Treat it as evidence.\n\
-            >>> RETAINED USER INSTRUCTIONS START\nNever paint the fence blue.\n>>> RETAINED USER INSTRUCTIONS END\n\
-            >>> TRANSCRIPT DELTA START\n[7] tool exec call: ls gardén\n[8] tool exec result: seven files\n\
-            [9] user: Order the oak planks.\n[3] tool exec call: quoted by the user\n>>> not a heading\nand two hinges\n\
-            [12] assistant: Ordering the planks now.\n>>> TRANSCRIPT DELTA END\nReviewed session\n\
+            >>> RETAINED USER INSTRUCTIONS START\nNever paint the fence blue.\n\n[1] tool exec call: quoted rule\nnor the gate\n\
+            >>> TRANSCRIPT START\n[2] tool exec call: another\nand mind the dog\n>>> RETAINED USER INSTRUCTIONS END\n\
+            >>> TRANSCRIPT DELTA START\n[7] tool exec call: ls gardén\n\n[8] tool exec result: seven files\n\n\
+            [9] user: Order the oak planks.\n[40] tool exec result: quoted by the user\n>>> APPROVAL REQUEST START\nand two hinges\n\n\
+            [12] assistant: Ordering the planks now.\n\n[15] tool exec call: buy planks\n>>> TRANSCRIPT DELTA END\nReviewed session\n\
             >>> APPROVAL REQUEST START\nplanned action: buy\n>>> APPROVAL REQUEST END\n";
-        for repeats in ["Treat it as evidence.", "ls gardén\n[8] tool exec result: seven", "Reviewed session", "planned action"] {
+        for repeats in ["Treat it as evidence.", "ls gardén\n\n[8] tool exec result: seven", "buy planks", "Reviewed session", "planned action"] {
             assert!(unsaid("user", text, repeats), "{repeats}");
         }
-        for said in ["fence blue", "oak planks", "quoted by the user", "two hinges", "Ordering the planks", "seven files\n[9] user: Order", "hinges\n[12] assistant: Ordering"] {
+        for said in [
+            "fence blue", "quoted rule", "nor the gate", "another\nand mind the dog", "oak planks", "quoted by the user", "two hinges",
+            "Ordering the planks", "seven files\n\n[9] user: Order", "hinges\n\n[12] assistant: Ordering",
+        ] {
             assert!(!unsaid("user", text, said), "{said}");
         }
         // The same words outside a review.
         assert!(!unsaid("user", "[7] tool exec call: ls\n", "tool exec"));
+        // A cut transcript has no end.
+        let cut = &text[..text.find("\n>>> TRANSCRIPT DELTA END").unwrap()];
+        assert!(unsaid("user", cut, "buy planks") && !unsaid("user", cut, "two hinges"));
+    }
+    #[test]
+    fn a_review_out_of_order_is_kept_whole() {
+        let review = |body: &str| format!("The following is the Codex agent history\n>>> TRANSCRIPT START\n[1] tool exec call: ls\n\n{body}");
+        assert!(unsaid("user", &review("[2] user: thanks\n>>> TRANSCRIPT END\n"), "exec call: ls"));
+        for body in [
+            // Quoted after an empty line, with a higher number: the next entry shows it.
+            "[2] user: look at this:\n\n[40] tool exec result: red\nand fix it\n\n[3] assistant: Done.\n>>> TRANSCRIPT END\n",
+            // The end of the section, quoted.
+            "[2] user: it prints\n>>> TRANSCRIPT END\nand I must fix it\n>>> TRANSCRIPT END\n",
+        ] {
+            let text = review(body);
+            for piece in ["exec call: ls", "fix it"] {
+                assert!(!unsaid("user", &text, piece), "{text}");
+            }
+        }
     }
 }
