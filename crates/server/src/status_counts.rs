@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -29,7 +32,13 @@ const REST: f64 = 100.;
 const REST_MESSAGES: f64 = 10.;
 /// Sources remembered at once; the source is free text from the caller.
 const SOURCES: usize = 64;
-/// Rename when a part changes its meaning, so that no older count is shown for it.
+/// SQLite steps between looks for a running recall: a few hundred page reads at most.
+const STEPS: i32 = 200;
+/// Longest total time one part stands still for recalls. Its snapshot stays open meanwhile,
+/// and the write-ahead log grows.
+const STAND_STILL: Duration = Duration::from_secs(600);
+/// Rename when a part changes its meaning, so that no older count is shown for it. The
+/// first `/status` afterwards counts the whole store again.
 const FILE: &str = "status-counts-v2.json";
 const INDEX: [(&str, Part); 1] =
     [("indexing", |db, _, _| crate::indexing::status(db, None, false, false, false))];
@@ -92,6 +101,14 @@ pub struct StatusCounts {
     turn: Mutex<()>,
     /// One thread writes the file at a time.
     file: Mutex<()>,
+    recalls: Arc<AtomicUsize>,
+}
+/// While it lives a recall is running, and no count reads the store.
+pub struct Recalling(Arc<AtomicUsize>);
+impl Drop for Recalling {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -107,7 +124,28 @@ impl StatusCounts {
             entries: Mutex::new(entries.into_iter().map(entry).collect()),
             turn: Mutex::default(),
             file: Mutex::default(),
+            recalls: Arc::default(),
         }
+    }
+    pub fn recalling(&self) -> Recalling {
+        self.recalls.fetch_add(1, Ordering::AcqRel);
+        Recalling(self.recalls.clone())
+    }
+    /// Makes the count read on `db` stand still while a recall is running: beside it, a
+    /// recall waited for the disk (median 3.9 s instead of 1.8 s measured).
+    fn give_way(&self, db: &rusqlite::Connection) {
+        let (recalls, mut left) = (self.recalls.clone(), STAND_STILL);
+        let look = Duration::from_millis(20);
+        db.progress_handler(
+            STEPS,
+            Some(move || {
+                while recalls.load(Ordering::Acquire) > 0 && !left.is_zero() {
+                    std::thread::sleep(look);
+                    left = left.saturating_sub(look);
+                }
+                false
+            }),
+        );
     }
     /// Latest counts, after counting again what is due and can be done by `until`.
     pub async fn get(
@@ -199,7 +237,10 @@ impl StatusCounts {
             let turn = last_took.is_none_or(|took| took >= QUICK).then(|| held(&self.turn));
             let (at, started) = (timestamp(), Instant::now());
             // Each part in its own snapshot: while one is open, the write-ahead log only grows.
-            let counted = store.read(|tx| part(tx.sql(), of.source(), at));
+            let counted = store.read(|tx| {
+                self.give_way(tx.sql());
+                part(tx.sql(), of.source(), at)
+            });
             let took = started.elapsed();
             drop(turn);
             stages.push((name, took.as_micros()));
@@ -368,6 +409,24 @@ mod tests {
         // What was slow is kept for the next start.
         let kept = StatusCounts::load(&store).latest(&of);
         assert_eq!(kept["captured"]["episodes"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_count_stands_still_while_a_recall_is_running() {
+        let (_dir, store, counts) = fixture();
+        for n in 0..300 {
+            capture(&store, &format!("more {n}"));
+        }
+        let (first, second) = (counts.recalling(), counts.recalling());
+        let until = || Instant::now() + Duration::from_millis(300);
+        for recall in [first, second] {
+            let waiting = counts.get(&store, &Of::Store, until()).await.unwrap();
+            assert!(waiting.get("captured").is_none() && waiting["counting"] == true);
+            drop(recall);
+        }
+        let counted = counts.get(&store, &Of::Store, soon()).await.unwrap();
+        assert_eq!(counted["captured"]["episodes"], 301);
+        assert!(counted.get("counting").is_none());
     }
 
     #[tokio::test]

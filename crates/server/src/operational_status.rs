@@ -299,7 +299,8 @@ pub const STORED: [(&str, Part); 6] = [
     ("captured", |db, source, _| {
         let filter = if source.is_some() { " WHERE source=?1" } else { "" };
         let episodes: i64 = db.query_row(
-            &format!("SELECT count(*) FROM episodes{filter}"),
+            // `count(*)` reads its whole index in one step, which a recall could not pause.
+            &format!("SELECT count(seq) FROM episodes{filter}"),
             rusqlite::params_from_iter(source),
             |r| r.get(0),
         )?;

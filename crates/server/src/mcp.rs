@@ -188,7 +188,10 @@ pub async fn request(State(state): State<AppState>, request: Request) -> Respons
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             let queued = Instant::now();
             let admission = (name == "recall").then(|| state.explicit_recall.clone());
-            let apply = move || call(&state, &name, arguments, queued);
+            let apply = move || {
+                let _recalling = (name == "recall").then(|| state.status_counts.recalling());
+                call(&state, &name, arguments, queued)
+            };
             let result = if admission.is_some() {
                 crate::recall_blocking(admission, queued + Duration::from_secs(30), apply).await
             } else {
@@ -322,6 +325,7 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                 context: String::new(),
                 early: false,
                 explain: false,
+                searched: None,
             };
             let period = request.memory_since.is_some() || request.memory_until.is_some();
             let timings = RecallTimings::default();
