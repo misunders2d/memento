@@ -114,10 +114,11 @@ def prepared_case(directory):
                 raise TimeoutError('synthetic lost acknowledgment')
             return result
 
-        with patch.object(bridge, 'http', side_effect=upload):
-            assert bridge.upload(config_path, config)['pending'] == 2
+        with patch.object(bridge, 'http', side_effect=upload), patch.object(bridge, 'UPLOAD_BATCH', 1), \
+                patch.object(bridge.time, 'sleep'):
             assert bridge.upload(config_path, config) == dict(pending=0, conflicts=0)
-        assert attempts == [queued[0], queued[0], queued[1]]
+        # The unacknowledged row is retried in the same run, after the rows behind it.
+        assert attempts == [queued[0], queued[1], queued[0]]
         receipts = [store._db.execute('SELECT id FROM episodes WHERE source=? AND event_id=?',
                     (SOURCE, json.loads(raw)['event_id'])).fetchone()[0] for raw in queued]
         for _ in range(8):

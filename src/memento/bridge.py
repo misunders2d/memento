@@ -39,6 +39,12 @@ from uuid import uuid4
 MAX_BODY = 1024 * 1024
 RECONCILE_SLICE = 2 * MAX_BODY  # Background journal bytes read between upload rounds.
 SPOOL_RECLAIM_BYTES = 16 * 1024 * 1024
+UPLOAD_BATCH = 50  # Episodes sent in one request; also the turn length of one conversation.
+UPLOAD_IDLE = 20  # A background run ends this long after its last delivery.
+UPLOAD_LIFETIME = 1800  # Hard end of one background run, however much it delivers.
+UPLOAD_REREAD = 5  # Seconds between looks for new journal lines while uploading.
+UPLOAD_FAILURES = 5  # Consecutive failures that mean the service, not one record, is down.
+LAG_SECONDS = 120  # A message waiting longer than this is reported as not uploaded yet.
 # Service refusals that a retry of the same bytes cannot fix (validation, size, media type).
 TERMINAL_HTTP = frozenset((400, 413, 415, 422))
 CONTEXT_BYTES = 1500  # A conservative byte ceiling, including framing and citations.
@@ -303,6 +309,10 @@ def source(config, harness):
     return 'native:' + str(config['client_uid']) + ':' + harness
 
 
+def journal_mark(info):
+    return encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
+
+
 def aware_time(value):
     if isinstance(value, (int, float)):
         try:
@@ -319,7 +329,13 @@ def aware_time(value):
     return None
 
 
-_SPOOL_SCHEMA_VERSION = 2
+_SPOOL_SCHEMA_VERSION = 3
+# Upload order of one queued row: 0 conversation evidence, 1 raw copies, 2 files.
+_LANE_ROW = '''SELECT {0}.id, CASE WHEN {0}.content_type IS NOT NULL THEN 2 WHEN json_extract({1},'$.kind') IN
+        ('native_record','native_live_record','native_hook') THEN 1 ELSE 0 END,
+    coalesce(json_extract({1},'$.conversation_id'),''),
+    coalesce(julianday(json_extract({1},'$.occurred_at')),julianday('now')), {2}'''
+_LANE_JSON = "CASE WHEN {0}.content_type IS NULL AND json_valid(CAST({0}.body AS TEXT)) THEN CAST({0}.body AS TEXT) ELSE '{{}}' END"
 
 
 class Spool:
@@ -336,7 +352,7 @@ class Spool:
         self.db.execute('PRAGMA temp_store=MEMORY')
         self.db.execute('PRAGMA synchronous=NORMAL')
         self.attachment_roots = ()
-        self.partial = False
+        self.partial, self.consumed = False, 0
         self.coverage = {'unsupported_records': 0, 'attachments': 0,
                          'missing_attachments': 0, 'unsupported_attachments': 0,
                          'inline_payload_bytes': 0}
@@ -344,14 +360,22 @@ class Spool:
         ready = (
             self.db.execute('PRAGMA user_version').fetchone()[0] == _SPOOL_SCHEMA_VERSION
             and self.db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='outbox_pending_order'"
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='lanes_leave'"
             ).fetchone() is not None
         )
         if ready:
             return
         if self.path.stat().st_size == 0:
             self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')
-        self.db.execute('PRAGMA journal_mode=WAL')
+        for attempt in range(100):
+            try:
+                self.db.execute('PRAGMA journal_mode=WAL')
+                break
+            except sqlite3.OperationalError:
+                # SQLite reports this switch busy at once when another process opens a new spool.
+                if attempt == 99:
+                    raise
+                time.sleep(.02)
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL,
@@ -377,6 +401,8 @@ class Spool:
                 # Stat of the journal generation a bounded read is part-way through; the
                 # fingerprint stays the end-of-file marker of the last complete read.
                 ('journals', 'progress', 'TEXT'),
+                # The parent a Codex child journal was partly read under by an older client.
+                ('journals', 'former', 'TEXT'),
                 ('outbox', 'content_type', 'TEXT'),
                 ('outbox', 'error', 'TEXT'),
                 ('recall_cache', 'state', 'TEXT'),
@@ -387,6 +413,21 @@ class Spool:
                 self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + declaration)
         self.db.execute('''CREATE INDEX IF NOT EXISTS outbox_pending_order
             ON outbox(content_type IS NOT NULL,id) WHERE state='pending' ''')
+        # Look once more at every Codex header: a finished journal is otherwise never reopened.
+        self.db.execute("UPDATE journals SET fingerprint='' WHERE harness='codex' AND offset>0 AND former IS NULL")
+        # Beside the outbox, not in it: an update there would rewrite every queued body.
+        self.db.execute('''CREATE TABLE IF NOT EXISTS lanes (id INTEGER PRIMARY KEY, lane INTEGER NOT NULL,
+            conversation TEXT NOT NULL, occurred REAL NOT NULL, queued REAL NOT NULL)''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS lanes_newest ON lanes(lane,occurred)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS lanes_oldest ON lanes(lane,id)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS lanes_conversation ON lanes(conversation,id) WHERE lane=0')
+        self.db.execute("CREATE TRIGGER IF NOT EXISTS lanes_enter AFTER INSERT ON outbox WHEN NEW.state='pending' BEGIN "
+                        'INSERT OR REPLACE INTO lanes ' + _LANE_ROW.format('NEW', _LANE_JSON.format('NEW'),
+                                                                           "julianday('now')") + '; END')
+        self.db.execute('CREATE TRIGGER IF NOT EXISTS lanes_delivered AFTER DELETE ON outbox BEGIN '
+                        'DELETE FROM lanes WHERE id=OLD.id; END')
+        self.db.execute("CREATE TRIGGER IF NOT EXISTS lanes_leave AFTER UPDATE OF state ON outbox "
+                        "WHEN NEW.state<>'pending' BEGIN DELETE FROM lanes WHERE id=NEW.id; END")
         self.db.execute(f'PRAGMA user_version={_SPOOL_SCHEMA_VERSION}')
         self.db.commit()
 
@@ -396,6 +437,63 @@ class Spool:
             raise ValueError('request body too large')
         self.db.execute('INSERT OR IGNORE INTO outbox(key,endpoint,body) VALUES(?,?,?)',
                         (key or digest([endpoint, body]), endpoint, raw))
+
+    def classify(self):
+        """Give rows queued before lanes existed (or requeued) their place, in short transactions."""
+        missing = [row[0] for row in self.db.execute(
+            "SELECT id FROM outbox WHERE state='pending' EXCEPT SELECT id FROM lanes ORDER BY id")]
+        for start in range(0, len(missing), 500):
+            chunk = missing[start:start + 500]
+            self.db.execute('INSERT OR IGNORE INTO lanes ' + _LANE_ROW.format('o', _LANE_JSON.format('o'), '0') +
+                            " FROM outbox o WHERE o.state='pending' AND o.id IN (" + ','.join('?' * len(chunk)) + ')', chunk)
+            self.commit()
+
+    def next_rows(self, turn, size, skip):
+        """The newest conversation's messages in their own order, then raw copies, then files.
+
+        Extraction reads one conversation in arrival order, so only whole conversations
+        change places. Every fourth turn takes the oldest row, so a backlog always moves.
+        """
+        skipped = ' AND id NOT IN (' + ','.join(str(int(item)) for item in skip) + ')'
+        first = None
+        if turn % 4 == 3:
+            first = min((row for lane in (0, 1) for row in self.db.execute(
+                'SELECT id,lane,conversation FROM lanes WHERE lane=?' + skipped + ' ORDER BY id LIMIT 1', (lane,))),
+                default=None)
+        for lane, order in ((0, 'occurred DESC'), (1, 'id'), (2, 'id')):
+            first = first or self.db.execute('SELECT id,lane,conversation FROM lanes WHERE lane=?' + skipped +
+                                             ' ORDER BY ' + order + ' LIMIT 1', (lane,)).fetchone()
+        if not first:
+            return []
+        if first[1] == 0:
+            chosen = self.db.execute('SELECT id FROM lanes WHERE lane=0 AND conversation=?' + skipped +
+                                     ' ORDER BY id LIMIT ?', (first[2], size)).fetchall()
+        else:
+            chosen = self.db.execute('SELECT id FROM lanes WHERE lane=? AND id>=?' + skipped + ' ORDER BY id LIMIT ?',
+                                     (first[1], first[0], size if first[1] == 1 else 1)).fetchall()
+        rows, total = [], 0
+        for (identifier,) in chosen:
+            row = self.db.execute('SELECT id,endpoint,body,content_type FROM outbox WHERE id=?', (identifier,)).fetchone()
+            total += len(row[2]) + 1
+            # One request carries only episodes and stays under the request limit.
+            if rows and (row[1] != rows[0][1] or row[1] != '/episodes' or total > MAX_BODY - 32):
+                break
+            rows.append(row)
+        return rows
+
+    def unread(self):
+        """(modified, path) of journals with content not read yet, the one in use first."""
+        found = []
+        for path, fingerprint, progress, error in self.db.execute('SELECT path,fingerprint,progress,error FROM journals'):
+            try:
+                info = os.stat(path)
+            except OSError:
+                if not error:
+                    found.append((0, path))
+                continue
+            if progress or fingerprint != journal_mark(info):
+                found.append((info.st_mtime, path))
+        return sorted(found, reverse=True)
 
     def attachment(self, value):
         """Replace opaque content with inspectable metadata, keeping raw input exact."""
@@ -537,13 +635,25 @@ class Spool:
                     body.update(query=row[0], shown=shown)
             self.queue('/usage', body)
 
-    def record(self, harness, conversation, record, raw=None, identity=None, message_override=None):
+    def record(self, harness, conversation, record, raw=None, identity=None, message_override=None, former=None):
         raw = raw if raw is not None else encode(record).decode('utf-8')
         identity = str(identity or record.get('id') or record.get('uuid') or 'sha:' + digest(raw))
         sha = digest(raw)
         key = (source(self.config, harness), conversation, identity, sha)
         seen = self.db.execute(
             'SELECT 1 FROM records WHERE source=? AND conversation=? AND identity=? AND sha=?', key).fetchone()
+        if former and not seen:
+            # An older client filed this child line under its parent: the raw copy is already
+            # captured there. Only the first line to use an ordinal was projected as a message;
+            # later ones were dropped, so exactly those are projected now, as the child's own.
+            first = self.db.execute('SELECT sha FROM records WHERE source=? AND conversation=? AND identity=? '
+                                    'ORDER BY rowid LIMIT 1', (key[0], former, identity)).fetchone()
+            seen = self.db.execute('SELECT 1 FROM records WHERE source=? AND conversation=? AND identity=? AND sha=?',
+                                   (key[0], former, identity, sha)).fetchone()
+            if seen:
+                self.db.execute('INSERT INTO records VALUES(?,?,?,?)', key)
+                if first[0] == sha:
+                    return False
         if not seen:
             self.episode(harness, conversation, 'raw:' + identity + ':' + sha, 'native_record', raw,
                          timestamp=record.get('created_at' if harness == 'agy' else 'timestamp'), metadata={'extraction_mode': 'skip', 'native_id': identity})
@@ -666,29 +776,33 @@ class Spool:
 
     def reconcile(self, path, *, force=False, limit=None):
         """Read complete new journal lines; `limit` bounds bytes per call and leaves the rest for the next slice."""
-        row = self.db.execute('SELECT harness,conversation,offset,prefix,fingerprint,progress FROM journals WHERE path=?',
+        row = self.db.execute('SELECT harness,conversation,offset,prefix,fingerprint,progress,former FROM journals WHERE path=?',
                               (path,)).fetchone()
         if not row:
             return 0
-        harness, conversation, offset, prefix, fingerprint, progress = row
+        harness, conversation, offset, prefix, fingerprint, progress, former = row
         added = 0
         try:
             info = os.stat(path)
-            current = encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
+            current = journal_mark(info)
             if not force and not progress and current == fingerprint:
                 return 0
             with open(path, 'rb') as stream:
                 info = os.fstat(stream.fileno())
-                current = encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
+                current = journal_mark(info)
                 first = stream.readline()
                 actual_prefix = digest(first)
                 # Codex children share a session but restart their ordinal sequence.
                 # Resolve from the transcript before deriving any record keys, even
                 # when a deferred hook registered only the parent session ID.
-                if harness == 'codex' and first.endswith(b'\n') and (not offset or actual_prefix != prefix):
+                if harness == 'codex' and first.endswith(b'\n'):
                     thread = codex_journal_thread(first, conversation)
                     if thread != conversation:
-                        self.db.execute('UPDATE journals SET conversation=? WHERE path=?', (thread, path))
+                        if offset:
+                            # Partly read under the parent: read again from the start as itself.
+                            former, offset, fingerprint, progress = conversation, 0, '', None
+                        self.db.execute('''UPDATE journals SET conversation=?,former=?,offset=?,fingerprint=?,progress=?
+                            WHERE path=?''', (thread, former, offset, fingerprint, progress, path))
                         conversation = thread
                 # A bounded read part-way through a generation compares against that
                 # generation, not the last end-of-file marker, so it resumes at its cursor.
@@ -726,8 +840,9 @@ class Spool:
                     if native_id is None and harness == 'agy' and isinstance(record.get('step_index'), int):
                         native_id = 'step:' + str(record['step_index'])
                     identity = str(native_id) if native_id is not None else 'line:' + str(start) + ':' + digest(line)
-                    added += self.record(harness, conversation, record, raw=text, identity=identity)
+                    added += self.record(harness, conversation, record, raw=text, identity=identity, former=former)
                     offset = stream.tell()
+                    self.consumed += offset - start
                     if offset - committed_offset >= MAX_BODY:
                         # Keep each complete record and its cursor atomic while
                         # releasing the writer lock during large history imports.
@@ -744,9 +859,13 @@ class Spool:
 
     def reconcile_all(self, paths=None, *, limit=None):
         """True when a bounded slice left unread complete lines in some journal."""
-        self.partial = False
-        selected = paths if paths is not None else [row[0] for row in self.db.execute('SELECT path FROM journals')]
-        for path in selected:
+        self.partial, self.consumed = False, 0
+        for path in paths if paths is not None else [path for _, path in self.unread()]:
+            # `limit` bounds the whole pass, not each journal.
+            if limit is not None and self.consumed >= limit:
+                self.partial = True
+            if self.partial:
+                break
             self.reconcile(path, limit=limit)
         return self.partial
 
@@ -754,12 +873,19 @@ class Spool:
         counts = dict(self.db.execute('SELECT state,COUNT(*) FROM outbox GROUP BY state'))
         rejected = dict(self.db.execute("SELECT coalesce(error,'unknown'),COUNT(*) FROM outbox WHERE state='rejected' GROUP BY 1"))
         return {'captured_records': self.db.execute('SELECT COUNT(*) FROM records').fetchone()[0],
-                'pending': counts.get('pending', 0), 'conflicts': counts.get('conflict', 0),
+                'pending': counts.get('pending', 0), **self.lag(), 'conflicts': counts.get('conflict', 0),
                 # Terminally refused by the service: retained, never acknowledged as captured.
                 'rejected': counts.get('rejected', 0), 'rejected_by_class': rejected,
                 'registered_journals': self.db.execute('SELECT COUNT(*) FROM journals').fetchone()[0],
                 'journal_errors': [{'path': path, 'error': error} for path, error in self.db.execute(
                     'SELECT path,error FROM journals WHERE error IS NOT NULL ORDER BY path')]}
+
+    def lag(self):
+        waiting, oldest = self.db.execute('''SELECT count(*),(julianday('now')-min(queued))*1440 FROM lanes
+            WHERE lane=0 AND queued<julianday('now')-?''', (LAG_SECONDS / 86400,)).fetchone()
+        # Rows queued before this client recorded a time have no known age.
+        return {'late_messages': waiting, 'late_minutes': int(oldest) if waiting and oldest < 10**7 else None,
+                'unread_journals': sum(0 < modified < time.time() - LAG_SECONDS for modified, _ in self.unread())}
 
     def commit(self):
         self.db.commit()
@@ -821,113 +947,148 @@ def upload(config_path, config, *, background=False, paths=()):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w') as lock:
         if background:
-            # Detached contenders stay bounded, never blocking a native callback.
+            # Detached contenders stay bounded, never blocking a native callback. The running
+            # upload reads every registered chat, so one waiting process is enough: with a
+            # long backlog every hook would otherwise leave another one here.
             wait_until = time.monotonic() + 22
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= wait_until:
-                        return
-                    time.sleep(.05)
+            with open(os.open(lock_path.with_suffix('.wait'), os.O_CREAT | os.O_RDWR, 0o600), 'w') as waiting:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        try:
+                            fcntl.flock(waiting, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return
+                        if time.monotonic() >= wait_until:
+                            return
+                        time.sleep(.05)
         else:
             fcntl.flock(lock, fcntl.LOCK_EX)
         spool = Spool(config_path, config)
         try:
-            deadline = time.monotonic() + 20 if background else None
-            stopped = False
-            failed_blobs = set()
-            failure = None
+            started = time.monotonic()
+            deadline = started + UPLOAD_IDLE if background else None
+            skip = set()  # Rows that failed alone wait here while the others are delivered.
+            files = set()  # Failed files wait for the next run; their timeouts are long.
+            failure, failures, retries = None, 0, 0
+            turn, quiet, size, batches = 0, 0, UPLOAD_BATCH, True
             check_revision = valid_client_revision(CLIENT_REVISION)
             if not background:
                 # An explicit upload retries terminally refused rows once (e.g. after a
                 # service update); a repeated refusal parks them again without blocking.
                 spool.db.execute("UPDATE outbox SET state='pending' WHERE state='rejected'")
                 spool.commit()
-            # Re-read only complete lines during native asynchronous journal flushes.
-            # Background reconciliation runs in bounded slices interleaved with uploads,
-            # so a large journal suffix never delays already queued records.
-            attempt, more = 0, False
-            while attempt < (4 if background else 1):
-                more = spool.reconcile_all(paths if background else None,
-                                           limit=RECONCILE_SLICE if background else None)
-                spool.commit()
-                while deadline is None or time.monotonic() < deadline:
-                    excluded = (' AND id NOT IN (' + ','.join('?' for _ in failed_blobs) + ')') if failed_blobs else ''
-                    # Small capture/command records keep progressing even when
-                    # a slow original artifact remains queued for another retry.
-                    row = spool.db.execute("SELECT id,endpoint,body,content_type FROM outbox WHERE state='pending'" +
-                        excluded + ' ORDER BY content_type IS NOT NULL,id LIMIT 1', tuple(failed_blobs)).fetchone()
-                    if not row:
-                        break
-                    identifier, endpoint, raw, content_type = row
-                    try:
-                        timeout = min(60, 2 + len(raw) / MAX_BODY) if content_type else (2 if background else 15)
-                        if deadline is not None:
-                            remaining = max(.1, deadline - time.monotonic())
-                            # Reserve time for text queued during a failed blob
-                            # transfer instead of consuming the whole hook budget.
-                            timeout = min(timeout, remaining / 2 if content_type else remaining)
-                        revisions = [] if check_revision and endpoint == '/episodes' else None
-                        http(config, endpoint, raw if content_type else json.loads(raw), timeout=timeout,
-                             **({'content_type': content_type} if content_type else {}),
-                             **({'on_revision': revisions.append} if revisions is not None else {}))
-                    except urllib.error.HTTPError as exc:
-                        failure = {**upload_error(exc), 'outbox_id': identifier}
-                        if exc.code == 409:
-                            # Immutable collisions remain visible, never acknowledged/deleted.
-                            spool.db.execute("UPDATE outbox SET state='conflict',error='http_409' WHERE id=?",
-                                             (identifier,))
-                            spool.commit()
-                            continue
-                        if exc.code in TERMINAL_HTTP:
-                            # A refused record cannot succeed by retrying; park it visibly
-                            # like a conflict so later records keep uploading.
-                            spool.db.execute("UPDATE outbox SET state='rejected',error=? WHERE id=?",
-                                             ('http_' + str(exc.code), identifier))
-                            spool.commit()
-                            continue
-                        spool.db.execute('UPDATE outbox SET error=? WHERE id=?', ('http_' + str(exc.code), identifier))
-                        spool.commit()
-                        if content_type:
-                            failed_blobs.add(identifier)
-                            continue
-                        stopped = True
-                        break
-                    except (OSError, ValueError, _http_exception()) as exc:
-                        failure = {**upload_error(exc), 'outbox_id': identifier}
-                        with contextlib.suppress(sqlite3.Error):
-                            spool.db.execute('UPDATE outbox SET error=? WHERE id=?', (failure['category'], identifier))
-                            spool.commit()
-                        if content_type:
-                            failed_blobs.add(identifier)
-                            continue
-                        stopped = True
-                        break
-                    if revisions and valid_client_revision(revisions[0]):
-                        observe_client_revision(spool, revisions[0])
-                        check_revision = False
-                    spool.db.execute('DELETE FROM outbox WHERE id=?', (identifier,))
+            spool.classify()
+            # The journal that started this run first, then every registered one: a chat whose
+            # own run ended early is completed by any later run. Reading happens in bounded
+            # slices between requests, so neither a large journal nor a long upload delays
+            # messages written meanwhile.
+            more = spool.reconcile_all(paths, limit=RECONCILE_SLICE) if paths else True
+            spool.commit()
+            read_at = started if not paths else time.monotonic() + UPLOAD_REREAD
+            while deadline is None or time.monotonic() < deadline:
+                if time.monotonic() >= read_at:
+                    more = spool.reconcile_all(limit=RECONCILE_SLICE)
                     spool.commit()
-                if stopped:
-                    # The service is unreachable: still capture the rest of the journal
-                    # locally (bounded by the hook deadline) so nothing waits on uploads.
-                    while more and time.monotonic() < deadline:
-                        more = spool.reconcile_all(paths, limit=RECONCILE_SLICE)
-                        spool.commit()
-                    break
-                if more and time.monotonic() < deadline:
-                    continue  # Next bounded slice of the same pass.
-                attempt += 1
-                if background and attempt < 4 and time.monotonic() < deadline:
-                    time.sleep(.5)
+                    read_at = time.monotonic() + UPLOAD_REREAD
+                rows = spool.next_rows(turn, size if batches else 1, skip)
+                turn += 1
+                if not rows:
+                    if more:
+                        read_at = time.monotonic()
+                    elif skip - files and retries < 2:
+                        retries += 1
+                        skip &= files
+                        time.sleep(1)
+                    elif background and quiet < 3:
+                        # Native journals are flushed asynchronously: look again shortly.
+                        quiet += 1
+                        time.sleep(.5)
+                        read_at = time.monotonic()
+                    else:
+                        break
+                    continue
+                identifier, endpoint, raw, content_type = rows[0]
+                many = len(rows) > 1
+                try:
+                    if content_type:
+                        timeout = min(60, 2 + len(raw) / MAX_BODY)
+                    else:
+                        timeout = 8 if background else 30
+                    if deadline is not None:
+                        remaining = max(.1, deadline - time.monotonic())
+                        # Reserve time for text queued during a failed blob
+                        # transfer instead of consuming the whole hook budget.
+                        timeout = min(timeout, remaining / 2 if content_type else remaining)
+                    revisions = [] if check_revision and endpoint == '/episodes' else None
+                    body = (b'{"episodes":[' + b','.join(row[2] for row in rows) + b']}' if many
+                            else raw if content_type else json.loads(raw))
+                    answer = http(config, endpoint + '/batch' if many else endpoint, body, timeout=timeout,
+                                  **({'content_type': content_type} if content_type else {}),
+                                  **({'on_revision': revisions.append} if revisions is not None else {}))
+                    results = answer.get('results') if many and isinstance(answer, dict) else [{}]
+                    if not isinstance(results, list) or len(results) != len(rows):
+                        batches = False
+                        continue
+                except (OSError, ValueError, _http_exception()) as exc:
+                    code = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+                    if many and code in (404, 405):
+                        batches = False  # An older service: one record per request.
+                        continue
+                    if many and code in TERMINAL_HTTP:
+                        size = 1  # Find the refused record on its own.
+                        continue
+                    failure = {**upload_error(exc), 'outbox_id': identifier}
+                    if code == 409 or code in TERMINAL_HTTP:
+                        results = [{'status': code}]
+                    else:
+                        with contextlib.suppress(sqlite3.Error):
+                            spool.db.execute('UPDATE outbox SET error=? WHERE id=?', (
+                                'http_' + str(code) if code else failure['category'], identifier))
+                            spool.commit()
+                        if many:
+                            size = max(1, size // 4)
+                        else:
+                            skip.add(identifier)
+                            if content_type:
+                                files.add(identifier)
+                                continue
+                        failures += 1
+                        # An answering service may refuse several records in a row.
+                        if failures >= UPLOAD_FAILURES * (10 if code else 1):
+                            # The service is unreachable: still capture the rest of the journal
+                            # locally (bounded by the hook deadline) so nothing waits on uploads.
+                            while background and more and time.monotonic() < deadline:
+                                more = spool.reconcile_all(limit=RECONCILE_SLICE)
+                                spool.commit()
+                            break
+                        time.sleep(min(2, .25 * 2 ** (failures - 1)))
+                        continue
+                if revisions and valid_client_revision(revisions[0]):
+                    observe_client_revision(spool, revisions[0])
+                    check_revision = False
+                for (identifier, *_), result in zip(rows, results):
+                    status = result.get('status')
+                    if status is None:
+                        spool.db.execute('DELETE FROM outbox WHERE id=?', (identifier,))
+                    else:
+                        # Immutable collisions and refused records remain visible, never
+                        # acknowledged/deleted, and later records keep uploading.
+                        failure = failure or {'category': 'http', 'http_status': status, 'outbox_id': identifier}
+                        spool.db.execute('UPDATE outbox SET state=?,error=? WHERE id=?', (
+                            'conflict' if status == 409 else 'rejected', 'http_' + str(status), identifier))
+                spool.commit()
+                failures, quiet, size = 0, 0, min(UPLOAD_BATCH, size * 2)
+                if background:
+                    deadline = min(started + UPLOAD_LIFETIME, time.monotonic() + UPLOAD_IDLE)
             counts = dict(spool.db.execute('SELECT state,count(*) FROM outbox GROUP BY state'))
             if background and time.monotonic() + .1 < deadline:
                 reclaim_spool_pages(spool.db, deadline)
             return {'pending': counts.get('pending', 0), 'conflicts': counts.get('conflict', 0),
                     **({'rejected': counts['rejected']} if counts.get('rejected') else {}),
-                    **({'error': failure} if failure else {})}
+                    **({'error': failure} if failure and any(counts.values()) else {})}
         finally:
             spool.close()
 
@@ -1091,6 +1252,28 @@ def processing_notice(spool, conversation, hours, *, budget):
     state['stall_notice'] = now
     save_recall_state(spool, conversation, state)
     return notice
+
+
+def delivery_notice(spool, budget):
+    """One line, only while this machine holds messages the service has not received."""
+    own, late, unread = Path(spool.config_path), 0, 0
+    names = ('pi', 'omp', 'claude', 'codex', 'agy')
+    paths = [own.parent.parent / name / own.name for name in names] if own.parent.name in names else [own]
+    for path in paths:
+        with contextlib.suppress(sqlite3.Error):
+            if path == own:
+                lag = spool.lag()
+            else:
+                other = Spool.__new__(Spool)
+                other.db = sqlite3.connect(path.with_suffix('.bridge.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=.05)
+                with contextlib.closing(other.db):
+                    lag = other.lag()
+            late, unread = late + lag['late_messages'], unread + lag['unread_journals']
+    if not late and not unread:
+        return ''
+    held = ' and '.join(part for part in (f'{late} messages' if late else '', f'{unread} unread chats' if unread else '') if part)
+    notice = f'Memento notice: {held} from this machine not uploaded yet; recall can miss recent history.'
+    return notice if len(notice) <= budget else ''
 
 
 def attach_pending_client_notice(spool, result, budget, notice_in_context):
@@ -1458,6 +1641,10 @@ def automatic(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, not
     turn, waiter = turn or uuid4().hex, uuid4().hex
     remaining = max(0, min(CONTEXT_BYTES, budget))
     try:
+        behind = delivery_notice(spool, remaining)
+        if behind and notice_in_context:
+            remaining -= len(behind) + 1
+            budget = remaining
         result = _automatic(spool, conversation, query, cwd, budget=budget,
             notice_in_context=notice_in_context, harness=harness, turn=turn, waiter=waiter)
         if result.get('shown'):
@@ -1480,6 +1667,8 @@ def automatic(spool, conversation, query, cwd=None, *, budget=CONTEXT_BYTES, not
         state = recall_state(spool, conversation)
         if state.get('turn') == turn and (state.get('owner') or state.get('ready')):
             result['recall_token'] = state['latest']['token']
+        if behind:
+            result['update_notice'] = '\n'.join(part for part in (behind, result.get('update_notice')) if part)
         return result
     except BaseException:
         spool.db.rollback()

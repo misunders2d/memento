@@ -65,6 +65,7 @@ def test_import_upload_marks_old_prefix_eligible_while_later_live_capture_stays_
             return result
 
         monkeypatch.setattr(bridge, 'http', accepted)
+        monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 1)
         assert bridge.upload(config_path, config) == {'pending': 0, 'conflicts': 0}
         state = SimpleNamespace(store=store, retrieval=None, cold_runtime=None, cold=None,
                                 drive_reauthorization_required=False)
@@ -72,8 +73,10 @@ def test_import_upload_marks_old_prefix_eligible_while_later_live_capture_stays_
         store.capture(dict(source='other-device', conversation_id='other-conversation', event_id='other',
             kind='user', text='Unrelated live work.', occurred_at=None, metadata={}))
         receipt = operational_status(state, source=source)['extraction']['progress']
+        # Raw copies follow the boundary; extraction never reads them.
         assert receipt == [dict(source=source, conversation_id='conversation', cursor=0, offset=0,
-                                compact_through=boundary[0], latest_seq=boundary[0] + 1)]
+                                compact_through=boundary[0], latest_seq=receipt[0]['latest_seq'])]
+        assert receipt[0]['latest_seq'] > boundary[0]
         task = processing.claim(agent='synthetic', timezone_name='UTC', now=datetime.now(timezone.utc))['work'][0]
         assert [window['text'] for window in task['input']['windows']] == ['Imported finite evidence.']
         _, context = processing._leased(task['id'], task['owner'])
