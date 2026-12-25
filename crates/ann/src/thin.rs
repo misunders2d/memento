@@ -127,7 +127,12 @@ impl Projection {
         }
         // The place is written after the index: a crash repeats work and never skips any.
         shard.save(true)?;
-        at.save(&shard.path)
+        at.save(&shard.path)?;
+        // Points put back are searched one by one until they are in a graph.
+        if !at.drop && optimize(&shard.current()?.0)? {
+            shard.save(true)?;
+        }
+        Ok(())
     }
     fn thin_batch(&self, from: i64, drop: bool, reader: &mut Reader) -> Result<Option<i64>> {
         // A piece and its text never change, so they are read before anything waits.
