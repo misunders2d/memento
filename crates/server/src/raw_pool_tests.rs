@@ -566,6 +566,16 @@ fn an_original_statement_wins_over_what_repeats_it_later_in_its_chat() {
             }
         }
     }
+    // What was said and is near counts more than a summary that alone holds the words.
+    let f = Fixture::new();
+    let near = chat(&f, "near", "user", "Tell me if the oven firmware matters here", true, Some(0.93), 0);
+    chat(&f, "summary", "user", &summary, true, Some(0.95), -1);
+    searchable(&f);
+    for query in ["Pi Roam", "check whether the kiln updates matter for us"] {
+        let rows = ask(&f, query, "normal", 10);
+        let shown: Vec<_> = rows.iter().filter(|row| row["conversation_id"] == "long chat").collect();
+        assert_eq!(shown[0]["episode_id"], near, "{query}: {shown:?}");
+    }
     // A summary is still better than nothing when it alone holds the words.
     let f = Fixture::new();
     let alone = chat(&f, "summary", "user", &summary, true, None, 0);

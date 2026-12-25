@@ -101,10 +101,14 @@ impl Retrieval {
             searched => searched?,
         }
         let mut exact = Vec::new();
-        for (id, at) in said {
+        let mut exact_aside = HashSet::new();
+        for (id, at, aside) in said {
             let Some(historical) = Self::raw_fallback_state(tx, &id)? else { continue };
             if let Some(mut row) = records::passage_at(tx, &id, at, historical)? {
                 records::merge(&mut row, json!({"score":TEXT_FLOOR+0.25,"cosine":null,"match":"keyword"}));
+                if aside {
+                    exact_aside.insert(id);
+                }
                 exact.push(row);
             }
         }
@@ -119,14 +123,20 @@ impl Retrieval {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((episode, seq, aside)) = found else { continue };
+            let Some((episode, seq, mut aside)) = found else { continue };
             let Some(historical) = Self::raw_fallback_state(tx, &episode)? else { continue };
             let Some(mut row) = hydrate(tx, &hit, historical)? else { continue };
             if just_asked(tx, &request.query, &row)? {
                 continue;
             }
+            let is_aside = |whole: &Value| exact_aside.contains(whole["episode_id"].as_str().unwrap_or(""));
+            if !aside {
+                // Something said that is near counts more than a summary holding the words.
+                exact.retain(|whole| chat(whole) != chat(&row) || !is_aside(whole));
+            }
             // The message of this chat that holds the words is shown at this place.
             if let Some(whole) = exact.iter_mut().find(|whole| chat(whole) == chat(&row)) {
+                aside = is_aside(whole);
                 if whole["episode_id"] == row["episode_id"] {
                     records::merge(whole, json!({"score":hit.cosine+0.25,"cosine":hit.cosine,"match":"hybrid"}));
                 }
@@ -175,7 +185,7 @@ impl Retrieval {
         query: &[String],
         until: Instant,
         limit: usize,
-        found: &mut Vec<(String, usize)>,
+        found: &mut Vec<(String, usize, bool)>,
     ) -> Result<()> {
         let db = inputs.db;
         let asked: HashSet<&str> = query.iter().map(String::as_str).collect();
@@ -219,8 +229,8 @@ impl Retrieval {
                 (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
             if let Some(chat) = chats.iter().position(|chat| chat.0 == source && chat.1 == conversation) {
                 older.push((chat, seq, id));
-            } else if let Some((at, _)) = at(seq)? {
-                found.push((id, at));
+            } else if let Some((at, aside)) = at(seq)? {
+                found.push((id, at, aside));
                 chats.push((source, conversation, seq));
             }
         }
@@ -228,7 +238,7 @@ impl Retrieval {
             let mut first = vec![false; found.len()];
             for (chat, seq, id) in older.into_iter().rev() {
                 if !first[chat] && let Some((at, false)) = at(seq)? {
-                    (found[chat], first[chat]) = ((id, at), true);
+                    (found[chat], first[chat]) = ((id, at, false), true);
                 }
             }
             return Ok(());
@@ -244,7 +254,7 @@ impl Retrieval {
             let mut rows = first.query(params![words, source, conversation, seq])?;
             while let Some(row) = rows.next()? {
                 if let Some((at, false)) = at(row.get(0)?)? {
-                    *found = (row.get(1)?, at);
+                    *found = (row.get(1)?, at, false);
                     break;
                 }
             }

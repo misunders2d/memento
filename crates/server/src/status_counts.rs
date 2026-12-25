@@ -30,7 +30,7 @@ const REST_MESSAGES: f64 = 10.;
 /// Sources remembered at once; the source is free text from the caller.
 const SOURCES: usize = 64;
 /// Rename when a part changes its meaning, so that no older count is shown for it.
-const FILE: &str = "status-counts-v1.json";
+const FILE: &str = "status-counts-v2.json";
 const INDEX: [(&str, Part); 1] =
     [("indexing", |db, _, _| crate::indexing::status(db, None, false, false, false))];
 const MESSAGES: [(&str, Part); 1] = [("messages", |db, _, _| crate::indexing::waiting_messages(db))];
