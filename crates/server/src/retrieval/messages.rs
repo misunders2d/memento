@@ -61,13 +61,15 @@ fn place(text: &str, asked: &HashSet<&str>, width: usize) -> Option<usize> {
     None
 }
 /// Whether this message is the question itself, captured a moment ago: not its own answer.
-pub(super) fn just_asked(query: &str, row: &Value) -> bool {
-    let words = |text: &str| positions(text).into_iter().map(|(_, word)| word).collect::<Vec<_>>();
-    row["created_at"]
+/// A row holds a short passage, so the stored text is compared.
+pub(super) fn just_asked(tx: &ReadTxn<'_>, query: &str, row: &Value) -> Result<bool> {
+    let recent = row["created_at"]
         .as_str()
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| Utc::now().signed_duration_since(at) < chrono::Duration::minutes(15))
-        && words(row["text"].as_str().unwrap_or("")) == words(query)
+        .is_some_and(|at| Utc::now().signed_duration_since(at) < chrono::Duration::minutes(15));
+    let Some(episode) = row["episode_id"].as_str().filter(|_| recent) else { return Ok(false) };
+    let words = |text: &str| positions(text).into_iter().map(|(_, word)| word).collect::<Vec<_>>();
+    Ok(tx.original_text(episode)?.is_some_and(|text| words(&text) == words(query)))
 }
 impl Retrieval {
     /// Whether this recall also looks at the messages: an explicit question of two or more
@@ -114,7 +116,7 @@ impl Retrieval {
             }
             let Some(historical) = Self::raw_fallback_state(tx, &episode)? else { continue };
             let Some(mut row) = hydrate(tx, &hit, historical)? else { continue };
-            if just_asked(&request.query, &row) {
+            if just_asked(tx, &request.query, &row)? {
                 continue;
             }
             records::merge(&mut row, json!({"score":hit.cosine,"cosine":hit.cosine,"match":"semantic"}));
@@ -178,6 +180,39 @@ impl Retrieval {
     /// How many of the last places a full result keeps for messages: a memory answers a
     /// question better than the words around it, so the first ones stay.
     pub(super) fn message_places(limit: usize, found: usize) -> usize {
-        found.min(limit.div_ceil(3))
+        found.min(limit.div_ceil(3)).min(limit.saturating_sub(1))
+    }
+    /// Whole-name messages, then memories, the other messages, and last the older passages the
+    /// archive search placed among the memories. A memory shown speaks for the message it came
+    /// from; a place that becomes free this way goes to the next memory.
+    pub(super) fn beside_messages(
+        memories: Vec<Value>,
+        first: Vec<Value>,
+        rest: Vec<Value>,
+        older: Vec<Value>,
+        limit: usize,
+        mut shown: usize,
+    ) -> Vec<Value> {
+        loop {
+            let mut output = first.clone();
+            let memories_shown = &memories[..shown.min(memories.len())];
+            output.extend_from_slice(memories_shown);
+            let cited = |row: &Value| {
+                memories_shown.iter().filter(|old| old["category"] != "entity_context").any(|old| {
+                    old["evidence"].as_array().is_some_and(|e| e.iter().any(|e| e["episode_id"] == row["episode_id"]))
+                })
+            };
+            output.extend(rest.iter().filter(|row| !cited(row)).cloned());
+            for row in &older {
+                if output.iter().all(|old| old["episode_id"] != row["episode_id"]) {
+                    output.push(row.clone());
+                }
+            }
+            if output.len() >= limit || shown >= memories.len() {
+                output.truncate(limit);
+                return output;
+            }
+            shown += limit - output.len();
+        }
     }
 }

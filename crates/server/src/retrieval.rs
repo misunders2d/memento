@@ -1044,8 +1044,6 @@ impl Retrieval {
             0
         };
         let kept = lead + Self::message_places(limit, said.len() - lead);
-        let (full, limit) = (inputs, limit - kept);
-        let inputs = PassInputs { limit, ..inputs };
         let mut emit = Emitter::new(named);
         let emitted = Self::finish_and_emit(
             &inputs, &mut emit, matches, waiting, &keyword_targets, &and_targets, &or_only, clock,
@@ -1131,29 +1129,17 @@ impl Retrieval {
         if !said.is_empty() {
             output.truncate(limit);
             let mut messages = Emitter::new(Vec::new());
-            let rows = Self::finish_rows(&full, said)?;
-            Self::emit_rows(&full, &mut messages, rows, &and_targets, &or_only)?;
-            let mut messages = messages.output;
-            // Passages the archive search placed among the memories come after these.
-            let (older, memories): (Vec<Value>, Vec<Value>) = output.into_iter().partition(|row| row["type"] == "raw_episode");
-            output = memories;
-            let mut rest = messages.split_off(lead.min(messages.len()));
-            // A memory already here speaks for the message it came from.
-            rest.retain(|row| {
-                !output.iter().filter(|old| old["category"] != "entity_context").any(|old| {
-                    old["evidence"].as_array().is_some_and(|e| e.iter().any(|e| e["episode_id"] == row["episode_id"]))
-                })
-            });
-            output.splice(0..0, messages);
-            output.extend(rest);
-            for row in older {
-                if !messages::just_asked(&request.query, &row)
-                    && output.iter().all(|old| old["episode_id"] != row["episode_id"])
-                {
-                    output.push(row);
+            let rows = Self::finish_rows(&inputs, said)?;
+            Self::emit_rows(&inputs, &mut messages, rows, &and_targets, &or_only)?;
+            let mut first = messages.output;
+            let rest = first.split_off(lead.min(first.len()));
+            let mut older = Vec::new();
+            for row in output.extract_if(.., |row| row["type"] == "raw_episode") {
+                if !messages::just_asked(tx, &request.query, &row)? {
+                    older.push(row);
                 }
             }
-            output.truncate(full.limit);
+            output = Self::beside_messages(output, first, rest, older, limit, limit - kept);
         }
         if request.explain {
             Self::explain_positional(&mut output, archive);
