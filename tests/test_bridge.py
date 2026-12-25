@@ -5,9 +5,11 @@ import sqlite3
 import base64
 import builtins
 import contextlib
+import fcntl
 import io
 import http.server
 from http.client import BadStatusLine
+from pathlib import Path
 import threading
 import time
 import tomllib
@@ -2342,3 +2344,106 @@ def test_a_damaged_compressed_chat_is_reported_and_not_counted_as_read(tmp_path)
     assert [row['error'] for row in spool.status()['journal_errors']] == ['unreadable']
     assert spool.db.execute('SELECT fingerprint FROM journals').fetchone() == ('',)
     spool.close()
+
+
+def peer_at(root, harness, url):
+    """One harness as `memento agent add` leaves it, with a message its closed program never sent."""
+    directory = root / harness
+    directory.mkdir(parents=True)
+    (directory / 'bridge.py').write_bytes(Path(bridge.__file__).read_bytes())
+    spool = spool_at(directory, url=url, preset=harness)
+    journal = directory / 'chat.jsonl'
+    journal.write_text(json.dumps({'type': 'message', 'id': harness, 'message': {
+        'role': 'user', 'content': [{'type': 'text', 'text': 'Synthetic words of ' + harness}]}}) + '\n')
+    return directory / 'runner.json', spool, journal
+
+
+def test_an_upload_starts_that_of_closed_harnesses_with_messages_left(tmp_path, monkeypatch):
+    received = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            answer = b'{}' if self.path == '/episodes' else json.dumps(
+                {'results': [{} for _ in received[-1].get('episodes', ())]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+    try:
+        url = f'http://127.0.0.1:{server.server_port}'
+        config, own, _ = peer_at(tmp_path, 'claude', url)
+        queued, spool, _ = peer_at(tmp_path, 'agy', url)
+        spool.episode('agy', 'chat', 'left', 'user', 'Synthetic words left in the queue')
+        spool.commit()
+        spool.close()
+        unread, spool, journal = peer_at(tmp_path, 'omp', url)
+        spool.journal(journal, 'omp', 'chat', defer=True)
+        spool.commit()
+        spool.close()
+        idle, spool, _ = peer_at(tmp_path, 'codex', url)
+        spool.close()
+        busy, spool, _ = peer_at(tmp_path, 'pi', url)
+        spool.episode('pi', 'chat', 'busy', 'user', 'Synthetic words its own upload sends')
+        spool.commit()
+        spool.close()
+        started = []
+        real = bridge.kick
+        monkeypatch.setattr(bridge, 'kick', lambda path, *args, **kwargs: (started.append(path), real(path, *args, **kwargs)))
+        for path in (queued, unread, idle):
+            os.close(os.open(path.with_suffix('.bridge.lock'), os.O_CREAT, 0o600))
+            os.utime(path.with_suffix('.bridge.lock'), (1, 1))
+        with open(busy.with_suffix('.bridge.lock'), 'w') as lock:
+            os.utime(lock.fileno(), (1, 1))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 2)
+            bridge.upload(config, own.config, background=True)
+            # A second run right after starts nothing again.
+            bridge.upload(config, own.config, background=True)
+        assert sorted(started) == sorted((queued, unread))
+        until = time.monotonic() + 15
+        while time.monotonic() < until and any(map(bridge.left_behind, (
+                path.with_suffix('.bridge.sqlite3') for path in (queued, unread)))):
+            time.sleep(.05)
+        said = json.dumps(received)
+        assert 'left in the queue' in said and 'Synthetic words of omp' in said and 'its own upload sends' not in said
+    finally:
+        own.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_upload_that_was_started_for_a_closed_harness_or_failed_starts_no_other(tmp_path, monkeypatch):
+    config, own, _ = peer_at(tmp_path, 'claude', 'http://127.0.0.1:1')
+    closed, spool, _ = peer_at(tmp_path, 'agy', 'http://127.0.0.1:1')
+    spool.episode('agy', 'chat', 'left', 'user', 'Synthetic words left in the queue')
+    spool.commit()
+    spool.close()
+    monkeypatch.setattr(bridge, 'kick', lambda *args, **kwargs: pytest.fail('no other upload'))
+    monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 1)
+    lock = closed.with_suffix('.bridge.lock')
+    lock.touch()
+    os.utime(lock, (1, 1))
+    monkeypatch.setenv('MEMENTO_SWEPT', '1')
+    bridge.upload(config, own.config, background=True)
+    monkeypatch.delenv('MEMENTO_SWEPT')
+    # The service does not answer: whoever delivers first tells it is back.
+    own.episode('claude', 'chat', 'own', 'user', 'Synthetic words nobody takes')
+    own.commit()
+    monkeypatch.setattr(bridge, 'UPLOAD_IDLE', 3)
+    assert bridge.upload(config, own.config, background=True)['pending'] == 1
+    own.close()
+
+
+def test_a_queue_kept_by_an_older_client_counts_as_left_behind(tmp_path):
+    spool = tmp_path / 'runner.bridge.sqlite3'
+    with contextlib.closing(sqlite3.connect(spool)) as db:
+        db.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY,state TEXT)")
+        db.execute("CREATE TABLE journals(path TEXT PRIMARY KEY,harness TEXT,conversation TEXT,offset INTEGER)")
+        db.commit()
+    assert bridge.left_behind(spool)
