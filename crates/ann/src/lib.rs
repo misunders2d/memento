@@ -1,6 +1,7 @@
 //! Disposable native hot/cold vector indexes. SQLite remains the sole authority.
 pub mod discovery;
 pub mod eligibility;
+pub mod unsaid;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
     AcornSearchParams, BoolIndexParams, CreateIndex, DEFAULT_VECTOR_NAME, Distance, EdgeConfig,
@@ -539,7 +540,12 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ProjectionRow>> 
 
 fn points(tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result<Vec<PointStructPersisted>> {
     let mut points = Vec::with_capacity(rows.len());
+    let mut blank = tx.sql().prepare_cached("SELECT 1 FROM episode_chunks WHERE id=? AND start=end")?;
     for row in rows {
+        // It only says that a message without words is done; thousands would be equally near.
+        if row.kind == "episode" && blank.exists([&row.target])? {
+            continue;
+        }
         let vector = row.embedding.values();
         let norm: f64 = vector.iter().map(|v| f64::from(*v).powi(2)).sum();
         if !norm.is_finite() || norm <= 0.0 {
