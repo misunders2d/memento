@@ -764,9 +764,11 @@ fn wr_compare(seed: u64, index: WrIndex, requests: usize) {
     }
     let (mut before, mut after, mut delivered, mut kinds) = (0, 0, 0, std::collections::BTreeSet::new());
     let (mut stored, mut added) = (0, 0);
+    // Explicit questions: they look at all that waits when no memory answers them.
+    let (mut asked_before, mut asked_after) = (0, 0);
     for n in 0..requests {
         let automatic = behind || sc_rng(&mut state) % 3 != 0;
-        let mut query = wr_text(&mut state, 1 + n % 4);
+        let mut query = wr_text(&mut state, 1 + n % 7);
         if n % 5 == 0 {
             query = format!("{query} {}", wr_pick(&mut state, WR_NAMES).0);
         }
@@ -789,6 +791,9 @@ fn wr_compare(seed: u64, index: WrIndex, requests: usize) {
         if automatic {
             before += same.read_before;
             after += same.read_after;
+        } else {
+            asked_before += same.read_before;
+            asked_after += same.read_after;
         }
         stored += same.stored;
         added += same.added;
@@ -798,6 +803,7 @@ fn wr_compare(seed: u64, index: WrIndex, requests: usize) {
         }
     }
     println!("WAITING_ROWS {}", json!({"seed": seed, "index": format!("{index:?}"), "read_before": before, "read_after": after,
+        "asked_before": asked_before, "asked_after": asked_after,
         "stored_vectors": stored, "added": added, "delivered": delivered, "kinds": kinds}));
     // The store must exercise what waits, and waiting must be worth it.
     assert!(delivered > requests, "{delivered}");
@@ -821,6 +827,41 @@ fn reading_only_needed_memories_delivers_the_same_rows_from_a_lagging_index() {
 #[test]
 fn reading_only_needed_memories_delivers_the_same_rows_while_the_index_moves_on() {
     wr_compare(0xa24b_aed4_963e_e407, WrIndex::MovesOn, 60);
+}
+// Most memories tell what happened once. When none of the best answers a question, the rest are
+// looked at for behavioral lessons, which no scorer judges; the others are not read for that.
+#[test]
+fn a_question_no_memory_answers_reads_only_the_experiences_that_can_be_delivered() {
+    let mut state = wr_seed(0x3c6e_f372_fe94_f82b);
+    let mut f = wr_fixture(&mut state);
+    let near = wr_vector(&mut state);
+    for i in 0..150 {
+        let text = wr_text(&mut state, 9);
+        // Each a little farther away: all of one distance are read together.
+        let mut vector = near.map(|x| x * (1. - i as f32 / 1000.).sqrt());
+        vector[700] = (i as f32 / 1000.).sqrt();
+        f.add_vector(&text, "experience", "2026-02-01T00:00:00Z", 0.5, &vector, "personal");
+    }
+    gf_rebuild(&f, true);
+    let score = |documents: &[&str], _: Instant| Ok(vec![-20f32; documents.len()]);
+    let run = |query: &str, limit: usize, every: bool| {
+        let request = RecallRequest { query: query.into(), effort: "normal".into(), limit, ..Default::default() };
+        READ_EVERY_HIT.with(|on| on.set(every));
+        HYDRATE_CALLS.with(|n| n.set(0));
+        let rows = Retrieval::passes(&f.projection, &request, &near, Instant::now() + 60 * SECOND, &score, &RecallTimings::default());
+        READ_EVERY_HIT.with(|on| on.set(false));
+        (rows.unwrap().iter().map(wr_stable).collect::<Vec<_>>(), HYDRATE_CALLS.with(std::cell::Cell::get))
+    };
+    let query = "nothing known here";
+    let ((old, all), (new, read)) = (run(query, 40, true), run(query, 40, false));
+    assert_eq!(new, old);
+    assert!(new.iter().any(|row| row["category"] == "behavioral_suggestion"), "{new:?}");
+    assert!(all > 150 && read < 150, "{read} of {all} rows read");
+    // Longer than a name: the reading ends as soon as there are enough rows.
+    let query = "nothing at all is known here";
+    let ((old, all), (new, read)) = (run(query, 10, true), run(query, 10, false));
+    assert_eq!(new, old);
+    assert!(all > 150 && read < 45, "{read} of {all} rows read");
 }
 // The additive keyword step alone, over far more of its rows than whole requests deliver.
 #[test]

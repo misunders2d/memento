@@ -976,12 +976,18 @@ impl Retrieval {
                     .try_fold(false, |yes, v| Ok::<_, Error>(yes || records::meaningful(db, v)?))
             };
             if !meaningful(&matches)? {
-                // What the archive must add depends on every row Hot has.
-                while let Some(hit) = waiting.hits.pop() {
+                // What the archive must add depends on every row Hot has, until they are enough
+                // without it. Those not read then are read below if the result gets to them. A
+                // short name is looked for in all of them (`lead`).
+                let name = messages::short_name(&request.query);
+                let mut enough = false;
+                while !enough && let Some(hit) = waiting.hits.pop() {
                     if let Some((id, row)) =
                         Self::admit_waiting(&inputs, &hit, &keyword_targets, &or_only, &mut waiting.admitted, None)?
                     {
+                        enough = !name && records::meaningful(db, &row)?;
                         matches.insert(id, row);
+                        enough |= !name && matches.len() + gate >= limit;
                     }
                 }
                 need_archive = !meaningful(&matches)? && matches.len() + gate < limit;
@@ -1583,6 +1589,16 @@ impl Retrieval {
             || (hint.file.as_deref())
                 .is_some_and(|sha| emitted.is_some_and(|e| e.other_file(request.automatic, sha)))
         {
+            return Ok(None);
+        }
+        // Nearly every hit that waits is an experience past the scorer's shortlist. Reading each
+        // one to find that out took seconds for a question no memory answers.
+        if score.is_some()
+            && hit.memory_type.as_deref() == Some("experience")
+            && (!keyword_targets.contains(&hint.id) || or_only.contains(&hint.id))
+            && (hit.kind == "candidate" || (hit.kind == "node" && behavior(db, &hint.id)?.is_none()))
+        {
+            admitted.insert(hint.id);
             return Ok(None);
         }
         let Some((id, record)) = Self::admit(inputs, hit, keyword_targets)? else {

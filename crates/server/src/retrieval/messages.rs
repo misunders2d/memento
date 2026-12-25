@@ -63,6 +63,10 @@ fn place(text: &str, asked: &HashSet<&str>, width: usize) -> Option<usize> {
     }
     None
 }
+/// Whether the question can be a name alone.
+pub(super) fn short_name(query: &str) -> bool {
+    positions(query).len() <= NAME_WORDS
+}
 fn chat(row: &Value) -> [&Value; 2] {
     [&row["source"], &row["conversation_id"]]
 }
@@ -157,7 +161,7 @@ impl Retrieval {
                 Some(_) => {}
             }
         }
-        let lead = if query.len() <= NAME_WORDS { exact.len() } else { 0 };
+        let lead = if short_name(&request.query) { exact.len() } else { 0 };
         let mut turns = exact.split_off(lead).into_iter();
         let mut rows = exact;
         for (.., row) in chats {
