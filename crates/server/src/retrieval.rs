@@ -1,4 +1,5 @@
 //! Relevance-first native recall. All index/payload/hydration reads share one authority cut.
+mod messages;
 mod union;
 use crate::{
     Recall, RecallRequest, anchors,
@@ -23,6 +24,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+/// The most words a question may have to be read as one name.
+const NAME_WORDS: usize = 4;
 const TEXT_FLOOR: f64 = 0.685;
 const AUTO_FLOOR: f64 = 0.66;
 const AUDIO_FLOOR: f64 = 0.645;
@@ -646,12 +649,17 @@ impl Retrieval {
                     // The archive is searched beside the work on Hot rows, and for two thirds
                     // of the time left: the rest is for reading and scoring what it found.
                     // Whatever keeps it from finishing costs its rows, never this result.
-                    let search = archive.then(|| {
+                    let now = Instant::now();
+                    let left = deadline.saturating_duration_since(now);
+                    let search = if archive {
                         let (n, pool) = Self::archive_ask(request);
-                        let now = Instant::now();
-                        let left = deadline.saturating_duration_since(now);
-                        projection.search_archive(vector, n, pool, now + left * 2 / 3)
-                    });
+                        Some(projection.search_archive(vector, n, pool, now + left * 2 / 3))
+                    } else {
+                        Self::asks_messages(request, hot.period.is_some()).then(|| {
+                            let until = now + messages::GLANCE.min(left / 3);
+                            projection.glance_archive(vector, MAX_CANDIDATES, Pool::RawFallback, until)
+                        })
+                    };
                     Self::current_owned_scored(
                         tx,
                         Some(projection),
@@ -824,7 +832,9 @@ impl Retrieval {
             hot,
             || {
                 let (n, pool) = Self::archive_ask(request);
-                view.search(Tier::Cold, vector, n, "episode", pool, None, None)
+                let hits = view.search(Tier::Cold, vector, n, "episode", pool, None, None);
+                // As in a real request, a quick look that finds no archive finds nothing.
+                if archive { hits } else { Ok(hits.unwrap_or_default()) }
             },
             request,
             vector,
@@ -981,6 +991,13 @@ impl Retrieval {
             && !request.automatic
             && scope.is_none()
             && period.is_none();
+        // The nearest messages also stand on their own below, beside the memories.
+        let near = RefCell::new(Vec::new());
+        let archived = || {
+            let hits = archived()?;
+            near.borrow_mut().extend(hits.iter().take(MAX_CANDIDATES).cloned());
+            Ok(hits)
+        };
         if deep || (need_archive && archive) {
             // Raw passages only add to the rows above. Their own earlier time limit keeps
             // enough to deliver those when reading or scoring passages takes too long.
@@ -1001,9 +1018,32 @@ impl Retrieval {
                 }
                 raw => raw?,
             }
+        } else if !archive && !need_archive && Self::asks_messages(request, period.is_some()) {
+            archived()?;
+            clock = timings.lap(Stage::SearchCold, clock);
         } else {
             drop(archived);
         }
+        // Messages themselves keep some of the last places. A name only half known here ("Pi"
+        // for "Pi Roam") is no answer, so messages holding the whole name come before it.
+        let (said, whole) =
+            if need_archive && !archive { (Vec::new(), 0) } else { Self::messages(&inputs, near.take())? };
+        clock = timings.lap(Stage::Messages, clock);
+        timings.count(Count::Messages, said.len());
+        let asked = unicode::name_tokens(&request.query);
+        let known = |row: &&Value| {
+            if row["tier"] == "raw" {
+                return false;
+            }
+            let words = unicode::name_tokens(row["text"].as_str().unwrap_or(""));
+            asked.iter().all(|word| words.contains(word))
+        };
+        let lead = if whole > 0 && !named.iter().chain(matches.values()).any(|row| known(&row)) {
+            whole.min(limit.div_ceil(2))
+        } else {
+            0
+        };
+        let kept = lead + Self::message_places(limit, said.len() - lead);
         let mut emit = Emitter::new(named);
         let emitted = Self::finish_and_emit(
             &inputs, &mut emit, matches, waiting, &keyword_targets, &and_targets, &or_only, clock,
@@ -1086,6 +1126,21 @@ impl Retrieval {
             cap_parked(db, &mut emit.output, held, limit)?;
         }
         let mut output = emit.output;
+        if !said.is_empty() {
+            output.truncate(limit);
+            let mut messages = Emitter::new(Vec::new());
+            let rows = Self::finish_rows(&inputs, said)?;
+            Self::emit_rows(&inputs, &mut messages, rows, &and_targets, &or_only)?;
+            let mut first = messages.output;
+            let rest = first.split_off(lead.min(first.len()));
+            let mut older = Vec::new();
+            for row in output.extract_if(.., |row| row["type"] == "raw_episode") {
+                if !messages::just_asked(tx, &request.query, &row)? {
+                    older.push(row);
+                }
+            }
+            output = Self::beside_messages(output, first, rest, older, limit, limit - kept);
+        }
         if request.explain {
             Self::explain_positional(&mut output, archive);
         }
@@ -2374,7 +2429,13 @@ impl Retrieval {
                 timings.lap(Stage::NameAnchors, start);
                 timings.absorb_notes(false);
                 let mut rows = named?.anchors;
-                if rows.len() != request.limit {
+                // "Pi" does not answer "Pi Roam": the full search may know the whole name.
+                let asked = unicode::name_tokens(&request.query);
+                let whole = rows.iter().any(|row| {
+                    let words = unicode::name_tokens(row["text"].as_str().unwrap_or(""));
+                    asked.iter().all(|word| words.contains(word))
+                });
+                if rows.len() != request.limit || !whole && asked.len() <= NAME_WORDS {
                     return Ok(None);
                 }
                 if request.explain {
@@ -2486,6 +2547,8 @@ impl Recall for Retrieval {
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
+        // Indexing and attachments start nothing new until this answer is out.
+        let _live = self.model.live();
         if let Some(rows) = Self::early_names(&self.store, request, deadline, timings)? {
             return Ok(rows);
         }

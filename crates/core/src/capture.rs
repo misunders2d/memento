@@ -4,7 +4,7 @@ use crate::{
     now_utc, raw, utc_time,
 };
 use regex::Regex;
-use rusqlite::{OptionalExtension, params, types::Value as SqlValue};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{io::Cursor, sync::LazyLock};
@@ -87,12 +87,11 @@ struct Prior {
     sha: Option<String>,
 }
 fn prior(
-    tx: &WriteTxn<'_, '_>,
+    db: &Connection,
     input: &EpisodeInput,
     encoded: &str,
 ) -> Result<Option<CaptureResult>> {
-    let old = tx
-        .sql()
+    let old = db
         .query_row("SELECT id,source,event_id,conversation_id,kind,text,occurred_at,metadata,text_sha256 FROM \
             episodes WHERE source=? AND event_id=?", params![input.source, input.event_id], |r| {
             Ok(Prior {
@@ -183,52 +182,130 @@ fn elide(
         artifacts,
     ))
 }
+/// Separates a refusal of this one record from a failure of the service.
+fn refusal<T>(result: Result<T>) -> Result<Result<T>> {
+    match result {
+        Err(error @ (Error::Validation(_) | Error::Conflict(_))) => Ok(Err(error)),
+        Err(error) => Err(error),
+        Ok(value) => Ok(Ok(value)),
+    }
+}
+fn insert(
+    tx: &WriteTxn<'_, '_>,
+    input: &EpisodeInput,
+    encoded: &str,
+    (text, runs, sha, artifacts): (String, Option<String>, Option<String>, Vec<BlobInfo>),
+    references: &[Reference],
+) -> Result<CaptureResult> {
+    for artifact in artifacts {
+        tx.register_blob(&artifact, "application/x-memento-raw-run")?;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let captured = now_utc();
+    tx.sql().execute(
+        "INSERT INTO \
+            episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at,text_runs,text_sha256) \
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            id,
+            input.source,
+            input.event_id,
+            input.conversation_id,
+            input.kind,
+            text,
+            input.occurred_at,
+            encoded,
+            captured,
+            runs,
+            sha
+        ],
+    )?;
+    let seq = tx.sql().last_insert_rowid();
+    record_references(tx, &id, references)?;
+    tx.sql().execute(
+        "INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at) \
+            VALUES(?,?,?,?) ON CONFLICT(source,conversation_id) DO UPDATE SET \
+            latest_seq=excluded.latest_seq,latest_at=excluded.latest_at",
+        params![input.source, input.conversation_id, seq, captured],
+    )?;
+    Ok(CaptureResult { id, created: true })
+}
 impl Store {
     pub fn capture(&self, input: EpisodeInput) -> Result<CaptureResult> {
-        let input = input.normalize()?;
-        let encoded = metadata(&input.metadata)?;
-        // Reject an existing changed identity before producing any physical artifacts.
-        if let Some(result) = self.write(|tx| prior(tx, &input, &encoded))? {
-            return Ok(result);
+        self.capture_batch(vec![input])?.remove(0)
+    }
+    /// Stores the records in order in one turn of the single writer. A refused record
+    /// (invalid, or an identity already holding different evidence) has its own error and
+    /// never stops the others; any other failure stores nothing.
+    pub fn capture_batch(&self, inputs: Vec<EpisodeInput>) -> Result<Vec<Result<CaptureResult>>> {
+        struct New {
+            input: EpisodeInput,
+            encoded: String,
+            elided: (String, Option<String>, Option<String>, Vec<BlobInfo>),
+            references: Vec<Reference>,
         }
-        let (text, runs, sha, artifacts) = elide(self, &input)?;
-        let references = captured_references(&input)?;
+        enum Step {
+            Done(Result<CaptureResult>),
+            Insert(Box<New>),
+        }
+        // Without the writer: a repeated or changed identity produces no physical artifacts.
+        let known = self.read(|tx| {
+            inputs
+                .into_iter()
+                .map(|input| {
+                    refusal((|| {
+                        let input = input.normalize()?;
+                        let encoded = metadata(&input.metadata)?;
+                        let old = prior(tx.sql(), &input, &encoded)?;
+                        Ok((input, encoded, old))
+                    })())
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut steps = Vec::new();
+        for item in known {
+            steps.push(match item {
+                Err(error) => Step::Done(Err(error)),
+                Ok((_, _, Some(old))) => Step::Done(Ok(old)),
+                Ok((input, encoded, None)) => {
+                    match refusal((|| Ok((elide(self, &input)?, captured_references(&input)?)))())? {
+                        Err(error) => Step::Done(Err(error)),
+                        Ok((elided, references)) => Step::Insert(Box::new(New {
+                            input,
+                            encoded,
+                            elided,
+                            references,
+                        })),
+                    }
+                }
+            });
+        }
+        if steps.iter().all(|step| matches!(step, Step::Done(_))) {
+            return Ok(steps
+                .into_iter()
+                .filter_map(|step| match step {
+                    Step::Done(result) => Some(result),
+                    Step::Insert(_) => None,
+                })
+                .collect());
+        }
         self.write(|tx| {
-            if let Some(result) = prior(tx, &input, &encoded)? {
-                return Ok(result);
-            }
-            for artifact in artifacts {
-                tx.register_blob(&artifact, "application/x-memento-raw-run")?;
-            }
-            let id = uuid::Uuid::new_v4().simple().to_string();
-            let captured = now_utc();
-            tx.sql().execute(
-                "INSERT INTO \
-                    episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at,text_runs,text_sha256) \
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                params![
-                    id,
-                    input.source,
-                    input.event_id,
-                    input.conversation_id,
-                    input.kind,
-                    text,
-                    input.occurred_at,
-                    encoded,
-                    captured,
-                    runs,
-                    sha
-                ],
-            )?;
-            let seq = tx.sql().last_insert_rowid();
-            record_references(tx, &id, &references)?;
-            tx.sql().execute(
-                "INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at) \
-                    VALUES(?,?,?,?) ON CONFLICT(source,conversation_id) DO UPDATE SET \
-                    latest_seq=excluded.latest_seq,latest_at=excluded.latest_at",
-                params![input.source, input.conversation_id, seq, captured],
-            )?;
-            Ok(CaptureResult { id, created: true })
+            steps
+                .into_iter()
+                .map(|step| match step {
+                    Step::Done(result) => Ok(result),
+                    Step::Insert(new) => {
+                        match refusal(prior(tx.sql(), &new.input, &new.encoded))? {
+                            Err(error) => Ok(Err(error)),
+                            Ok(Some(old)) => Ok(Ok(old)),
+                            Ok(None) => {
+                                insert(tx, &new.input, &new.encoded, new.elided, &new.references)
+                                    .map(Ok)
+                            }
+                        }
+                    }
+                })
+                .collect()
         })
     }
     pub fn episode(&self, id: &str) -> Result<Option<Value>> {

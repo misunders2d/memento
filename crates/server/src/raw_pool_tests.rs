@@ -385,3 +385,131 @@ fn raw_pool_curated_answer_does_not_wait_for_cold_or_mix_unscoped_raw() {
         assert!(!f.projection.ready(Tier::Cold));
     }
 }
+
+fn say(f: &Fixture, event: &str, conversation: &str, kind: &str, text: &str) -> String {
+    f.store.capture(serde_json::from_value(json!({
+        "source":"native:synthetic:pi", "event_id":event, "conversation_id":conversation,
+        "kind":kind, "text":text, "metadata":{}
+    })).unwrap()).unwrap().id
+}
+fn ask(f: &Fixture, query: &str, effort: &str, limit: usize) -> Vec<Value> {
+    let mut vector = [0.; 768];
+    vector[0] = 1.;
+    let request = RecallRequest { query: query.into(), effort: effort.into(), limit, ..Default::default() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let timings = RecallTimings::default();
+    if let Some(rows) = Retrieval::explicit_names(&f.projection, &request, deadline, &timings).unwrap() {
+        return rows;
+    }
+    // Scores a passage by how many of its words the question has.
+    let words = unicode::name_tokens(query);
+    let score = |docs: &[&str], _: Instant| Ok(docs.iter().map(|doc| {
+        unicode::name_tokens(doc).iter().filter(|word| words.contains(word)).count() as f32 - 2.
+    }).collect());
+    Retrieval::passes(&f.projection, &request, &vector, deadline, &score, &timings).unwrap()
+}
+fn searchable(f: &Fixture) {
+    f.projection.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
+    f.projection.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+}
+
+#[test]
+fn a_two_word_name_finds_the_message_before_entries_that_know_one_word() {
+    let mut f = Fixture::new();
+    for _ in 0..12 {
+        f.add("Pi", "tool", "2026-10-26T00:00:00Z", 1., 0.99, "professional");
+    }
+    searchable(&f);
+    // Captured after the index was built: no vector and no extraction yet.
+    say(&f, "copy", "roaming", "native_record", "Can we enable Pi Roam for travel?");
+    let message = say(&f, "said", "roaming", "user", "Can we enable Pi Roam for travel?");
+    for effort in ["normal", "deep"] {
+        for limit in [1, 2, 5, 10] {
+            let rows = ask(&f, "Pi Roam", effort, limit);
+            assert_eq!(rows[0]["episode_id"], message, "{effort} limit {limit}");
+            assert!(rows.len() <= limit);
+        }
+    }
+}
+
+#[test]
+fn messages_use_only_the_last_places_of_a_result_full_of_memories() {
+    let mut f = Fixture::new();
+    let nodes: Vec<_> = (0..12).map(|i| {
+        f.add(&format!("The orchard gate opens at hour {i}"), "knowledge", "2026-10-26T00:00:00Z", 0.6,
+            0.95 - i as f32 / 100., "personal")
+    }).collect();
+    searchable(&f);
+    let message = say(&f, "said", "chat", "user", "remind me when the orchard gate opens, I always forget");
+    // Raw copies and other people's words in the same chat take no place of their own.
+    for i in 0..5 {
+        say(&f, &format!("copy{i}"), "chat", "native_record", "when the orchard gate opens");
+        say(&f, &format!("echo{i}"), "chat", "assistant", &format!("orchard gate, note {i}"));
+    }
+    let rows = ask(&f, "remind me when the orchard gate opens", "normal", 10);
+    let raw: Vec<usize> = (0..rows.len()).filter(|i| rows[*i]["tier"] == "raw").collect();
+    assert_eq!(rows.iter().take(7).map(key).collect::<Vec<_>>(), nodes[..7].iter().collect::<Vec<_>>());
+    assert!(!raw.is_empty() && raw.iter().all(|i| *i >= 7), "{raw:?}");
+    assert_eq!(rows[raw[0]]["episode_id"], message);
+}
+
+#[test]
+fn a_quoted_message_is_found_behind_newer_ones_with_the_same_common_words() {
+    let f = Fixture::new();
+    let message = say(&f, "said", "old chat", "user", "save them to the project's working folder for now");
+    for i in 0..400 {
+        say(&f, &format!("new{i}"), &format!("new{i}"), "assistant",
+            &format!("the project {i} is working for them now; I save to a folder when asked, {}", "and more ".repeat(20)));
+    }
+    searchable(&f);
+    let rows = ask(&f, "save them to the project's working folder", "normal", 10);
+    assert_eq!(rows[0]["episode_id"], message);
+    // The question itself, captured a moment ago, is not an answer to it.
+    let asked = say(&f, "asked", "this chat", "user", "Save them to the project's working folder");
+    let rows = ask(&f, "save them to the project's working folder", "normal", 10);
+    assert_eq!(rows[0]["episode_id"], message);
+    assert!(rows.iter().all(|row| row["episode_id"] != asked), "{asked} {rows:?}");
+}
+
+#[test]
+fn places_of_messages_that_memories_already_cite_go_to_the_next_memories() {
+    let mut f = Fixture::new();
+    // Only the messages behind the three best memories hold every word of the question.
+    let nodes: Vec<_> = (0..12).map(|i| {
+        let who = if i < 3 { "for visitors" } else { "for staff" };
+        f.add(&format!("The orchard gate opens at hour {i} {who}"), "knowledge", "2026-10-26T00:00:00Z", 0.6,
+            0.95 - i as f32 / 100., "personal")
+    }).collect();
+    searchable(&f);
+    let question = "the orchard gate opens at hour for visitors";
+    for limit in [10, 12, 5, 1] {
+        let rows = ask(&f, question, "normal", limit);
+        assert_eq!(rows.iter().map(key).collect::<Vec<_>>(), nodes[..limit].iter().collect::<Vec<_>>(), "limit {limit}");
+    }
+    // A message no memory cites still has its place, and the rest is full.
+    let message = say(&f, "said", "chat", "user", "remind me at which hour the orchard gate opens for visitors");
+    let rows = ask(&f, question, "normal", 10);
+    assert_eq!(rows.iter().take(9).map(key).collect::<Vec<_>>(), nodes[..9].iter().collect::<Vec<_>>());
+    assert_eq!((rows.len(), &rows[9]["episode_id"]), (10, &json!(message)));
+}
+
+#[test]
+fn a_long_question_is_not_its_own_answer() {
+    let question = format!("Where did we leave the drying racks {}and who has the key", "after the long rainy week in the old kiln shed ".repeat(8));
+    assert!(question.chars().count() > 300);
+    for indexed in [true, false] {
+        let f = Fixture::new();
+        let answer = raw_point(&f, "answer", ("synthetic", "user", "The drying racks are behind the kiln shed"), json!({}), 0.9, -1).episode;
+        let asked = if indexed {
+            raw_point(&f, "asked", ("synthetic", "user", &question), json!({}), 0.99, -2).episode
+        } else {
+            say(&f, "asked", "this chat", "user", &question)
+        };
+        searchable(&f);
+        for effort in ["normal", "deep"] {
+            let rows = ask(&f, &question, effort, 10);
+            assert_eq!(rows[0]["episode_id"], answer, "indexed {indexed} {effort}");
+            assert!(rows.iter().all(|row| row["episode_id"] != asked), "indexed {indexed} {effort}: {rows:?}");
+        }
+    }
+}

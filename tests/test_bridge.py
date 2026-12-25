@@ -31,6 +31,7 @@ def spool_at(tmp_path, **overrides):
 def single_record_service(monkeypatch):
     """Fakes here accept one record per request; batch tests restore the real size."""
     monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 1)
+    monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 0)
 
 
 def pending(spool, endpoint='/episodes'):
@@ -2219,3 +2220,125 @@ def test_only_one_background_upload_waits_for_a_running_one(tmp_path):
         started = time.monotonic()
         assert bridge.upload(path, config, background=True) is None
         assert time.monotonic() - started < 1 and waiter.is_alive()
+
+
+def test_a_message_written_during_a_long_step_is_sent_without_another_hook(tmp_path, monkeypatch):
+    def line(text):
+        return json.dumps({'type': 'user', 'uuid': text, 'timestamp': '2026-12-25T12:00:00Z',
+                           'message': {'role': 'user', 'content': text}}) + '\n'
+
+    def wait_for(text):
+        until = time.monotonic() + 10
+        while text not in sent and time.monotonic() < until:
+            time.sleep(.02)
+        assert text in sent
+
+    monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 60)
+    monkeypatch.setattr(bridge, 'UPLOAD_REREAD', .2)
+    sent = []
+    monkeypatch.setattr(bridge, 'http', lambda _config, _endpoint, body, **_kwargs: sent.append(body['text']) or {})
+    spool = spool_at(tmp_path)
+    path, config = spool.config_path, spool.config
+    journal = tmp_path / 'chat.jsonl'
+    journal.write_text(line('before the step'))
+    spool.journal(journal, 'claude', 'chat', defer=True)
+    spool.commit()
+    spool.close()
+    run = threading.Thread(target=bridge.upload, args=(path, config), kwargs={'background': True}, daemon=True)
+    run.start()
+    wait_for('before the step')
+    time.sleep(3)  # Everything is delivered and no hook fires while the step runs.
+    with journal.open('a') as stream:
+        stream.write(line('during the step'))
+    wait_for('during the step')
+    # A run that only looks for new messages never holds up an explicit upload.
+    started = time.monotonic()
+    assert bridge.upload(path, config) == {'pending': 0, 'conflicts': 0}
+    run.join(5)
+    assert time.monotonic() - started < 5 and not run.is_alive()
+
+
+def test_a_message_that_timed_out_does_not_wait_behind_a_backlog_of_raw_copies(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, 'UPLOAD_IDLE', 1)
+    sent, failed = [], []
+
+    def http(_config, _endpoint, body, **_kwargs):
+        if body['kind'] == 'user' and not failed:
+            failed.append(body['text'])
+            raise TimeoutError
+        time.sleep(.05)
+        sent.append(body['kind'])
+        return {}
+
+    monkeypatch.setattr(bridge, 'http', http)
+    spool = spool_at(tmp_path)
+    for number in range(80):
+        spool.episode('claude', 'chat', f'raw-{number}', 'native_record', f'raw copy {number}')
+    spool.episode('claude', 'chat', 'message', 'user', 'said now')
+    spool.commit()
+    path, config = spool.config_path, spool.config
+    spool.close()
+    assert bridge.upload(path, config, background=True) == {'pending': 0, 'conflicts': 0}
+    assert failed and len(sent) == 81 and sent.index('user') < 60
+
+
+@pytest.mark.parametrize('place', ['archived', 'compressed', 'archived and compressed'])
+def test_a_codex_chat_moved_before_its_ending_was_read_is_finished(tmp_path, place):
+    import shutil
+    import subprocess
+
+    if place != 'archived' and not shutil.which('zstd'):
+        pytest.skip('zstd is not installed')
+
+    def line(ordinal, text):
+        return json.dumps({'type': 'response_item', 'ordinal': ordinal, 'payload': {
+            'type': 'message', 'role': 'user', 'content': text}}) + '\n'
+
+    spool = spool_at(tmp_path, preset='codex')
+    journal = tmp_path / 'sessions/2026/12/25/rollout-chat.jsonl'
+    journal.parent.mkdir(parents=True)
+    (tmp_path / 'archived_sessions').mkdir()
+    journal.write_text(json.dumps({'type': 'session_meta', 'ordinal': 1, 'payload': {'id': 'chat'}}) + '\n'
+                       + line(2, 'read in time'))
+    spool.journal(journal, 'codex', 'chat')
+    before = pending(spool)
+    with journal.open('a') as stream:
+        stream.write(line(3, 'written just before the move') + line(4, 'the last words'))
+    target = tmp_path / 'archived_sessions' / journal.name if 'archived' in place else journal
+    if target != journal:
+        journal.rename(target)
+    if 'compressed' in place:
+        subprocess.run(['zstd', '-q', '--rm', str(target)], check=True)
+    assert not journal.exists()
+    # An older client had already given this chat up.
+    spool.db.execute("UPDATE journals SET error='missing'")
+    spool.commit()
+    assert spool.unread() == []
+    spool.db.execute('UPDATE journals SET error=NULL')
+    for _ in range(9):
+        spool.reconcile_all(limit=1)
+    texts = [b['text'] for b in pending(spool)[len(before):] if b['kind'] == 'user']
+    assert texts == ['written just before the move', 'the last words']
+    assert spool.unread() == [] and spool.status()['journal_errors'] == []
+    spool.close()
+
+
+def test_a_damaged_compressed_chat_is_reported_and_not_counted_as_read(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which('zstd'):
+        pytest.skip('zstd is not installed')
+    spool = spool_at(tmp_path, preset='codex')
+    journal = tmp_path / 'sessions/rollout-chat.jsonl'
+    journal.parent.mkdir()
+    journal.write_text(''.join(json.dumps({'type': 'response_item', 'ordinal': ordinal, 'payload': {
+        'type': 'message', 'role': 'user', 'content': os.urandom(5000).hex()}}) + '\n' for ordinal in range(100)))
+    spool.journal(journal, 'codex', 'chat', defer=True)
+    subprocess.run(['zstd', '-q', '--rm', str(journal)], check=True)
+    packed = journal.with_name(journal.name + '.zst')
+    packed.write_bytes(packed.read_bytes()[:-200000])
+    spool.reconcile_all()
+    assert [row['error'] for row in spool.status()['journal_errors']] == ['unreadable']
+    assert spool.db.execute('SELECT fingerprint FROM journals').fetchone() == ('',)
+    spool.close()

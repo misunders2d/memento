@@ -514,3 +514,45 @@ fn captured_missing_document_filename_uses_baseline_mime_suffix_for_real_decoder
         assert_eq!(filename, format!("{sha}{suffix}"));
     }
 }
+#[test]
+fn a_batch_keeps_order_and_refuses_only_the_bad_record() {
+    let (_temp, store) = fixture();
+    let first = store.capture(episode("one", "already here")).unwrap().id;
+    let mut invalid = episode("bad time", "never stored");
+    invalid.occurred_at = Some("yesterday".into());
+    let results = store
+        .capture_batch(vec![
+            episode("two", "second"),
+            episode("one", "already here"),
+            episode("one", "different evidence"),
+            invalid,
+            episode("three", "third"),
+            episode("three", "third"),
+        ])
+        .unwrap();
+    assert_eq!(results.len(), 6);
+    assert!(results[0].as_ref().unwrap().created);
+    let known = results[1].as_ref().unwrap();
+    assert!(!known.created && known.id == first);
+    assert!(matches!(results[2], Err(Error::Conflict(_))));
+    assert!(matches!(results[3], Err(Error::Validation(_))));
+    let third = results[4].as_ref().unwrap();
+    let again = results[5].as_ref().unwrap();
+    assert!(third.created && !again.created && third.id == again.id);
+    let (texts, latest) = store
+        .read(|tx| {
+            let mut rows = tx.sql().prepare("SELECT text FROM episodes ORDER BY seq")?;
+            let texts = rows
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let latest = tx.sql().query_row(
+                "SELECT latest_seq=(SELECT max(seq) FROM episodes) FROM processing_progress",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+            Ok((texts, latest))
+        })
+        .unwrap();
+    assert_eq!(texts, ["already here", "second", "third"]);
+    assert!(latest);
+}

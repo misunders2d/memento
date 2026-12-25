@@ -14,7 +14,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -425,6 +425,39 @@ struct Core {
     foreground: Lane<SessionSet>,
     short_queries: Option<Lane<SessionSet>>,
     background: Mutex<SessionSet>,
+    live: Live,
+}
+
+/// Counts the recalls being answered, so background encoding starts nothing beside them.
+#[derive(Default)]
+struct Live {
+    count: Mutex<usize>,
+    done: Condvar,
+}
+impl Live {
+    /// Longest wait before one background encode: an endless row of recalls slows indexing
+    /// down and does not stop it, and a leased attachment job keeps its lease.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    fn enter(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+    fn leave(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.done.notify_all();
+    }
+    fn give_way(&self, patience: Duration) {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.done.wait_timeout_while(count, patience, |count| *count > 0));
+    }
+}
+/// Held while a recall is answered (see `EmbeddingModel::live`).
+pub struct LiveRecall {
+    core: Arc<Core>,
+}
+impl Drop for LiveRecall {
+    fn drop(&mut self) {
+        self.core.live.leave();
+    }
 }
 
 #[derive(Clone)]
@@ -488,11 +521,19 @@ impl EmbeddingModel {
                 foreground,
                 short_queries,
                 background,
+                live: Live::default(),
             }),
         })
     }
     pub fn foreground(&self) -> ForegroundLane {
         ForegroundLane {
+            core: self.core.clone(),
+        }
+    }
+    /// Background encodes wait for the end of the recalls that hold this.
+    pub fn live(&self) -> LiveRecall {
+        self.core.live.enter();
+        LiveRecall {
             core: self.core.clone(),
         }
     }
@@ -682,20 +723,16 @@ impl ForegroundLane {
     }
 }
 impl BackgroundLane {
+    fn lane(&self) -> Result<MutexGuard<'_, SessionSet>> {
+        self.core.live.give_way(Live::PATIENCE);
+        self.core.background.lock().map_err(|_| Error::PoisonedLane)
+    }
     pub fn encode_document(&self, text: &str, title: Option<&str>) -> Result<[f32; DIMENSIONS]> {
-        let mut lane = self
-            .core
-            .background
-            .lock()
-            .map_err(|_| Error::PoisonedLane)?;
+        let mut lane = self.lane()?;
         lane.text(self.core.preprocessor.document(text, title)?)
     }
     pub fn encode_image(&self, path: &Path, budget: u32) -> Result<[f32; DIMENSIONS]> {
-        let mut lane = self
-            .core
-            .background
-            .lock()
-            .map_err(|_| Error::PoisonedLane)?;
+        let mut lane = self.lane()?;
         lane.image(self.core.preprocessor.image(path, budget)?)
     }
     pub fn encode_rgb(
@@ -705,20 +742,39 @@ impl BackgroundLane {
         rgb: &[u8],
         budget: u32,
     ) -> Result<[f32; DIMENSIONS]> {
-        let mut lane = self
-            .core
-            .background
-            .lock()
-            .map_err(|_| Error::PoisonedLane)?;
+        let mut lane = self.lane()?;
         lane.image(self.core.preprocessor.rgb(width, height, rgb, budget)?)
     }
     pub fn encode_audio(&self, samples: &[f32], sample_rate: u32) -> Result<[f32; DIMENSIONS]> {
-        let mut lane = self
-            .core
-            .background
-            .lock()
-            .map_err(|_| Error::PoisonedLane)?;
+        let mut lane = self.lane()?;
         lane.audio(self.core.preprocessor.audio(samples, sample_rate)?)
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    #[test]
+    fn background_work_waits_for_every_live_recall_but_not_for_ever() {
+        let live = Arc::new(Live::default());
+        let far = Duration::from_secs(60);
+        live.give_way(far);
+        live.enter();
+        live.enter();
+        let started = Instant::now();
+        live.give_way(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let (told, went) = std::sync::mpsc::channel();
+        let waiting = live.clone();
+        let thread = std::thread::spawn(move || {
+            waiting.give_way(far);
+            told.send(()).unwrap();
+        });
+        live.leave();
+        assert!(went.recv_timeout(Duration::from_millis(100)).is_err());
+        live.leave();
+        went.recv_timeout(Duration::from_secs(10)).unwrap();
+        thread.join().unwrap();
     }
 }
 

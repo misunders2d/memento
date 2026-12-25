@@ -281,6 +281,7 @@ async fn the_viewer_shows_the_index_count_of_the_latest_status_request() {
     let status = request(state.clone(), "/status").await.1;
     assert!(status.get("counting").is_none() && status["indexing"].get("counting").is_none());
     assert_eq!(status["indexing"]["unprepared_episodes"], 1);
+    assert_eq!(status["indexing"]["waiting_messages"]["waiting"], 1);
     assert_eq!(status["indexing"]["scope"], "global");
     assert!(status["extraction"]["counted_at"].is_number());
     services.index_error.store(true, Ordering::Release);
