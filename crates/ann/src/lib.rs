@@ -1333,13 +1333,10 @@ impl Projection {
     ) -> Result<()> {
         let _under_way = (!glance).then(|| Counted::one(&self.archive_searches));
         let mut turn = Some(self.archive_turn(until, true)?);
-        // Nothing found yet. Refused when the caller has gone while this search waited its turn.
-        if found.send(Ok((Vec::new(), false))).is_err() {
-            return Ok(());
-        }
         let begun = Instant::now();
         let full = hnsw_ef();
         let mut took = Duration::ZERO;
+        let mut best = Vec::new();
         for effort in QUICK_EFFORTS.into_iter().filter(|e| *e < full).chain([full]) {
             let first = turn.is_some();
             let _turn = match turn.take() {
@@ -1349,6 +1346,10 @@ impl Projection {
             let at = Instant::now();
             let others = self.archive_searches.load(Ordering::Acquire) > 1;
             if !first && (at + took >= until || others && begun.elapsed() >= share) {
+                break;
+            }
+            // Nothing new. Refused when the caller has gone while this search waited its turn.
+            if found.send(Ok((best.clone(), false))).is_err() {
                 break;
             }
             // Later looks take the archive as it stands: what their caller asked about is in it.
@@ -1368,7 +1369,8 @@ impl Projection {
             took = at.elapsed();
             drop(state);
             self.cold.notify();
-            if found.send(Ok((hits?, last))).is_err() || last {
+            best = hits?;
+            if found.send(Ok((best.clone(), last))).is_err() || last {
                 break;
             }
         }
