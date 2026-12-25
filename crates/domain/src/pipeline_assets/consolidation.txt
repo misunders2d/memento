@@ -25,7 +25,7 @@ for atomic supersession. Existing-only link repairs can add supported missing co
 Every asserting action includes verbatim evidence quotes from supplied raw windows, referencing an original source of that candidate.
 occurrence is the ZERO-BASED occurrence in the WHOLE original episode, not the displayed window. Supplied evidence includes that value.
 All unused nullable action fields must be null. reject/defer may have empty evidence. No new unsupported relations or invented dates.
-Preserve or correct scope labels from original evidence. Set open_loop true for supported obligations and relevant waits on others
+Preserve or correct scope labels from original evidence. Only an entity may carry both scope labels; every other type takes exactly one. Set open_loop true for supported obligations and relevant waits on others
 that remain outstanding after the supplied evidence. Only a candidate already flagged as a loop, or an existing loop, can stay
 open; never set true for an unflagged one. Only obligations between humans qualify: what the owner owes another person,
 a reminder the owner explicitly sets for themself, and what another person owes the owner or others. Nothing owed to or awaited by
@@ -143,7 +143,7 @@ named_entities on an existing experience target lists supplied existing entities
 behavioral lesson's own text or conduct is actually about one, repair link lesson -> entity (mentions unless a more specific supported label
 fits); a new lesson keeps its one action and is linked later in maintenance. Never link incidental or generic word matches or infer identity.
 absorb, supersede and decline_loop cite verbatim original premises from every affected node. absorb names target as survivor and absorbed as the same-referent entities or
-equivalent atomic claims to coalesce. Claims with different scopes, world-validity intervals or incompatible behavior are not duplicates;
+equivalent atomic claims to coalesce; every absorbed node must have the survivor's exact type, whatever its text. Claims with different scopes, world-validity intervals or incompatible behavior are not duplicates;
 independent facts and different historical states remain separate. Preserve meaningful relations, original evidence/history and user choices.
 Use repair supersede to correct or refine an existing assertion from supplied original evidence; use change only with evidenced valid_at.
 Re-emit an applicable experience's behavior explicitly when refining it; null retires the suggestion rather than blindly copying it.

@@ -4320,3 +4320,201 @@ fn failing_extraction_cap_never_blocks_consolidation_in_the_same_claim() {
         "{claimed}"
     );
 }
+
+/// Two related candidates of one conversation beside an existing decision and an existing fact.
+fn plan_with_existing(f: &Fixture) -> (Value, String, String) {
+    let source = f.capture("old", "thread", OLD_FACT, "user", "contract", json!({}), "2026-10-18T10:00:00Z");
+    let mut existing = vec![];
+    for typ in ["knowledge", "decision"] {
+        let saved = f.graph.remember(serde_json::from_value(json!({
+            "command_id":format!("old-{typ}"),
+            "actor":"owner",
+            "why":"Existing synthetic memory",
+            "type":typ,
+            "text":OLD_FACT,
+            "scope":["professional"],
+            "evidence":[{"episode_id":source,"quote":OLD_FACT}]
+        })).unwrap()).unwrap();
+        existing.push(saved["id"].as_str().unwrap().to_owned());
+    }
+    f.graph.store.write(|tx| {
+        tx.sql().execute("UPDATE processing_progress SET seq=latest_seq", [])?;
+        Ok(())
+    }).unwrap();
+    f.capture("new", "thread", FACT, "user", "contract", json!({}), "2026-10-18T12:00:00Z");
+    let claimed = f.claim("contract", "thread", Some(vec!["extract".into()]));
+    let work = &claimed["work"][0];
+    let mut second = draft(FACT, "decision", false);
+    second["key"] = json!("second");
+    let windows = work["input"]["windows"].as_array().unwrap().iter().map(|window| {
+        let found = window["text"].as_str().unwrap().contains(FACT);
+        json!({"id":window["id"],"candidates":if found { json!([draft(FACT, "knowledge", false), second]) } else { json!([]) }})
+    }).collect::<Vec<_>>();
+    f.complete(work, json!({"windows":windows})).unwrap();
+    let absorb = json!({
+        "operation":"absorb",
+        "target":existing[0],
+        "absorbed":[existing[1]],
+        "evidence":[{"episode_id":source,"quote":OLD_FACT,"occurrence":null}],
+        "why":"Same words"
+    });
+    (absorb, existing[0].clone(), existing[1].clone())
+}
+const OLD_FACT: &str = "The harbour lantern project uses copper wiring.";
+fn offer(f: &Fixture, targets: &[&String]) -> Value {
+    let work = f.consolidate_work();
+    let nodes = work["input"]["existing_nodes"].as_array().unwrap();
+    for target in targets {
+        assert!(nodes.iter().any(|node| node["id"] == json!(target)), "fixture offers the existing memories");
+    }
+    work
+}
+fn give_back(f: &Fixture, work: &Value) {
+    f.processing.release(processing::Release {
+        id: work["id"].as_str().unwrap().into(),
+        owner: work["owner"].as_str().unwrap().into(),
+        error: "service_rejected".into(),
+    }).unwrap();
+    f.graph.store.write(|tx| {
+        tx.sql().execute("UPDATE jobs SET available_at=0 WHERE state='pending'", [])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn a_failed_repair_is_dropped_and_reported_and_the_decisions_stand() {
+    let f = Fixture::new();
+    let (absorb, survivor, other) = plan_with_existing(&f);
+    let work = f.consolidate_work();
+    let candidates = work["input"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    // Keep the case honest whatever discovery offered: both memories are supplied to the plan.
+    let supplied = work["input"]["existing_nodes"].as_array().unwrap();
+    assert!([&survivor, &other].iter().all(|id| supplied.iter().any(|node| node["id"] == json!(id))));
+    let mut misquoted = absorb.clone();
+    misquoted["operation"] = json!("link");
+    misquoted.as_object_mut().unwrap().remove("absorbed");
+    misquoted["target"] = json!(other);
+    misquoted["dst"] = json!(survivor);
+    misquoted["relation"] = json!("mentions");
+    misquoted["evidence"][0]["quote"] = json!("words nobody wrote");
+    let actions = candidates.iter().map(|c| action(c, "remember")).collect::<Vec<_>>();
+    let result = f.complete(&work, json!({"actions":actions,"repairs":[absorb,misquoted]})).unwrap();
+    for candidate in candidates {
+        assert_eq!(result["results"][candidate["id"].as_str().unwrap()]["decision"], "promote");
+    }
+    assert_eq!(result["dropped_repairs"], json!([
+        {"operation":"absorb","target":survivor,"code":"consolidation_absorb_type_mismatch"},
+        {"operation":"link","target":other,"code":"candidate_quote_not_in_source"}
+    ]));
+    assert_eq!((&result["repair_results"], &result["set_aside"]), (&json!({}), &json!([])));
+    for id in [&survivor, &other] {
+        let history = f.graph.history(id).unwrap();
+        assert_eq!((history.len(), &history[0]["state"]), (1, &json!("active")));
+    }
+}
+
+#[test]
+fn a_candidate_no_plan_gets_right_is_set_aside_and_its_batch_goes_on() {
+    let f = Fixture::new();
+    plan_with_existing(&f);
+    let plan = |work: &Value| {
+        work["input"]["candidates"].as_array().unwrap().iter().map(|candidate| {
+            let mut plan = action(candidate, "remember");
+            if candidate["type"] == "decision" {
+                // Found only while the plan is written: nothing before it knows the rule.
+                plan["scope"] = json!(["personal", "professional"]);
+            }
+            plan
+        }).collect::<Vec<_>>()
+    };
+    let id = |work: &Value, typ: &str| {
+        let all = work["input"]["candidates"].as_array().unwrap();
+        all.iter().find(|c| c["type"] == typ).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    let (mut work, mut commits) = (offer(&f, &[]), f.stored::<i64>("SELECT count(*) FROM graph_commits"));
+    for lease in 1..=2 {
+        // Several plans under one lease are one refusal.
+        for _ in lease..=2 {
+            let error = f.complete(&work, json!({"actions":plan(&work)})).unwrap_err();
+            assert_eq!(error.to_string(), "Only an entity may have both scopes");
+        }
+        assert_eq!(f.stored::<i64>("SELECT count(*) FROM graph_commits"), commits);
+        give_back(&f, &work);
+        let again = f.consolidate_work();
+        assert_eq!(again["id"], work["id"]);
+        let told = &again["input"]["previous_rejection"];
+        assert_eq!(told["rejections"], lease);
+        assert_eq!(told["references"], json!([{"candidate_id":id(&work, "decision"),"operation":"remember"}]));
+        work = again;
+    }
+    let result = f.complete(&work, json!({"actions":plan(&work)})).unwrap();
+    commits += 1;
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM graph_commits"), commits);
+    let (good, bad) = (id(&work, "knowledge"), id(&work, "decision"));
+    assert_eq!(result["results"][&good]["decision"], "promote");
+    assert_eq!(result["results"][&bad]["decision"], "defer");
+    assert_eq!(result["set_aside"], json!([{"candidate_id":bad,"code":"Only an entity may have both scopes"}]));
+    let days = f.stored::<f64>("SELECT (next_review_at-unixepoch())/86400.0 FROM candidate_decisions WHERE decision='defer'");
+    assert!((6.9..7.1).contains(&days), "{days}");
+    // Nothing of the undone step stayed.
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='decision'"), 1);
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM graph_evidence WHERE target NOT IN (SELECT id FROM node_versions \
+        UNION SELECT id FROM edge_versions UNION SELECT id FROM candidates)"), 0);
+}
+
+#[test]
+fn a_step_that_fails_after_it_wrote_leaves_nothing_and_the_next_one_stays() {
+    let f = Fixture::new();
+    let source = f.capture("old", "thread", OLD_FACT, "user", "contract", json!({}), "2026-10-18T10:00:00Z");
+    let rows = "SELECT (SELECT count(*) FROM node_versions)+(SELECT count(*) FROM graph_evidence)";
+    let commits = f.stored::<i64>("SELECT count(*) FROM graph_commits");
+    let write = |tx: &memento_core::WriteTxn, typ: &str| {
+        crate::TxGraph::remember(tx, "steps", &json!({
+            "type":typ,
+            "text":OLD_FACT,
+            "scope":["professional"],
+            "evidence":[{"episode_id":source,"quote":OLD_FACT}]
+        }), false)
+    };
+    f.graph.store.write(|tx| {
+        let count = || tx.sql().query_row(rows, [], |row| row.get::<_, i64>(0)).unwrap();
+        let before = count();
+        let failed = crate::consolidation::step(tx, || {
+            write(tx, "decision")?;
+            assert!(count() > before, "the step wrote before it failed");
+            Err::<(), _>(memento_core::Error::Validation("a rule found late"))
+        })?;
+        assert_eq!((failed, count()), (Err("a rule found late"), before));
+        crate::consolidation::step(tx, || write(tx, "knowledge"))?.unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='decision'"), 0);
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM node_versions WHERE type='knowledge'"), 1);
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM graph_commits"), commits);
+}
+
+#[test]
+fn a_repair_only_batch_gets_one_correction_before_a_failed_repair_is_dropped() {
+    let f = Fixture::new();
+    let (absorb, survivor, other) = plan_with_existing(&f);
+    let work = f.consolidate_work();
+    reject_all(&f, &work);
+    f.processing.maintain(processing::Maintenance {
+        command_id: "look".into(),
+        actor: "owner".into(),
+        why: "Inspect both".into(),
+        target_ids: vec![survivor.clone(), other.clone()],
+        origin: None,
+    }).unwrap();
+    let work = offer(&f, &[&survivor, &other]);
+    assert_eq!(work["input"]["candidates"], json!([]));
+    let error = f.complete(&work, json!({"actions":[],"repairs":[absorb]})).unwrap_err();
+    assert_eq!(error.to_string(), "consolidation_absorb_type_mismatch");
+    give_back(&f, &work);
+    let work = offer(&f, &[&survivor, &other]);
+    assert_eq!(work["input"]["previous_rejection"]["references"], json!([{"target":survivor,"operation":"absorb"}]));
+    let result = f.complete(&work, json!({"actions":[],"repairs":[absorb]})).unwrap();
+    assert_eq!(result["dropped_repairs"][0]["code"], "consolidation_absorb_type_mismatch");
+    assert_eq!(f.graph.history(&other).unwrap()[0]["state"], "active");
+}
