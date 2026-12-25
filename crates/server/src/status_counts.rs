@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -132,16 +132,20 @@ impl StatusCounts {
         Recalling(self.recalls.clone())
     }
     /// Makes the count read on `db` stand still while a recall is running: beside it, a
-    /// recall waited for the disk (median 3.9 s instead of 1.8 s measured).
-    fn give_way(&self, db: &rusqlite::Connection) {
-        let (recalls, mut left) = (self.recalls.clone(), STAND_STILL);
+    /// recall waited for the disk (median 3.9 s instead of 1.8 s measured). Adds the
+    /// microseconds it stood still to `stood`.
+    fn give_way(&self, db: &rusqlite::Connection, stood: &Arc<AtomicU64>) {
+        let (recalls, stood) = (self.recalls.clone(), stood.clone());
         let look = Duration::from_millis(20);
         db.progress_handler(
             STEPS,
             Some(move || {
-                while recalls.load(Ordering::Acquire) > 0 && !left.is_zero() {
+                while recalls.load(Ordering::Acquire) > 0
+                    && stood.load(Ordering::Relaxed) < STAND_STILL.as_micros() as u64
+                {
+                    let began = Instant::now();
                     std::thread::sleep(look);
-                    left = left.saturating_sub(look);
+                    stood.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }
                 false
             }),
@@ -237,11 +241,14 @@ impl StatusCounts {
             let turn = last_took.is_none_or(|took| took >= QUICK).then(|| held(&self.turn));
             let (at, started) = (timestamp(), Instant::now());
             // Each part in its own snapshot: while one is open, the write-ahead log only grows.
+            let stood = Arc::<AtomicU64>::default();
             let counted = store.read(|tx| {
-                self.give_way(tx.sql());
+                self.give_way(tx.sql(), &stood);
                 part(tx.sql(), of.source(), at)
             });
-            let took = started.elapsed();
+            // What it read, not how long it stood still: `took` decides when it is due again.
+            let stood = Duration::from_micros(stood.load(Ordering::Relaxed));
+            let took = started.elapsed().saturating_sub(stood);
             drop(turn);
             stages.push((name, took.as_micros()));
             let Ok(counts) = counted else {
@@ -427,6 +434,9 @@ mod tests {
         let counted = counts.get(&store, &Of::Store, soon()).await.unwrap();
         assert_eq!(counted["captured"]["episodes"], 301);
         assert!(counted.get("counting").is_none());
+        // Standing still for 600 ms is not reading: it must not put off the next count.
+        let took: f64 = held(&counts.entries)[&Of::Store].parts.values().map(|part| part.took).sum();
+        assert!(took < 0.3, "{took}");
     }
 
     #[tokio::test]

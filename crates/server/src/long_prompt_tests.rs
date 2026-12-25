@@ -106,3 +106,26 @@ fn a_shortened_prompt_is_scored_once() {
     let short = RecallRequest { searched: Some((case.query.clone(), case.query.clone())), ..whole.clone() };
     assert_eq!((rounds(&whole), rounds(&short)), (2, 1));
 }
+#[test]
+fn a_question_keeps_its_own_headings() {
+    let (f, ..) = lp_store();
+    let rules = format!("{LP_RULES}\n").repeat(10);
+    let asked = "Why does it crack?\n\n## Details\nThe glaze, after the second firing.";
+    for end in [
+        "Optional private runtime metadata: only if",
+        "You are the agent of \"Owner\", running on",
+        "## AgentNet chat and tools",
+        "## Explicit queued follow-up",
+    ] {
+        let wrapped = format!("## Task from your owner, \"Owner\", on this device\n{asked}\n\n{end}\n{rules}");
+        assert_eq!(lp_shorten(&f, &fp_automatic(&wrapped, 6)).unwrap().query, asked);
+    }
+}
+#[test]
+fn encoded_links_and_paths_are_not_identifiers() {
+    let (f, ..) = lp_store();
+    let ids = "command%3Amcp%3A9f4410b7-a392-47e0-a66c-b0cb89920a48%3Asend ".repeat(150);
+    let said = "Open /projects/Marrow%20Lantern/notes.md and https://example.org/kiln%2Fglaze?x=%D0%B0";
+    let short = lp_shorten(&f, &fp_automatic(&format!("{said} {ids}"), 6)).unwrap();
+    assert_eq!(short.query, said);
+}
