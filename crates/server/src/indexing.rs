@@ -472,8 +472,6 @@ impl Indexer {
             None => self.episode_unit(tally),
         }
     }
-    /// One unit at most. Also feeds the aggregated `index_timing` line: counts and
-    /// durations only.
     /// Index units one after another until `share` is used up or nothing waits. One unit a
     /// round let a backlog of attachments, seconds each, keep new messages out of the index.
     pub fn run_for(&self, share: Duration) -> Result<bool> {
@@ -487,6 +485,8 @@ impl Indexer {
         }
         Ok(worked)
     }
+    /// One unit at most. Also feeds the aggregated `index_timing` line: counts and
+    /// durations only.
     pub fn run_once(&self) -> Result<bool> {
         let (tally, started) = (Tally::default(), Instant::now());
         let result = self.step(&tally);

@@ -1059,7 +1059,7 @@ def upload(config_path, config, *, background=False, paths=()):
             started = time.monotonic()
             deadline = started + UPLOAD_IDLE if background else None
             linger = started + UPLOAD_LINGER
-            skip = set()  # Rows that failed alone wait here while the others are delivered.
+            skip, again = set(), 0  # Rows that failed alone wait here while the others are delivered.
             files = set()  # Failed files wait for the next run; their timeouts are long.
             failure, failures, retries = None, 0, 0
             turn, quiet, size, batches = 0, 0, UPLOAD_BATCH, True
@@ -1084,6 +1084,8 @@ def upload(config_path, config, *, background=False, paths=()):
                     more = spool.reconcile_all(limit=RECONCILE_SLICE)
                     spool.commit()
                     read_at = time.monotonic() + UPLOAD_REREAD
+                if skip - files and time.monotonic() >= again:
+                    skip &= files  # Not behind a whole backlog, which may take the entire run.
                 rows = spool.next_rows(turn, size if batches else 1, skip)
                 turn += 1
                 if not rows:
@@ -1147,6 +1149,7 @@ def upload(config_path, config, *, background=False, paths=()):
                             size = max(1, size // 4)
                         else:
                             skip.add(identifier)
+                            again = time.monotonic() + UPLOAD_IDLE
                             if content_type:
                                 files.add(identifier)
                                 continue

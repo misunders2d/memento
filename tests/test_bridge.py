@@ -2258,6 +2258,30 @@ def test_a_message_written_during_a_long_step_is_sent_without_another_hook(tmp_p
     assert time.monotonic() - started < 5 and not run.is_alive()
 
 
+def test_a_message_that_timed_out_does_not_wait_behind_a_backlog_of_raw_copies(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, 'UPLOAD_IDLE', 1)
+    sent, failed = [], []
+
+    def http(_config, _endpoint, body, **_kwargs):
+        if body['kind'] == 'user' and not failed:
+            failed.append(body['text'])
+            raise TimeoutError
+        time.sleep(.05)
+        sent.append(body['kind'])
+        return {}
+
+    monkeypatch.setattr(bridge, 'http', http)
+    spool = spool_at(tmp_path)
+    for number in range(80):
+        spool.episode('claude', 'chat', f'raw-{number}', 'native_record', f'raw copy {number}')
+    spool.episode('claude', 'chat', 'message', 'user', 'said now')
+    spool.commit()
+    path, config = spool.config_path, spool.config
+    spool.close()
+    assert bridge.upload(path, config, background=True) == {'pending': 0, 'conflicts': 0}
+    assert failed and len(sent) == 81 and sent.index('user') < 60
+
+
 @pytest.mark.parametrize('place', ['archived', 'compressed', 'archived and compressed'])
 def test_a_codex_chat_moved_before_its_ending_was_read_is_finished(tmp_path, place):
     import shutil
