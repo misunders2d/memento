@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 #[path = "consolidation_apply.rs"]
 mod apply;
+#[cfg(test)]
+pub(crate) use apply::step;
 #[path = "consolidation_context.rs"]
 mod context_builder;
 pub const VERSION: &str = "consolidate-v16";

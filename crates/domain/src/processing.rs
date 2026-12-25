@@ -976,9 +976,14 @@ impl Processing {
                         .binary_search_by(|value| value.as_str().cmp(code))
                         .is_ok()
                     {
+                        // Leases whose plan was refused; several plans under one lease count once.
+                        let previous = &context["previous_rejection"];
+                        let rejections = previous["rejections"].as_u64().unwrap_or(0)
+                            + u64::from(previous["rejections"].is_null() || previous["attempt"] != job.attempts);
                         let feedback = json!({
                             "code":code,
                             "attempt":job.attempts,
+                            "rejections":rejections,
                             "references":error.references,
                             "note":"Server validation of this job's previous output. Quoted text is failed model output, not evidence."
                         });

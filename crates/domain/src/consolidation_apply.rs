@@ -9,11 +9,12 @@ use crate::{
     importance,
     jobs::{Job, timestamp},
     loop_due, loops,
-    pipeline_schema::{self, WorkResult, reject},
+    pipeline_schema::{self, WorkError, WorkResult, reject},
 };
 use memento_core::{Error, Result, WriteTxn};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 fn keyed(value: &Value) -> Result<Map<String, Value>> {
@@ -30,7 +31,7 @@ fn reject_item(
     code: &'static str,
     item: &Value,
     source: Option<&Value>,
-) -> crate::pipeline_schema::WorkError {
+) -> WorkError {
     let mut reference = json!({"operation":item["operation"]});
     if item.get("candidate_id").is_some() {
         reference["candidate_id"] = item["candidate_id"].clone();
@@ -43,6 +44,53 @@ fn reject_item(
         }
     }
     reject(code, vec![reference])
+}
+/// `error` naming the item it is about, where the check itself did not.
+fn about(error: WorkError, item: &Value) -> WorkError {
+    match error.error {
+        Error::Validation(code) if error.references.is_empty() => reject_item(code, item, None),
+        _ => error,
+    }
+}
+/// The rule `error` says was broken. Everything else (changed memories, storage) concerns the
+/// whole plan, whatever item it was met at.
+fn broken_rule(error: &WorkError) -> Option<&'static str> {
+    match error.error {
+        Error::Validation(code) => Some(code),
+        _ => None,
+    }
+}
+fn dropped_repair(repair: &Value, code: &str) -> Value {
+    json!({"operation":repair["operation"],"target":repair["target"],"code":code})
+}
+/// The decision that leaves the candidate of a failed `action` as it is.
+fn put_off(action: &Value, code: &str) -> Value {
+    json!({
+        "candidate_id":action["candidate_id"],
+        "operation":"defer",
+        "why":format!("Set aside after rejected plans: {code}"),
+        "evidence":[],
+        "closed_targets":[],
+        "_closure_evidence":[],
+        "retire_relations":[],
+        "_set_aside":code
+    })
+}
+/// `work` as one step of the open transaction: a broken rule undoes that step alone.
+pub(crate) fn step<T>(tx: &WriteTxn, work: impl FnOnce() -> Result<T>) -> Result<std::result::Result<T, &'static str>> {
+    // Everything this transaction writes carries one number, which outlives an undone step.
+    tx.generation()?;
+    tx.sql().execute_batch("SAVEPOINT plan_step")?;
+    let done = match work() {
+        Ok(value) => Ok(value),
+        Err(Error::Validation(code)) => {
+            tx.sql().execute_batch("ROLLBACK TO plan_step")?;
+            Err(code)
+        }
+        Err(error) => return Err(error),
+    };
+    tx.sql().execute_batch("RELEASE plan_step")?;
+    Ok(done)
 }
 fn span(episodes: &Map<String, Value>, source: &Value) -> Result<(usize, usize)> {
     source_span(
@@ -161,7 +209,17 @@ struct Prepared {
     repairs: Vec<Value>,
     continue_with: Vec<String>,
     resolutions: Map<String, Value>,
+    // A failed repair is dropped; otherwise it rejects the plan.
+    drop_repairs: bool,
+    // A failed action leaves its candidate for later; otherwise it rejects the plan.
+    set_aside: bool,
+    dropped: Vec<Value>,
 }
+/// Plans of one job the server may reject before a failing candidate is set aside, so that
+/// one candidate the model cannot get right does not hold back its whole batch for ever.
+const REJECTED_PLANS: u64 = 2;
+/// How long a candidate set aside waits for its next batch.
+const SET_ASIDE_SECONDS: f64 = 7.0 * 86400.0;
 // Evidence the prepared context lets a plan cite: raw windows and existing-memory reference spans.
 struct Supplied<'a> {
     windows: &'a Vec<Value>,
@@ -222,20 +280,25 @@ fn validate(
         .ok_or(Error::Validation("Invalid prepared windows"))?;
     let supplied = supplied_evidence(windows, &nodes, &edges)?;
     let mut actions = output["actions"].as_array().unwrap().clone();
-    let mut repairs = output
+    let repairs = output
         .get("repairs")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let rejected = context["previous_rejection"]["rejections"].as_u64().unwrap_or(0);
+    // Repairs come on top of the decisions about candidates, so a failed one costs only itself.
+    // In a batch that has nothing else the model first gets one chance to correct it.
+    let drop_repairs = !selected.is_empty() || rejected > 0;
+    let set_aside = rejected >= REJECTED_PLANS;
+    let mut dropped = vec![];
     let mut cited = BTreeSet::new();
     for item in actions.iter().chain(&repairs) {
         for source in item["evidence"].as_array().unwrap() {
             cited.insert(get_str(source, "episode_id")?.to_owned());
         }
     }
-    if !cited.is_subset(&supplied.ids) {
-        return Err(reject("consolidation_evidence_not_supplied", vec![]));
-    }
+    // Nothing outside the supplied evidence is ever read: an item citing more fails below.
+    cited.retain(|id| supplied.ids.contains(id));
     let episodes = cited_episodes(db, dir, cited)?;
     if actions.len() != selected.len()
         || actions
@@ -261,7 +324,16 @@ fn validate(
         }
     }
     for action in &mut actions {
-        validate_action(action, context, &selected, &allowed, &episodes, &supplied)?;
+        let checked = cites_supplied(action, &supplied)
+            .and_then(|()| validate_action(action, context, &selected, &allowed, &episodes, &supplied))
+            .and_then(|()| validate_retired_relations(action, &nodes, &edges));
+        if let Err(error) = checked {
+            let error = about(error, action);
+            match broken_rule(&error) {
+                Some(code) if set_aside => *action = put_off(action, code),
+                _ => return Err(error),
+            }
+        }
     }
     let continue_with = output
         .get("continue_with")
@@ -274,20 +346,49 @@ fn validate(
         return Err(reject("consolidation_reference_not_supplied", vec![]));
     }
     let mut repaired = BTreeSet::new();
-    for repair in &mut repairs {
-        validate_repair(db, repair, &nodes, &mut repaired, &episodes, &supplied)?;
+    let mut sound = vec![];
+    for mut repair in repairs {
+        let mut touched = repaired.clone();
+        let checked = cites_supplied(&repair, &supplied)
+            .and_then(|()| validate_repair(db, &mut repair, &nodes, &mut touched, &episodes, &supplied))
+            .and_then(|()| validate_retired_relations(&mut repair, &nodes, &edges))
+            .and_then(|()| {
+                let unready = repair["operation"] == "retire"
+                    && context["_retirement"]["ready"].get(get_str(&repair, "target")?).is_none();
+                if unready { Err(reject("consolidation_retire_context_incomplete", vec![])) } else { Ok(()) }
+            });
+        match checked.map_err(|error| about(error, &repair)) {
+            Ok(()) => {
+                repaired = touched;
+                sound.push(repair);
+            }
+            Err(error) => match broken_rule(&error) {
+                Some(code) if drop_repairs => dropped.push(dropped_repair(&repair, code)),
+                _ => return Err(error),
+            },
+        }
     }
-    validate_retired_relations(&mut actions, &mut repairs, &nodes, &edges)?;
     Ok(Prepared {
         selected,
         nodes,
         edges,
         episodes,
         actions,
-        repairs,
+        repairs: sound,
         continue_with,
         resolutions: context["resolved_candidates"].as_object().unwrap().clone(),
+        drop_repairs,
+        set_aside,
+        dropped,
     })
+}
+fn cites_supplied(item: &Value, supplied: &Supplied) -> WorkResult<()> {
+    for source in item["evidence"].as_array().unwrap() {
+        if !supplied.ids.contains(get_str(source, "episode_id")?) {
+            return Err(reject("consolidation_evidence_not_supplied", vec![]));
+        }
+    }
+    Ok(())
 }
 fn supplied_evidence<'a>(
     windows: &'a Vec<Value>,
@@ -665,11 +766,14 @@ fn validate_repair_evidence(
     supplied: &Supplied,
 ) -> WorkResult<()> {
     for source in repair["evidence"].as_array().unwrap() {
-        let (start, end) = span(episodes, source)?;
+        let (start, end) = span(episodes, source).map_err(|error| match error {
+            Error::Validation(code) => reject_item(code, repair, Some(source)),
+            other => other.into(),
+        })?;
         if !supplied.authorized(source, start, end)
             || (repair["operation"] != "close_loop" && supplied.lifecycle_only(source, start, end))
         {
-            return Err(reject("consolidation_evidence_outside_context", vec![]));
+            return Err(reject_item("consolidation_evidence_outside_context", repair, Some(source)));
         }
     }
     if repair["operation"] != "close_loop" {
@@ -701,38 +805,35 @@ fn validate_repair_evidence(
 // A correction or world change keeps the memory ID and its relations; it
 // may retire only supplied, fenced relations incident to that memory.
 fn validate_retired_relations(
-    actions: &mut [Value],
-    repairs: &mut [Value],
+    item: &mut Value,
     nodes: &Map<String, Value>,
     edges: &Map<String, Value>,
 ) -> WorkResult<()> {
-    for item in actions.iter_mut().chain(repairs.iter_mut()) {
-        let relations = item
-            .get("retire_relations")
-            .filter(|value| !value.is_null())
-            .map(strings)
-            .transpose()?
-            .unwrap_or_default();
-        if !relations.is_empty() {
-            let target = item["target"]
-                .as_str()
-                .filter(|target| nodes.contains_key(*target));
-            if item["operation"] != "supersede"
-                || !matches!(item["change_kind"].as_str(), Some("correction" | "change"))
-                || relations.iter().collect::<BTreeSet<_>>().len() != relations.len()
-                || target.is_none_or(|target| {
-                    relations.iter().any(|id| {
-                        edges
-                            .get(id)
-                            .is_none_or(|edge| edge["src"] != target && edge["dst"] != target)
-                    })
+    let relations = item
+        .get("retire_relations")
+        .filter(|value| !value.is_null())
+        .map(strings)
+        .transpose()?
+        .unwrap_or_default();
+    if !relations.is_empty() {
+        let target = item["target"]
+            .as_str()
+            .filter(|target| nodes.contains_key(*target));
+        if item["operation"] != "supersede"
+            || !matches!(item["change_kind"].as_str(), Some("correction" | "change"))
+            || relations.iter().collect::<BTreeSet<_>>().len() != relations.len()
+            || target.is_none_or(|target| {
+                relations.iter().any(|id| {
+                    edges
+                        .get(id)
+                        .is_none_or(|edge| edge["src"] != target && edge["dst"] != target)
                 })
-            {
-                return Err(reject("consolidation_supersede_invalid", vec![]));
-            }
+            })
+        {
+            return Err(reject("consolidation_supersede_invalid", vec![]));
         }
-        item["retire_relations"] = json!(relations);
     }
+    item["retire_relations"] = json!(relations);
     Ok(())
 }
 fn validate_behavior(
@@ -877,19 +978,6 @@ pub(super) fn apply(
         .store
         .read(|tx| Ok(validate(tx.sql(), tx.data_dir(), context_value, output)))??;
     crate::work_timing::lap("apply_validate", &mut lap);
-    for repair in &prepared.repairs {
-        if repair["operation"] == "retire"
-            && context_value["_retirement"]["ready"]
-                .get(get_str(repair, "target")?)
-                .is_none()
-        {
-            return Err(reject_item(
-                "consolidation_retire_context_incomplete",
-                repair,
-                None,
-            ));
-        }
-    }
     let request = json!({
         "op":"consolidate",
         "job_id":job.id,
@@ -924,6 +1012,8 @@ pub(super) fn apply(
         format!("consolidator/{agent}"),
         why,
     );
+    // The item whose broken rule ended the commit.
+    let failed = RefCell::new(None);
     let committed = consolidator
         .graph
         .store
@@ -937,10 +1027,27 @@ pub(super) fn apply(
                 &ids,
                 model,
                 usage,
+                &failed,
             )
         });
     crate::work_timing::lap("apply_commit", &mut lap);
-    Ok(committed?)
+    let result = committed.map_err(|error| match failed.take() {
+        Some(item) => about(error.into(), &item),
+        None => error.into(),
+    })?;
+    // Rule and count only; the memories concerned stay in the job's result.
+    let by_rule = |items: &Value| {
+        let mut rules = std::collections::BTreeMap::<&str, u64>::new();
+        for item in items.as_array().into_iter().flatten() {
+            *rules.entry(item["code"].as_str().unwrap_or("")).or_default() += 1;
+        }
+        json!(rules)
+    };
+    let (dropped, set_aside) = (by_rule(&result["dropped_repairs"]), by_rule(&result["set_aside"]));
+    if dropped != json!({}) || set_aside != json!({}) {
+        eprintln!("{}", json!({"event":"consolidation_partial","dropped_repairs":dropped,"set_aside":set_aside}));
+    }
+    Ok(result)
 }
 // What one committed plan accumulates across its candidate actions and repairs.
 struct Applied {
@@ -950,6 +1057,8 @@ struct Applied {
     destinations: Map<String, Value>,
     resolutions: Map<String, Value>,
     lessons: Vec<(String, Value)>,
+    set_aside: Vec<Value>,
+    dropped: Vec<Value>,
 }
 type ClosureSources = HashMap<(String, String), Vec<Option<String>>>;
 fn frozen_version(prepared: &Prepared, target: &str) -> i64 {
@@ -971,6 +1080,7 @@ fn commit_plan(
     ids: &[String],
     model: Option<&str>,
     usage: Option<&Value>,
+    failed: &RefCell<Option<Value>>,
 ) -> Result<Value> {
     job.check_in(tx.sql())?;
     check_continuity(tx.sql(), context_value)?;
@@ -998,6 +1108,8 @@ fn commit_plan(
         destinations: Map::new(),
         resolutions: prepared.resolutions.clone(),
         lessons: vec![],
+        set_aside: vec![],
+        dropped: prepared.dropped.clone(),
     };
     let mut actions = prepared.actions.clone();
     actions.sort_by_key(|action| {
@@ -1010,9 +1122,35 @@ fn commit_plan(
         )
     });
     for action in &actions {
-        apply_candidate(tx, commit, action, prepared, &mut applied)?;
+        let code = match step(tx, || apply_candidate(tx, commit, action, prepared, &mut applied))? {
+            Ok(()) => action["_set_aside"].as_str().map(str::to_owned),
+            Err(code) if prepared.set_aside => {
+                apply_candidate(tx, commit, &put_off(action, code), prepared, &mut applied)?;
+                Some(code.to_owned())
+            }
+            Err(code) => {
+                failed.replace(Some(action.clone()));
+                return Err(Error::Validation(code));
+            }
+        };
+        if let Some(code) = code {
+            applied.set_aside.push(json!({"candidate_id":action["candidate_id"],"code":code}));
+        }
     }
-    let repair_results = apply_repairs(tx, commit, prepared, loop_snapshots, &mut applied)?;
+    let mut repair_results = Map::new();
+    for repair in &prepared.repairs {
+        let done = step(tx, || apply_repair(tx, commit, repair, prepared, loop_snapshots, &mut applied))?;
+        match done {
+            Ok(result) => {
+                repair_results.insert(get_str(repair, "target")?.into(), result);
+            }
+            Err(code) if prepared.drop_repairs => applied.dropped.push(dropped_repair(repair, code)),
+            Err(code) => {
+                failed.replace(Some(repair.clone()));
+                return Err(Error::Validation(code));
+            }
+        }
+    }
     settle_loop_closures(tx, commit, &mut applied, &closure_sources, loop_snapshots)?;
     let Applied {
         closures,
@@ -1020,6 +1158,8 @@ fn commit_plan(
         loop_responsibilities,
         destinations,
         lessons,
+        set_aside,
+        dropped,
         ..
     } = applied;
     if !job.payload["night"].is_null() {
@@ -1071,7 +1211,9 @@ fn commit_plan(
         "loop_closures":closures,
         "repair_results":repair_results,
         "redirected_relations":redirected,
-        "loop_responsibilities":loop_responsibilities
+        "loop_responsibilities":loop_responsibilities,
+        "dropped_repairs":dropped,
+        "set_aside":set_aside
     });
     crate::jobs::Queue::complete_in(tx, job, &result)?;
     Ok(result)
@@ -1333,7 +1475,7 @@ fn record_decision(
             state,
             target,
             if state == "defer" {
-                Some(timestamp() + 3600.0)
+                Some(timestamp() + if action["_set_aside"].is_null() { 3600.0 } else { SET_ASIDE_SECONDS })
             } else {
                 None
             }
@@ -1377,136 +1519,132 @@ fn record_decision(
     }
     Ok(())
 }
-fn apply_repairs(
+fn apply_repair(
     tx: &WriteTxn,
     commit: &str,
+    repair: &Value,
     prepared: &Prepared,
     loop_snapshots: &Map<String, Value>,
     applied: &mut Applied,
-) -> Result<Map<String, Value>> {
-    let mut repair_results = Map::new();
-    for repair in &prepared.repairs {
-        let original = get_str(repair, "target")?;
-        let target = follow_refinements(tx.sql(), original, &applied.destinations)?;
-        let evidence = &repair["evidence"];
-        let result = match get_str(repair, "operation")? {
-            "link" => {
-                let dst =
-                    follow_refinements(tx.sql(), get_str(repair, "dst")?, &applied.destinations)?;
-                if !visible_link_endpoint(tx.sql(), &target)?
-                    || !visible_link_endpoint(tx.sql(), &dst)?
-                {
-                    return Err(Error::Conflict(
-                        "Consolidation link endpoint changed; derive a fresh plan",
-                    ));
-                }
-                link(
-                    tx,
-                    commit,
-                    &target,
-                    get_str(repair, "relation")?,
-                    &dst,
-                    evidence,
-                )?
+) -> Result<Value> {
+    let original = get_str(repair, "target")?;
+    let target = follow_refinements(tx.sql(), original, &applied.destinations)?;
+    let evidence = &repair["evidence"];
+    Ok(match get_str(repair, "operation")? {
+        "link" => {
+            let dst =
+                follow_refinements(tx.sql(), get_str(repair, "dst")?, &applied.destinations)?;
+            if !visible_link_endpoint(tx.sql(), &target)?
+                || !visible_link_endpoint(tx.sql(), &dst)?
+            {
+                return Err(Error::Conflict(
+                    "Consolidation link endpoint changed; derive a fresh plan",
+                ));
             }
-            "absorb" => {
-                let mut absorbed = vec![];
-                for source in strings(&repair["absorbed"])? {
-                    absorbed.push(follow_refinements(
-                        tx.sql(),
-                        &source,
-                        &applied.destinations,
-                    )?);
-                }
-                let result =
-                    curation::absorb(tx, commit, &target, &absorbed, Some(evidence), false, None)?;
-                if result["status"] == "absorbed" {
-                    for source in absorbed {
-                        if node(tx.sql(), &source)?["state"] == "merged" {
-                            applied.destinations.insert(source, json!(target));
-                        }
-                    }
-                }
-                result
-            }
-            "supersede" => TxGraph::supersede(
-                tx,
-                commit,
-                &json!({
-                    "op":"supersede",
-                    "old":target,
-                    "new": {
-                        "type":repair["type"],
-                        "text":repair["text"],
-                        "scope":repair.get("scope").filter(|scope|!scope.is_null()).unwrap_or(&prepared.nodes[original]["scope"])
-                    },
-                    "kind":repair["change_kind"],
-                    "valid_at":repair["valid_at"],
-                    "evidence":evidence,
-                    "retire_relations":repair["retire_relations"]
-                }),
-                false,
-            )?,
-            "decline_loop" => loops::decline_automatic(
+            link(
                 tx,
                 commit,
                 &target,
-                frozen_version(prepared, original),
-                &loop_snapshots[original],
-            )?,
-            "assign_loop" => {
-                let result = loops::assign_automatic(
+                get_str(repair, "relation")?,
+                &dst,
+                evidence,
+            )?
+        }
+        "absorb" => {
+            let mut absorbed = vec![];
+            for source in strings(&repair["absorbed"])? {
+                absorbed.push(follow_refinements(
+                    tx.sql(),
+                    &source,
+                    &applied.destinations,
+                )?);
+            }
+            let result =
+                curation::absorb(tx, commit, &target, &absorbed, Some(evidence), false, None)?;
+            if result["status"] == "absorbed" {
+                for source in absorbed {
+                    if node(tx.sql(), &source)?["state"] == "merged" {
+                        applied.destinations.insert(source, json!(target));
+                    }
+                }
+            }
+            result
+        }
+        "supersede" => TxGraph::supersede(
+            tx,
+            commit,
+            &json!({
+                "op":"supersede",
+                "old":target,
+                "new": {
+                    "type":repair["type"],
+                    "text":repair["text"],
+                    "scope":repair.get("scope").filter(|scope|!scope.is_null()).unwrap_or(&prepared.nodes[original]["scope"])
+                },
+                "kind":repair["change_kind"],
+                "valid_at":repair["valid_at"],
+                "evidence":evidence,
+                "retire_relations":repair["retire_relations"]
+            }),
+            false,
+        )?,
+        "decline_loop" => loops::decline_automatic(
+            tx,
+            commit,
+            &target,
+            frozen_version(prepared, original),
+            &loop_snapshots[original],
+        )?,
+        "assign_loop" => {
+            let result = loops::assign_automatic(
+                tx,
+                commit,
+                &target,
+                get_str(repair, "responsibility")?,
+                evidence,
+            )?;
+            if let Some(map) = result["loop_responsibilities"].as_object() {
+                applied.loop_responsibilities.extend(map.clone());
+            }
+            result
+        }
+        "retire" => curation::retire(tx, commit, &target, evidence)?,
+        "close_loop" => {
+            let sources = evidence
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|source| {
+                    prepared.episodes[source["episode_id"].as_str().unwrap()]["occurred_at"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            let (at, mut status) = loops::closure_time(&loop_snapshots[original], &sources)?;
+            if prepared.nodes[original]["pinned"].as_i64().unwrap_or(0) != 0 {
+                status = Some("protected_loop_choice");
+            }
+            if status.is_none() {
+                let previous = loops::current(tx.sql(), &target)?.ok_or(Error::Conflict(
+                    "Consolidation loop state changed; derive a fresh plan",
+                ))?;
+                loops::append(
                     tx,
                     commit,
                     &target,
-                    get_str(repair, "responsibility")?,
-                    evidence,
+                    "closed",
+                    previous["due_at"].as_str(),
+                    None,
                 )?;
-                if let Some(map) = result["loop_responsibilities"].as_object() {
-                    applied.loop_responsibilities.extend(map.clone());
-                }
-                result
+                status = Some("closed");
             }
-            "retire" => curation::retire(tx, commit, &target, evidence)?,
-            "close_loop" => {
-                let sources = evidence
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|source| {
-                        prepared.episodes[source["episode_id"].as_str().unwrap()]["occurred_at"]
-                            .as_str()
-                            .map(str::to_owned)
-                    })
-                    .collect::<Vec<_>>();
-                let (at, mut status) = loops::closure_time(&loop_snapshots[original], &sources)?;
-                if prepared.nodes[original]["pinned"].as_i64().unwrap_or(0) != 0 {
-                    status = Some("protected_loop_choice");
-                }
-                if status.is_none() {
-                    let previous = loops::current(tx.sql(), &target)?.ok_or(Error::Conflict(
-                        "Consolidation loop state changed; derive a fresh plan",
-                    ))?;
-                    loops::append(
-                        tx,
-                        commit,
-                        &target,
-                        "closed",
-                        previous["due_at"].as_str(),
-                        None,
-                    )?;
-                    status = Some("closed");
-                }
-                applied
-                    .closures
-                    .push(json!({"target":target,"status":status,"source_occurred_at":at}));
-                json!({"id":target,"status":status,"source_occurred_at":at})
-            }
-            _ => return Err(Error::Validation("consolidation_schema_invalid")),
-        };
-        repair_results.insert(original.into(), result);
-    }
-    Ok(repair_results)
+            applied
+                .closures
+                .push(json!({"target":target,"status":status,"source_occurred_at":at}));
+            json!({"id":target,"status":status,"source_occurred_at":at})
+        }
+        _ => return Err(Error::Validation("consolidation_schema_invalid")),
+    })
 }
 // Closes the planned loops, newest source first, against the identities this commit produced.
 fn settle_loop_closures(

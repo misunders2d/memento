@@ -459,6 +459,32 @@ fn candidate_status_legacy_exclusion_parking_and_private_error_sanitization() {
             Ok(())
         })
         .unwrap();
+    // One hour is an ordinary deferral; a week is a candidate set aside, and stays one to its end.
+    for (wait, last_hour) in [(3600., 0), (7. * 86400., 1)] {
+        f.store
+            .write(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO candidate_decisions SELECT ?1||'wait','candidate',id,'defer',NULL,unixepoch(recorded_at)+?1 \
+                    FROM graph_commits ORDER BY rowid LIMIT 1",
+                    [wait],
+                )?;
+                let start: f64 = tx.sql().query_row(
+                    "SELECT next_review_at-?1 FROM candidate_decisions ORDER BY rowid DESC LIMIT 1",
+                    [wait],
+                    |row| row.get(0),
+                )?;
+                let count = |at: f64| -> memento_core::Result<Value> {
+                    Ok(operational_status::operational_status(tx.sql(), None, &runtime, at)?["consolidation"]
+                        ["set_aside_candidates"]
+                        .clone())
+                };
+                assert_eq!(count(start + 1.)?, last_hour);
+                assert_eq!(count(start + wait - 60.)?, last_hour);
+                assert_eq!(count(start + wait + 1.)?, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
     Processing::new(f.graph.clone()).park_history().unwrap();
     f.store
         .read(|tx| {
