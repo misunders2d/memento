@@ -80,6 +80,8 @@ struct FilePart {
     memory: String,
     modality: String,
     sha256: String,
+    /// A picture from a chat, as `captured_image` sees it in the row.
+    captured_image: bool,
 }
 /// What a hit tells about its memory before the memory is read.
 struct Hint {
@@ -114,11 +116,11 @@ impl<'a> Hydrations<'a> {
         let part = tx
             .sql()
             .prepare_cached(
-                "SELECT s.node_id,s.modality,f.sha256 FROM segments s JOIN media_files f ON \
-                f.node_id=s.node_id WHERE s.id=?",
+                "SELECT s.node_id,s.modality,f.sha256,s.modality='image' AND s.page IS NULL AND trim(s.text)='' AND \
+                EXISTS(SELECT 1 FROM captured_media c WHERE c.node_id=s.node_id) FROM segments s JOIN media_files f ON f.node_id=s.node_id WHERE s.id=?",
             )?
             .query_row([segment], |r| {
-                Ok(FilePart { memory: r.get(0)?, modality: r.get(1)?, sha256: r.get(2)? })
+                Ok(FilePart { memory: r.get(0)?, modality: r.get(1)?, sha256: r.get(2)?, captured_image: r.get(3)? })
             })
             .optional()?;
         self.parts.borrow_mut().insert(segment.to_owned(), part.clone());
@@ -132,7 +134,9 @@ impl<'a> Hydrations<'a> {
                 Some(Hint { id: hit.target.clone(), floor: text_floor(automatic), file: None })
             }
             "segment" if hit.memory_type.as_deref() == Some("media") => {
-                self.part(tx, &hit.target)?.map(|part| Hint {
+                // A picture from a chat has no words: nobody who did not ask needs its file name.
+                let shown = |part: &FilePart| !(automatic && part.captured_image);
+                self.part(tx, &hit.target)?.filter(shown).map(|part| Hint {
                     id: part.memory,
                     floor: file_floor(Some(&part.modality)),
                     file: Some(part.sha256),
@@ -146,6 +150,8 @@ impl<'a> Hydrations<'a> {
         })
     }
 }
+/// Pictures from chats in the answer to an ordinary question.
+const PICTURES: i32 = 3;
 /// Hits whose memories are read only if the result gets to them.
 #[derive(Default)]
 struct Waiting {
@@ -160,6 +166,15 @@ fn number(v: &Value, key: &str, default: f64) -> f64 {
 }
 fn key(v: &Value) -> &str {
     v["id"].as_str().unwrap_or("")
+}
+/// A picture taken from a chat, which nobody described. The page of a document is none, even when
+/// it was read as a picture.
+fn captured_image(row: &Value) -> bool {
+    row["type"] == "media"
+        && row["tier"] == "reference"
+        && row["modality"] == "image"
+        && row["page"].is_null()
+        && row["match_text"].as_str().is_none_or(|words| words.trim().is_empty())
 }
 fn text_floor(automatic: bool) -> f64 {
     if automatic { AUTO_FLOOR } else { TEXT_FLOOR }
@@ -1148,6 +1163,8 @@ impl Retrieval {
             }
             output = Self::beside_messages(output, first, rest, older, limit, limit - kept);
         }
+        // Words first: a picture from a chat has to be opened before it says anything.
+        output.sort_by_key(captured_image);
         if request.explain {
             Self::explain_positional(&mut output, archive);
         }
@@ -1852,7 +1869,7 @@ impl Retrieval {
         let qkey = (!request.automatic).then(|| importance::query_key(&request.query));
         let mut records = Vec::new();
         for mut row in matches {
-            if !records::media_sources(db, &mut row)? {
+            if !records::media_sources(db, &mut row)? || (request.automatic && captured_image(&row)) {
                 continue;
             }
             finish(db, &mut row, at)?;
@@ -1933,6 +1950,8 @@ impl Retrieval {
                 if !Self::frame_automatic(&mut row, &mut full, output, grouped, suggestions, media, !*additive) {
                     continue;
                 }
+            } else if Self::repeats(&row, output, grouped, media, request.effort == "deep") {
+                continue;
             } else if request.effort != "cheap" && row["tier"] == "durable" {
                 row["related"] = json!(records::related(
                     db,
@@ -2009,6 +2028,36 @@ impl Retrieval {
             }
         }
         Ok(())
+    }
+    /// Explicit recall: whether this row gives its place to the next one. A memory with the words of
+    /// one already shown leaves its id there. Of the pictures taken from chats, which say nothing
+    /// but a file name, an ordinary question gets the nearest few.
+    fn repeats(
+        row: &Value,
+        output: &mut [Value],
+        grouped: &mut BTreeMap<String, String>,
+        media: &mut i32,
+        deep: bool,
+    ) -> bool {
+        if captured_image(row) {
+            *media += 1;
+            return *media > PICTURES && !deep;
+        }
+        if row["type"] == "media" || row["type"] == "raw_episode" {
+            return false;
+        }
+        let words = row["_full_text"].as_str().or(row["text"].as_str()).unwrap_or("");
+        let words = unicode::casefold(words).split_whitespace().collect::<Vec<_>>().join(" ");
+        let signature = format!("{}\0{}\0{}\0{words}", row["category"], row["type"], row["scope"]);
+        let Some(first) = grouped.get(&signature).and_then(|id| output.iter_mut().find(|r| key(r) == id)) else {
+            grouped.insert(signature, key(row).to_owned());
+            return false;
+        };
+        match first["duplicate_ids"].as_array_mut() {
+            Some(ids) => ids.push(row["id"].clone()),
+            None => first["duplicate_ids"] = json!([row["id"]]),
+        }
+        true
     }
     // Automatic framing of one row. False skips it: folded into a duplicate or out of category
     // slots. Without `fold` (additive rows) a duplicate of an emitted row is skipped and the
@@ -3287,6 +3336,7 @@ mod tests {
     include!("first_name_recall_tests.rs");
     include!("recall_scale_tests.rs");
     include!("waiting_rows_tests.rs");
+    include!("noise_tests.rs");
     include!("archive_part_tests.rs");
     include!("long_prompt_tests.rs");
     struct Fixture {
