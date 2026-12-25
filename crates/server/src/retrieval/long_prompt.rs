@@ -17,15 +17,16 @@ const COMMON: i64 = 5000;
 const PIECE_CHARS: usize = 200;
 
 /// The prompt without what the harness put around it: T3 Code's sender line, AgentNet's
-/// heading and the rules that follow the question, and long machine identifiers.
+/// heading and the rules that follow the question, and long machine identifiers. The question
+/// ends only where AgentNet's own text begins: it can have headings of its own.
 fn said(prompt: &str) -> String {
     static SENDER: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^\s*\[T3 Code: [^\]\n]*\]\s*").unwrap());
     static ASKED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?s)^\s*## (?:Question|Task) from [^\n]*\n(.*?)\n\n(?:Optional private runtime metadata|You are the agent of |## )").unwrap()
+        regex::Regex::new(r"(?s)^\s*## (?:Question|Task) from [^\n]*\n(.*?)\n\n(?:Optional private runtime metadata|You are the agent of |## (?:AgentNet chat and tools|Explicit queued follow-up|Explicit human clarification continuation|Results of the agents you asked)\n)").unwrap()
     });
     static IDS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"[\w%:.\-]*(?:\b[0-9a-f]{12,}|[0-9a-f]{8}-[0-9a-f]{4}-|%[0-9A-F]{2})[\w%:.\-]*").unwrap()
+        regex::Regex::new(r"[\w%:.\-]*(?:\b[0-9a-f]{12,}|[0-9a-f]{8}-[0-9a-f]{4}-)[\w%:.\-]*").unwrap()
     });
     let body = SENDER.replace(prompt, "");
     let body = ASKED.captures(&body).and_then(|found| found.get(1)).map_or(&*body, |asked| asked.as_str());
