@@ -1,4 +1,5 @@
 //! Relevance-first native recall. All index/payload/hydration reads share one authority cut.
+mod long_prompt;
 mod messages;
 mod union;
 use crate::{
@@ -219,7 +220,7 @@ fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
 }
 fn effective_query(request: &RecallRequest) -> String {
     if request.automatic {
-        automatic_query(&request.query, &request.context)
+        automatic_query(request.searched(), &request.context)
     } else {
         request.query.clone()
     }
@@ -533,7 +534,7 @@ impl Retrieval {
             // J1 adaptive: today's text whenever it can be encoded in time; a bounded query
             // only when the full encode cannot finish before the reserve.
             let fallback = || {
-                bounded_automatic_query(&self.model, &request.query, &request.context, AUTO_QUERY_TOKENS)
+                bounded_automatic_query(&self.model, request.searched(), &request.context, AUTO_QUERY_TOKENS)
             };
             self.model
                 .foreground()
@@ -1213,7 +1214,9 @@ impl Retrieval {
         let limit = inputs.limit.saturating_sub(reserve);
         let inputs = PassInputs { deadline: soft, limit, ..*inputs };
         emit.additive = true;
-        if request.automatic && emit.output.len() < limit {
+        // Not for a shortened prompt: a second scorer batch as long as the first, which on
+        // real ones added a row in 6 of 54 cases.
+        if request.automatic && request.searched.is_none() && emit.output.len() < limit {
             let free = limit - emit.output.len();
             let mut extras = Self::lexical_extras(&inputs, allowed, &emit.emitted_ids, cached_or, free)?;
             let mut or_extra = or_only.clone();
@@ -2559,6 +2562,11 @@ impl Recall for Retrieval {
             timings.early();
             return Ok(Vec::new());
         }
+        let tokens = |text: &str| {
+            self.model.tokens(text).map_err(|_| Error::Unavailable("Native query encoding failed"))
+        };
+        let short = long_prompt::shorten(&self.store, request, &tokens, deadline)?;
+        let request = short.as_ref().unwrap_or(request);
         let ahead = request.automatic
             && request.since.is_none()
             && request.source.is_none()
@@ -2770,8 +2778,8 @@ const AUTO_ENCODE_RESERVE: Duration = Duration::from_secs(2);
 /// J1: the bounded automatic query, used only when today's text cannot be encoded in time.
 /// The message keeps its first quarter and last three quarters of `cap` tokens (the tail
 /// usually carries the intent); a follow-up's previous message keeps the budget the
-/// message leaves, at least `ANTECEDENT_TOKENS`. Anchors and lexical discovery keep the
-/// full prompt.
+/// message leaves, at least `ANTECEDENT_TOKENS`. A long prompt was shortened before
+/// (`long_prompt`); names still read all of it.
 fn bounded_automatic_query(
     model: &EmbeddingModel,
     query: &str,
@@ -3109,8 +3117,8 @@ impl KeywordRows {
     ) -> Result<Self> {
         let scope = request.scope.as_deref();
         let k = (limit * 4).min(100);
-        let and_query = literal(&request.query, false);
-        let or_query = literal(&request.query, true);
+        let and_query = literal(request.keywords(), false);
+        let or_query = literal(request.keywords(), true);
         // For automatic recall with additive enabled, fetch up to AUTOMATIC_LEXICAL_SCAN (100)
         // once so J3's `discover_beyond` reuses the exact same OR FTS scan without re-running it.
         let or_limit = if request.automatic && additive_enabled() {
@@ -3264,6 +3272,7 @@ mod tests {
     include!("recall_scale_tests.rs");
     include!("waiting_rows_tests.rs");
     include!("archive_part_tests.rs");
+    include!("long_prompt_tests.rs");
     struct Fixture {
         _dir: tempfile::TempDir,
         store: Arc<Store>,

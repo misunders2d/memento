@@ -148,13 +148,24 @@ pub struct RecallRequest {
     /// current exact-name context with a recorded connection, it returns that context before
     /// embedding. Otherwise, a prompt longer than the bounded automatic query is searched with that bounded query
     /// (names and keywords still read the whole prompt) under the three-second wait. Both
-    /// are labelled `semantic_pending`; the client's own later request runs the semantic
-    /// route on the full prompt.
+    /// are labelled `semantic_pending`; the client's own later request runs the
+    /// semantic route.
     #[serde(default)]
     pub early: bool,
     /// HTTP-only per-row diagnostics for returned rows; never changes selection or order.
     #[serde(default)]
     pub explain: bool,
+    /// Automatic only, set by the server for a long prompt: the text and the words searched for.
+    #[serde(skip)]
+    pub(crate) searched: Option<(String, String)>,
+}
+impl RecallRequest {
+    pub(crate) fn searched(&self) -> &str {
+        self.searched.as_ref().map_or(&self.query, |(text, _)| text)
+    }
+    pub(crate) fn keywords(&self) -> &str {
+        self.searched.as_ref().map_or(&self.query, |(_, words)| words)
+    }
 }
 impl Default for RecallRequest {
     fn default() -> Self {
@@ -171,6 +182,7 @@ impl Default for RecallRequest {
             context: String::new(),
             early: false,
             explain: false,
+            searched: None,
         }
     }
 }
@@ -1046,6 +1058,7 @@ async fn recall(
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
     let admission = (!query.automatic).then(|| state.explicit_recall.clone());
     let memories = recall_blocking(admission, deadline, move || {
+        let _recalling = state.status_counts.recalling();
         let timings = RecallTimings::default();
         timings.lap(recall_timings::Stage::Queue, started);
         timings.count(
