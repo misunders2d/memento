@@ -98,7 +98,7 @@ fn connection_name_matches_inner(
                     UNION ALL
                     SELECT m.superseded_by,c.depth+1 FROM canonical c
                     JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined')
-                    AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id)
+                    AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target)
                     WHERE m.superseded_by IS NOT NULL AND c.depth<64
                 ) SELECT target FROM canonical",
             )?;
@@ -547,6 +547,64 @@ fn population_store(nodes: &[(&str, i64)]) -> (tempfile::TempDir, std::sync::Arc
         })
         .unwrap();
     (dir, store, live)
+}
+#[cfg(test)]
+#[test]
+fn a_memory_changed_thousands_of_times_costs_a_name_no_more_than_one_changed_once() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let work = |versions: i64| {
+        let (_dir, store, _) = population_store(&[]);
+        store
+            .write(|tx| {
+                let db = tx.sql();
+                // An old name leads to a merged entry, that one to the current entry.
+                for (id, text, last, next) in
+                    [("mid", "Quillmark Works", "merged", Some("end")), ("end", "Quillmark Press", "active", None)]
+                {
+                    db.execute(
+                        "WITH RECURSIVE k(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM k WHERE n<?1)
+                         INSERT INTO node_versions SELECT ?2,n,'c0','organization',?3,iif(n=?1,?4,'active'),NULL,NULL,
+                         iif(n=?1,?5,NULL),0,'[]' FROM k",
+                        params![versions, id, text, last, next],
+                    )?;
+                }
+                db.execute_batch(
+                    "INSERT INTO node_versions VALUES('other',1,'c0','organization','Other','active',NULL,NULL,NULL,0,'[]');
+                     INSERT INTO entity_merges VALUES('old','mid','c0');
+                     INSERT INTO alias_fts VALUES('old','Quillmark Yard');
+                     INSERT INTO edge_versions VALUES('edge',1,'c0','other','uses','end','active');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|tx| {
+                let db = tx.sql();
+                let steps = Arc::new(AtomicUsize::new(0));
+                let count = steps.clone();
+                db.progress_handler(1, Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }));
+                let until = Instant::now() + std::time::Duration::from_secs(20);
+                let named = exact(db, &tokens("quillmark yard"), None, &mut BTreeMap::new(), &mut false, until)?;
+                let names = steps.swap(0, Ordering::Relaxed);
+                let part = partials(db, "about yard", &[1.0; 768], None, -1.0, &mut NamePopulation::default(), false)?;
+                let half_known = steps.swap(0, Ordering::Relaxed);
+                let near = records::related(db, "other", 1, None)?;
+                let related = steps.swap(0, Ordering::Relaxed);
+                db.progress_handler(0, None::<fn() -> bool>);
+                assert_eq!(named.keys().collect::<Vec<_>>(), ["end"]);
+                assert_eq!(near[0]["id"], "end");
+                drop(part);
+                Ok([names, half_known, related])
+            })
+            .unwrap()
+    };
+    let (once, often) = (work(1), work(3000));
+    for (once, often) in once.into_iter().zip(often) {
+        assert!(often < once + 500, "{once} steps for one version, {often} for 3000");
+    }
 }
 #[cfg(test)]
 #[test]
@@ -1322,7 +1380,7 @@ fn exact(
     // Seeded from the matching alias rows (debate 2 item 2): only their sources can join the
     // final read, so the merge chains walked are exactly the ones main's whole-table walk kept.
     let aliases = format!(
-        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
+        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.version,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE alias_fts MATCH ?1 AND {visible} ORDER BY bm25(alias_fts),n.id LIMIT 64"
     );
     let posted = rows(db, &aliases, params![matched, scope])?;
     at = note(Stage::NamesAlias, at);
@@ -1464,8 +1522,8 @@ fn resolve_with_aliases(
             let canonical = format!(
                 "WITH RECURSIVE seed(rank,source,alias) AS (SELECT json_extract(value,'$.rank'),json_extract(value,'$.source'),json_extract(value,'$.text') FROM json_each(?1)), \
                 canonical(rank,alias,target,depth) AS (SELECT s.rank,s.alias,m.target,0 FROM seed s CROSS JOIN entity_merges m ON m.source=s.source \
-                UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
-                SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target WHERE {visible} ORDER BY a.rank,n.id"
+                UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
+                SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE {visible} ORDER BY a.rank,n.id"
             );
             let mut per_alias = std::collections::HashMap::<i64, usize>::new();
             for mut row in rows(db, &canonical, params![seeds, scope])? {
@@ -1572,7 +1630,7 @@ fn durable(
 /// Bounded: twelve keyed adjacency rows, each with one behavior lookup.
 fn lessons(db: &Connection, id: &str, scope: Option<&str>) -> Result<Vec<Value>> {
     let sql = format!(
-        "SELECT n.id,n.version,n.type,substr(n.text,1,160) AS one_line,a.rel AS relation,a.direction,a.id AS edge_id FROM (SELECT e.id,e.dst AS target,e.rel,'out' AS direction FROM edge_versions e WHERE e.src=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id) UNION ALL SELECT e.id,e.src AS target,e.rel,'in' AS direction FROM edge_versions e WHERE e.dst=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id)) a CROSS JOIN node_versions n ON n.id=a.target WHERE n.type='experience' AND n.id<>?2 AND n.state='active' AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) ORDER BY coalesce((SELECT importance FROM node_stats WHERE node_id=n.id),0.5) DESC,n.id,a.id LIMIT 12",
+        "SELECT n.id,n.version,n.type,substr(n.text,1,160) AS one_line,a.rel AS relation,a.direction,a.id AS edge_id FROM (SELECT e.id,e.dst AS target,e.rel,'out' AS direction FROM edge_versions e WHERE e.src=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id) UNION ALL SELECT e.id,e.src AS target,e.rel,'in' AS direction FROM edge_versions e WHERE e.dst=?2 AND e.state='active' AND e.version=(SELECT max(v.version) FROM edge_versions v WHERE v.id=e.id)) a CROSS JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE n.type='experience' AND n.id<>?2 AND n.state='active' AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {} AND (?1 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?1)) ORDER BY coalesce((SELECT importance FROM node_stats WHERE node_id=n.id),0.5) DESC,n.id,a.id LIMIT 12",
         visible_sql("n.id")
     );
     let mut result: Vec<Value> = Vec::new();
@@ -1611,7 +1669,7 @@ fn endpoint(db: &Connection, id: &str, scope: Option<&str>) -> Result<Option<Val
         return Ok(None);
     };
     let sql = format!(
-        "WITH RECURSIVE canonical(id,depth) AS (SELECT ?1,0 UNION ALL SELECT m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.id AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.type,substr(n.text,1,160) AS text FROM node_versions n WHERE n.id=(SELECT id FROM canonical ORDER BY depth DESC LIMIT 1) AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM entity_merges e WHERE e.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
+        "WITH RECURSIVE canonical(id,depth) AS (SELECT ?1,0 UNION ALL SELECT m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.id AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id,n.type,substr(n.text,1,160) AS text FROM node_versions n WHERE n.id=(SELECT id FROM canonical ORDER BY depth DESC LIMIT 1) AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM entity_merges e WHERE e.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2))",
         visible_sql("n.id")
     );
     let mut row = one(db, &sql, params![promoted["target_id"].as_str(), scope])?;
@@ -1663,7 +1721,7 @@ fn pending(db: &Connection, item: &Value, scope: Option<&str>) -> Result<Option<
         }
     }
     let hints = format!(
-        "SELECT m.target,n.type,substr(n.text,1,160) AS text FROM candidate_entity_matches m JOIN node_versions n ON n.id=m.target WHERE m.candidate_id=?1 AND m.name_match=1 AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND NOT EXISTS(SELECT 1 FROM entity_merges e WHERE e.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) ORDER BY m.target LIMIT 2",
+        "SELECT m.target,n.type,substr(n.text,1,160) AS text FROM candidate_entity_matches m JOIN node_versions n ON n.id=m.target WHERE m.candidate_id=?1 AND m.name_match=1 AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.target) AND {} AND NOT EXISTS(SELECT 1 FROM entity_merges e WHERE e.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) ORDER BY m.target LIMIT 2",
         visible_sql("n.id")
     );
     for row in rows(db, &hints, params![id, scope])? {
@@ -1913,7 +1971,7 @@ fn partials(
     }
     // Seeded from the matching alias rows, as in `exact` (debate 2 item 2).
     let aliases = format!(
-        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT {},n.text AS name,{count},alias_fts.text AS alias,'durable' AS tier FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND {eligible} ORDER BY bm25(alias_fts),n.id LIMIT 64",
+        "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE alias_fts MATCH ?1) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT {},n.text AS name,{count},alias_fts.text AS alias,'durable' AS tier FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE alias_fts MATCH ?1 AND {eligible} ORDER BY bm25(alias_fts),n.id LIMIT 64",
         records::NODE_SUMMARY
     );
     let at = Instant::now();

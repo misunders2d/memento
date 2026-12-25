@@ -1011,7 +1011,7 @@ pub fn recall_keywords(
             "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges \
             UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m \
             ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) \
-            FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
+            FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
             SELECT {columns},bm25(alias_fts) AS keyword_rank FROM alias_fts JOIN canonical a ON \
             a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts MATCH ?1 AND \
             {visible} AND NOT EXISTS (SELECT 1 FROM entity_merges WHERE source=a.target) ORDER BY \
