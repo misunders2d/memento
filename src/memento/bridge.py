@@ -40,7 +40,8 @@ MAX_BODY = 1024 * 1024
 RECONCILE_SLICE = 2 * MAX_BODY  # Background journal bytes read between upload rounds.
 SPOOL_RECLAIM_BYTES = 16 * 1024 * 1024
 UPLOAD_BATCH = 50  # Episodes sent in one request; also the turn length of one conversation.
-UPLOAD_IDLE = 20  # A background run ends this long after its last delivery.
+UPLOAD_IDLE = 20  # A background run with rows to send ends this long after its last delivery.
+UPLOAD_LINGER = 300  # It keeps looking this long after its last delivery: long steps start no hook.
 UPLOAD_LIFETIME = 1800  # Hard end of one background run, however much it delivers.
 UPLOAD_REREAD = 5  # Seconds between looks for new journal lines while uploading.
 UPLOAD_FAILURES = 5  # Consecutive failures that mean the service, not one record, is down.
@@ -1016,6 +1017,16 @@ def compact_spool(config_path):
         return {'status': 'compacted', 'before_bytes': before, 'after_bytes': path.stat().st_size}
 
 
+def upload_awaited(lock_path):
+    """Whether another upload waits for the running one to end."""
+    with open(os.open(lock_path.with_suffix('.wait'), os.O_CREAT | os.O_RDWR, 0o600), 'w') as waiting:
+        try:
+            fcntl.flock(waiting, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def upload(config_path, config, *, background=False, paths=()):
     lock_path = Path(config_path).resolve().with_suffix('.bridge.lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1039,11 +1050,15 @@ def upload(config_path, config, *, background=False, paths=()):
                             return
                         time.sleep(.05)
         else:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Waiting here asks a background run that only looks for new messages to end.
+            with open(os.open(lock_path.with_suffix('.wait'), os.O_CREAT | os.O_RDWR, 0o600), 'w') as waiting:
+                fcntl.flock(waiting, fcntl.LOCK_EX)
+                fcntl.flock(lock, fcntl.LOCK_EX)
         spool = Spool(config_path, config)
         try:
             started = time.monotonic()
             deadline = started + UPLOAD_IDLE if background else None
+            linger = started + UPLOAD_LINGER
             skip = set()  # Rows that failed alone wait here while the others are delivered.
             files = set()  # Failed files wait for the next run; their timeouts are long.
             failure, failures, retries = None, 0, 0
@@ -1083,6 +1098,10 @@ def upload(config_path, config, *, background=False, paths=()):
                         quiet += 1
                         time.sleep(.5)
                         read_at = time.monotonic()
+                    elif background and time.monotonic() < linger and not upload_awaited(lock_path):
+                        # Messages written during one long step start no hook of their own.
+                        deadline = min(started + UPLOAD_LIFETIME, time.monotonic() + UPLOAD_IDLE)
+                        time.sleep(1)
                     else:
                         break
                     continue
@@ -1159,6 +1178,7 @@ def upload(config_path, config, *, background=False, paths=()):
                 failures, quiet, size = 0, 0, min(UPLOAD_BATCH, size * 2)
                 if background:
                     deadline = min(started + UPLOAD_LIFETIME, time.monotonic() + UPLOAD_IDLE)
+                    linger = time.monotonic() + UPLOAD_LINGER
             counts = dict(spool.db.execute('SELECT state,count(*) FROM outbox GROUP BY state'))
             if background and time.monotonic() + .1 < deadline:
                 reclaim_spool_pages(spool.db, deadline)

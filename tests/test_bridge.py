@@ -31,6 +31,7 @@ def spool_at(tmp_path, **overrides):
 def single_record_service(monkeypatch):
     """Fakes here accept one record per request; batch tests restore the real size."""
     monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 1)
+    monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 0)
 
 
 def pending(spool, endpoint='/episodes'):
@@ -2219,6 +2220,42 @@ def test_only_one_background_upload_waits_for_a_running_one(tmp_path):
         started = time.monotonic()
         assert bridge.upload(path, config, background=True) is None
         assert time.monotonic() - started < 1 and waiter.is_alive()
+
+
+def test_a_message_written_during_a_long_step_is_sent_without_another_hook(tmp_path, monkeypatch):
+    def line(text):
+        return json.dumps({'type': 'user', 'uuid': text, 'timestamp': '2026-12-25T12:00:00Z',
+                           'message': {'role': 'user', 'content': text}}) + '\n'
+
+    def wait_for(text):
+        until = time.monotonic() + 10
+        while text not in sent and time.monotonic() < until:
+            time.sleep(.02)
+        assert text in sent
+
+    monkeypatch.setattr(bridge, 'UPLOAD_LINGER', 60)
+    monkeypatch.setattr(bridge, 'UPLOAD_REREAD', .2)
+    sent = []
+    monkeypatch.setattr(bridge, 'http', lambda _config, _endpoint, body, **_kwargs: sent.append(body['text']) or {})
+    spool = spool_at(tmp_path)
+    path, config = spool.config_path, spool.config
+    journal = tmp_path / 'chat.jsonl'
+    journal.write_text(line('before the step'))
+    spool.journal(journal, 'claude', 'chat', defer=True)
+    spool.commit()
+    spool.close()
+    run = threading.Thread(target=bridge.upload, args=(path, config), kwargs={'background': True}, daemon=True)
+    run.start()
+    wait_for('before the step')
+    time.sleep(3)  # Everything is delivered and no hook fires while the step runs.
+    with journal.open('a') as stream:
+        stream.write(line('during the step'))
+    wait_for('during the step')
+    # A run that only looks for new messages never holds up an explicit upload.
+    started = time.monotonic()
+    assert bridge.upload(path, config) == {'pending': 0, 'conflicts': 0}
+    run.join(5)
+    assert time.monotonic() - started < 5 and not run.is_alive()
 
 
 @pytest.mark.parametrize('place', ['archived', 'compressed', 'archived and compressed'])
