@@ -27,6 +27,12 @@ def spool_at(tmp_path, **overrides):
     return bridge.Spool(path, config)
 
 
+@pytest.fixture(autouse=True)
+def single_record_service(monkeypatch):
+    """Fakes here accept one record per request; batch tests restore the real size."""
+    monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 1)
+
+
 def pending(spool, endpoint='/episodes'):
     return [json.loads(raw) for (raw,) in spool.db.execute(
         'SELECT body FROM outbox WHERE endpoint=? ORDER BY id', (endpoint,))]
@@ -83,7 +89,7 @@ def test_http_reuses_keep_alive_connection_across_requests():
     connections = set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = 'HTTP/1.1'
+        protocol_version, disable_nagle_algorithm = 'HTTP/1.1', True
 
         def do_GET(self):
             connections.add(self.connection.getpeername())
@@ -1099,7 +1105,7 @@ def test_large_legacy_outbox_upload_selects_in_bounded_work_and_preserves_priori
             return selection_work[-1] > 1000
 
         def trace(sql):
-            if sql.startswith('SELECT id,endpoint,body,content_type FROM outbox'):
+            if sql.startswith('SELECT id,lane,conversation FROM lanes'):
                 selection_work.append(0)
                 result.db.set_progress_handler(progress, 100)
             else:
@@ -1113,17 +1119,18 @@ def test_large_legacy_outbox_upload_selects_in_bounded_work_and_preserves_priori
     def transport(_config, endpoint, body, **_kwargs):
         assert endpoint == '/episodes'
         attempted.append(body['text'])
-        if len(attempted) == 2:
+        if len(attempted) >= 2:
             raise OSError('synthetic transport outage')
         return {}
 
     monkeypatch.setattr(bridge, 'Spool', open_spool)
     monkeypatch.setattr(bridge, 'http', transport)
+    monkeypatch.setattr(bridge.time, 'sleep', lambda seconds: None)
     result = bridge.upload(config_path, config)
     assert {key: result[key] for key in ('pending', 'conflicts')} == {'pending': 99998, 'conflicts': 1}
     assert result['error']['category'] == 'network'
-    assert attempted == ['Queued text 3.', 'Queued text 4.']
-    assert len(selection_work) == 2 and max(selection_work) <= 1000
+    assert attempted == [f'Queued text {i}.' for i in range(3, 9)]
+    assert selection_work and max(selection_work) <= 1000
     spool = real_spool(config_path, config)
     try:
         assert spool.db.execute('SELECT body FROM outbox WHERE key=?', ('oldest-blob',)).fetchone() == (original,)
@@ -1137,6 +1144,8 @@ def test_large_legacy_outbox_upload_selects_in_bounded_work_and_preserves_priori
 @pytest.mark.parametrize('background,expected_pending', [(False, 0), (True, 1)])
 def test_upload_drain_and_background_bound_preserve_pending_work(tmp_path, monkeypatch, capsys,
                                                               background, expected_pending):
+    # Each delivery extends a background run, up to its hard end.
+    monkeypatch.setattr(bridge, 'UPLOAD_LIFETIME', 20)
     spool = spool_at(tmp_path)
     for index in range(3):
         spool.episode('pi', 's', str(index), 'user', 'full message ' + str(index))
@@ -1189,6 +1198,7 @@ def test_explicit_upload_reports_retained_transport_errors_and_conflicts(tmp_pat
         raise {'network': OSError, 'timeout': TimeoutError, 'validation': ValueError}[failure](private)
 
     monkeypatch.setattr(bridge, 'http', rejected)
+    monkeypatch.setattr(bridge.time, 'sleep', lambda seconds: None)
     blocker = bridge.sqlite3.connect(tmp_path / 'runner.bridge.sqlite3') if failure == 'lock' else None
     try:
         if blocker is not None:
@@ -1664,7 +1674,7 @@ def test_shipped_flush_repeatable_quotes_reports_only_actual_acknowledgements(tm
     spool.close()
 
 
-def test_slow_http_capture_is_retained_by_background_then_explicit_retry_acknowledges_same_event(tmp_path):
+def test_slow_http_capture_is_retried_within_one_background_run_as_the_same_event(tmp_path, monkeypatch):
     from memento.store import Store
 
     store = Store(tmp_path / 'service')
@@ -1676,7 +1686,8 @@ def test_slow_http_capture_is_retained_by_background_then_explicit_retry_acknowl
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             episode, created = store.capture(payload)
             accepted.append((episode['id'], created))
-            time.sleep(2.1)
+            if len(accepted) == 1:
+                time.sleep(2.1)  # A long commit holds the server's only writer.
             try:
                 body = bridge.encode({'id': episode['id']})
                 self.send_response(201 if created else 200)
@@ -1698,17 +1709,11 @@ def test_slow_http_capture_is_retained_by_background_then_explicit_retry_acknowl
         config, config_path = spool.config, spool.config_path
         spool.episode('omp', 'conversation', 'stable-event', 'user', 'Synthetic slow capture. ' * 6000)
         spool.commit()
-        original = pending(spool)
         spool.close()
-        result = bridge.upload(config_path, config, background=True)
-        assert result['pending'] == 1 and result['conflicts'] == 0
-        assert result['error']['category'] == 'timeout'
-        spool = bridge.Spool(config_path, config)
-        assert pending(spool) == original
-        spool.close()
-        started = time.monotonic()
-        assert bridge.upload(config_path, config) == {'pending': 0, 'conflicts': 0}
-        assert time.monotonic() - started >= 2
+        # Longer than the client waits: the record was stored, its answer was lost.
+        real = bridge.http
+        monkeypatch.setattr(bridge, 'http', lambda *args, timeout, **kwargs: real(*args, timeout=min(timeout, 2), **kwargs))
+        assert bridge.upload(config_path, config, background=True) == {'pending': 0, 'conflicts': 0}
         assert len(accepted) == 2 and accepted[0][0] == accepted[1][0]
         assert [created for _, created in accepted] == [True, False]
         assert store._db.execute('SELECT count(*) FROM episodes').fetchone()[0] == 1
@@ -1971,4 +1976,231 @@ def test_recall_hooks_defer_journal_reconciliation_for_claude_agy_and_pi(tmp_pat
     assert calls == [('claude', True), ('agy', True), ('pi', True)]
     assert spool.db.execute('SELECT count(*) FROM records').fetchone()[0] == 0
     assert spool.db.execute('SELECT count(*) FROM journals').fetchone()[0] == 3
+    spool.close()
+
+
+def _service(handler):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version, disable_nagle_algorithm = 'HTTP/1.1', True
+
+        def do_POST(self):
+            status, answer = handler(self.path, json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            body = bridge.encode(answer)
+            with contextlib.suppress(OSError):
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+    return server
+
+
+def _said(spool, conversation, identity, text, minute, kind='user'):
+    skip = {'extraction_mode': 'skip'} if kind == 'native_record' else {}
+    spool.episode('claude', conversation, identity, kind, text, f'2026-12-25T10:{minute:02d}:00Z', skip)
+
+
+@pytest.mark.parametrize('batch', [True, False])
+def test_new_message_passes_a_legacy_backlog_of_raw_copies_on_a_slow_server(tmp_path, monkeypatch, batch):
+    # 2026-12-25: 25,000 rows waited on the hub, mostly raw copies, behind one 2 s timeout.
+    monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 50)
+    received = []
+
+    def capture(path, body):
+        if path == '/episodes/batch' and not batch:
+            return 404, {}
+        episodes = body['episodes'] if path == '/episodes/batch' else [body]
+        received.extend(episodes)
+        if len(received) <= len(episodes):
+            time.sleep(2.5)  # Consolidation holds the writer longer than the old 2 s limit.
+        return 200, {'results': [{'id': 'e', 'created': True} for _ in episodes]} if batch else {'id': 'e'}
+
+    server = _service(capture)
+    try:
+        spool = spool_at(tmp_path, url=f'http://127.0.0.1:{server.server_port}')
+        for index in range(400):
+            _said(spool, 'old', 'raw' + str(index), 'raw copy ' + str(index), 0, 'native_record')
+        for index in range(20):
+            _said(spool, 'old', 'said' + str(index), 'old message ' + str(index), 1)
+        # Exactly what an older client leaves behind: no lanes and a failed front row.
+        spool.db.execute('DELETE FROM lanes')
+        spool.db.execute("UPDATE outbox SET error='timeout' WHERE id=(SELECT min(id) FROM outbox)")
+        _said(spool, 'today', 'a', 'Pi Roam question', 30)
+        _said(spool, 'today', 'b', 'Pi Roam follow-up', 31)
+        spool.commit()
+        spool.close()
+        assert bridge.upload(spool.config_path, spool.config, background=True) == {'pending': 0, 'conflicts': 0}
+    finally:
+        server.shutdown()
+        server.server_close()
+    texts = [item['text'] for item in received]
+    assert texts[:2] == ['Pi Roam question', 'Pi Roam follow-up']
+    assert len(texts) == len(set(texts)) == 422
+    # Within one conversation messages keep the order extraction reads them in.
+    assert [t for t in texts if t.startswith('old')] == ['old message ' + str(index) for index in range(20)]
+
+
+def test_oldest_rows_keep_a_share_while_new_messages_never_stop(tmp_path):
+    spool = spool_at(tmp_path)
+    _said(spool, 'old', 'raw', 'oldest raw copy', 0, 'native_record')
+    _said(spool, 'old', 'said', 'oldest message', 1)
+    taken = []
+    for turn in range(8):
+        _said(spool, 'new' + str(turn), 'said', 'new message ' + str(turn), 10 + turn)
+        rows = spool.next_rows(turn, 50, set())
+        taken += [json.loads(row[2])['text'] for row in rows]
+        spool.db.executemany('DELETE FROM outbox WHERE id=?', [(row[0],) for row in rows])
+    assert taken[3] == 'oldest raw copy' and taken[7] == 'oldest message'
+    assert taken[:3] == ['new message 0', 'new message 1', 'new message 2']
+    assert spool.db.execute('SELECT count(*) FROM lanes').fetchone() == spool.db.execute(
+        'SELECT count(*) FROM outbox').fetchone()
+    spool.close()
+
+
+def test_one_failing_record_waits_while_everything_else_is_delivered(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    for index in range(12):
+        _said(spool, 's', str(index), 'message ' + str(index), index)
+    spool.commit()
+    spool.close()
+    accepted = []
+
+    def transport(_config, _endpoint, body, **_kwargs):
+        if body['text'] == 'message 0':
+            raise _refuse(500)
+        accepted.append(body['text'])
+        return {}
+
+    monkeypatch.setattr(bridge, 'http', transport)
+    monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
+    result = bridge.upload(spool.config_path, spool.config, background=True)
+    assert accepted == ['message ' + str(index) for index in range(1, 12)]
+    assert result['pending'] == 1 and result['error']['http_status'] == 500
+
+
+def test_batch_parks_only_the_refused_records(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, 'UPLOAD_BATCH', 50)
+    spool = spool_at(tmp_path)
+    for index in range(4):
+        _said(spool, 's', str(index), 'message ' + str(index), index)
+    spool.queue('/work/compaction', {'source': 'x', 'conversation_id': 's'})
+    spool.commit()
+    spool.close()
+    calls = []
+
+    def transport(_config, endpoint, body, **_kwargs):
+        calls.append(endpoint)
+        if endpoint != '/episodes/batch':
+            return {}
+        return {'results': [{'id': 'e', 'created': True}, {'status': 409}, {'status': 400}, {'id': 'e', 'created': False}]}
+
+    monkeypatch.setattr(bridge, 'http', transport)
+    result = bridge.upload(spool.config_path, spool.config)
+    assert (result['pending'], result['conflicts'], result['rejected']) == (0, 1, 1)
+    # The boundary marker still follows every message it covers.
+    assert calls == ['/episodes/batch', '/work/compaction']
+    spool = spool_at(tmp_path)
+    assert [b['text'] for b in pending(spool)] == ['message 1', 'message 2']
+    spool.close()
+
+
+@pytest.mark.parametrize('background', [False, True])
+def test_long_upload_delivers_lines_written_meanwhile_and_chats_left_unread(tmp_path, monkeypatch, background):
+    clock = [0.0]
+    monkeypatch.setattr(bridge.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(bridge.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    live, orphan = tmp_path / 'live.jsonl', tmp_path / 'orphan.jsonl'
+
+    def line(uuid, text):
+        return json.dumps({'uuid': uuid, 'type': 'user', 'timestamp': '2026-12-25T11:00:00Z',
+                           'message': {'role': 'user', 'content': text}}) + '\n'
+
+    live.write_text(line('1', 'first line'))
+    orphan.write_text(line('2', 'left unread by a run that ended early'))
+    spool = spool_at(tmp_path)
+    spool.journal(live, 'claude', 'live', defer=True)
+    spool.journal(orphan, 'claude', 'orphan', defer=True)
+    for index in range(40):
+        _said(spool, 'old', 'raw' + str(index), 'raw copy ' + str(index), 0, 'native_record')
+    spool.commit()
+    spool.close()
+    delivered = []
+
+    def transport(_config, _endpoint, body, **_kwargs):
+        clock[0] += 1
+        delivered.append(body['text'])
+        if len(delivered) == 10:
+            with live.open('a') as stream:
+                stream.write(line('3', 'written during the upload'))
+        return {}
+
+    monkeypatch.setattr(bridge, 'http', transport)
+    result = bridge.upload(spool.config_path, spool.config, background=background, paths=[str(live)] if background else ())
+    assert result == {'pending': 0, 'conflicts': 0}
+    assert 'left unread by a run that ended early' in delivered
+    assert delivered.index('written during the upload') < 20
+
+
+def test_undelivered_messages_are_reported_only_while_they_wait(tmp_path):
+    spool = spool_at(tmp_path)
+
+    def ask():
+        return bridge.automatic(spool, 'unknown', '', budget=1500, notice_in_context=True).get('update_notice', '')
+
+    _said(spool, 's', 'a', 'just now', 1)
+    _said(spool, 's', 'r', 'raw copy', 1, 'native_record')
+    assert ask() == '' and spool.status()['late_messages'] == 0
+    spool.db.execute("UPDATE lanes SET queued=julianday('now')-1")
+    assert ask() == 'Memento notice: 1 messages from this machine not uploaded yet; recall can miss recent history.'
+    assert (spool.status()['late_messages'], spool.status()['late_minutes']) == (1, 1440)
+    spool.db.execute('DELETE FROM outbox')
+    assert ask() == ''
+    journal = tmp_path / 'idle.jsonl'
+    journal.write_text(json.dumps({'uuid': '1', 'type': 'summary'}) + '\n')
+    os.utime(journal, (time.time() - 600,) * 2)
+    spool.journal(journal, 'claude', 'idle', defer=True)
+    assert '1 unread chats' in ask()
+    spool.reconcile(str(journal))
+    assert ask() == ''
+    spool.close()
+
+
+def test_codex_child_partly_read_under_its_parent_recovers_only_its_dropped_messages(tmp_path):
+    spool = spool_at(tmp_path, preset='codex')
+
+    def write(name, meta, lines):
+        path = tmp_path / (name + '.jsonl')
+        records = [{'type': 'session_meta', 'ordinal': 1, 'payload': meta}] + [
+            {'type': 'response_item', 'ordinal': ordinal, 'payload': {
+                'type': 'message', 'role': 'assistant', 'content': text}} for ordinal, text in lines]
+        path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        return path
+
+    parent = write('parent', {'id': 'parent'}, [(2, 'parent two')])
+    child = write('child', {'id': 'child', 'parent_thread_id': 'parent'}, [(2, 'child two'), (3, 'child three')])
+    spool.journal(parent, 'codex', 'parent')
+    # The older client kept a registered journal under its parent once any of it was read.
+    original, bridge.codex_journal_thread = bridge.codex_journal_thread, lambda first, registered: registered
+    try:
+        spool.journal(child, 'codex', 'parent')
+    finally:
+        bridge.codex_journal_thread = original
+    before = pending(spool)
+    assert 'child two' not in [b['text'] for b in before]
+    with child.open('a') as stream:
+        stream.write(json.dumps({'type': 'response_item', 'ordinal': 4, 'payload': {
+            'type': 'message', 'role': 'assistant', 'content': 'child four'}}) + '\n')
+    for _ in range(9):
+        spool.reconcile(str(child), limit=1)
+    added = pending(spool)[len(before):]
+    assert [(b['conversation_id'], b['text']) for b in added if b['kind'] == 'assistant'] == [
+        ('child', 'child two'), ('child', 'child four')]
+    # Raw copies already captured under the parent are not sent twice.
+    assert len([b for b in added if b['kind'] == 'native_record']) == 1
     spool.close()

@@ -10,6 +10,14 @@ Additional Codex async recall definition: after updating run `memento agent add 
 
 The native server sends its client-bundle fingerprint on successful capture acknowledgements and recall replies, including HTTP errors. A connector can learn its bundle differs during ordinary upload while recall is unavailable. The next prompt with enough context budget shows one operational notice per connector and offered revision. A connection failure by itself provides no revision. Older clients need one explicit update to read the header. The notice stays out of stored memory and requires zero extra requests. The fingerprint identifies the offered bundle. Use the normal update and reload steps to activate it.
 
-Offline capture stays queued until another native lifecycle hook or explicit upload retries. Idle client: no retry daemon. Bounded automatic recall warns, continues without fresh context (same-query cache usable five minutes, with warning); explicit saves fail closed, not queued as mutations.
+Offline capture stays queued until another native lifecycle hook or explicit upload retries. Idle client: no retry daemon. A hook-started run ends 20 seconds after its last delivery and after 30 minutes at most.
+
+Upload order: messages, tool output and compaction markers first, newest conversation first; then raw copies; then files. Order inside one conversation never changes, because extraction reads it by arrival. Every fourth turn takes the oldest row, so old chats and raw copies keep moving. A record that fails alone is set aside, retried in the same run and never stops the others. Up to 50 episodes go to `/episodes/batch` in one request; a service without that endpoint gets one record per request.
+
+Every upload reads all registered journals with unread content, not only the one that started it, and looks again every five seconds. Codex compresses finished journals to `.jsonl.zst`; content unread at that moment needs an explicit `import-history` of a decompressed copy.
+
+`memento status` shows `late_messages`, `late_minutes` and `unread_journals`. Automatic recall adds one line while any connector on this machine holds messages for more than two minutes. It cannot see other machines.
+
+A Codex child journal belongs to its own thread ID. Journals an older client partly read under the parent are read again once: messages dropped because the parent already used their number are queued under the child, everything else is not sent twice. Bounded automatic recall warns, continues without fresh context (same-query cache usable five minutes, with warning); explicit saves fail closed, not queued as mutations.
 
 New connector databases use incremental SQLite vacuum. The background uploader returns freed pages in batches of up to 16 MiB when enough free space has accumulated. For an older connector, run `memento compact-spool --agent HARNESS` once after updating it, while that harness is idle. Reuse `--config PATH` for a custom installation. The rebuild requires free disk space and can hold a SQLite write lock. A busy connector reports `spool_busy`; retry when idle. Pending uploads, conflicts, and deduplication records are preserved.

@@ -128,6 +128,7 @@ def test_offline_restart_and_upload_retry_preserve_original_offer(spool, monkeyp
         attempts.append((endpoint, bridge.encode(body)))
         raise OSError('synthetic outage')
     monkeypatch.setattr(bridge, 'http', offline)
+    monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
     result = bridge.upload(path, config)
     assert result['pending'] == 1 and result['conflicts'] == 0
     reopened = bridge.Spool(path, config)
@@ -140,4 +141,4 @@ def test_offline_restart_and_upload_retry_preserve_original_offer(spool, monkeyp
         return {'id': 'acknowledged'}
     monkeypatch.setattr(bridge, 'http', online)
     assert bridge.upload(path, config) == {'pending': 0, 'conflicts': 0}
-    assert attempts == [('/episodes', original), ('/episodes', original)]
+    assert len(attempts) > 1 and set(attempts) == {('/episodes', original)}
