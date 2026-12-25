@@ -546,6 +546,8 @@ fn an_original_statement_wins_over_what_repeats_it_later_in_its_chat() {
     for vectors in [false, true] {
         let f = Fixture::new();
         let near = |cosine: f32| vectors.then_some(cosine);
+        let thinking = format!("[{{\"type\":\"thinking\",\"thinking\":\"They will say: {said}\"}}]");
+        chat(&f, "thinking", "assistant", &thinking, true, near(0.96), -9);
         let original = chat(&f, "original", "user", said, true, near(0.90), -1);
         for i in 0..150 {
             chat(&f, &format!("call{i}"), "assistant", &tool, false, None, 0);

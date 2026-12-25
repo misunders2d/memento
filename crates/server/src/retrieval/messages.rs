@@ -4,7 +4,7 @@
 //! the question. The word index is written by the capture transaction, so a message is found
 //! by its words as soon as it is stored, whatever waits in the vector index.
 use super::*;
-use crate::indexing::SUMMARY;
+use crate::indexing::ASIDE;
 
 /// The longest wait for the nearest messages; they are searched for beside the work on memories.
 pub(super) const GLANCE: Duration = Duration::from_secs(3);
@@ -113,13 +113,13 @@ impl Retrieval {
             let found: Option<(String, i64, bool)> = db
                 .query_row(
                     &format!(
-                        "SELECT e.id,e.seq,{SUMMARY} FROM episode_chunks x JOIN episodes e ON e.id=x.episode_id WHERE x.id=?"
+                        "SELECT e.id,e.seq,{ASIDE} FROM episode_chunks x JOIN episodes e ON e.id=x.episode_id WHERE x.id=?"
                     ),
                     [&hit.target],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((episode, seq, summary)) = found else { continue };
+            let Some((episode, seq, aside)) = found else { continue };
             let Some(historical) = Self::raw_fallback_state(tx, &episode)? else { continue };
             let Some(mut row) = hydrate(tx, &hit, historical)? else { continue };
             if just_asked(tx, &request.query, &row)? {
@@ -134,16 +134,16 @@ impl Retrieval {
             } else {
                 records::merge(&mut row, json!({"score":hit.cosine,"cosine":hit.cosine,"match":"semantic"}));
             }
-            nearest.push((summary, seq, f64::from(hit.cosine), row));
+            nearest.push((aside, seq, f64::from(hit.cosine), row));
         }
-        // One message for each chat: no summary if anything else was found, and the first of
+        // One message for each chat: none of `ASIDE` if anything else was found, and the first of
         // those about equally near.
         let mut chats: Vec<(bool, i64, f64, Value)> = Vec::new();
-        for (summary, seq, cosine, row) in nearest {
+        for (aside, seq, cosine, row) in nearest {
             match chats.iter_mut().find(|best| chat(&best.3) == chat(&row)) {
-                None => chats.push((summary, seq, cosine, row)),
-                Some(best) if best.0 && !summary => *best = (summary, seq, cosine, row),
-                Some(best) if best.0 == summary && seq < best.1 && cosine >= best.2 - REPEAT => (best.1, best.3) = (seq, row),
+                None => chats.push((aside, seq, cosine, row)),
+                Some(best) if best.0 && !aside => *best = (aside, seq, cosine, row),
+                Some(best) if best.0 == aside && seq < best.1 && cosine >= best.2 - REPEAT => (best.1, best.3) = (seq, row),
                 Some(_) => {}
             }
         }
@@ -168,7 +168,7 @@ impl Retrieval {
         Ok((rows, lead))
     }
     /// Chats with a message holding every word in one place, newest first, and of each chat the
-    /// message that said it first: a long chat repeats it in replies and summaries. Tool calls
+    /// message that said it first: a long chat repeats it in replies, thinking and summaries. Tool calls
     /// are no messages.
     fn messages_with_words(
         inputs: &PassInputs<'_, '_, '_>,
@@ -179,49 +179,71 @@ impl Retrieval {
     ) -> Result<()> {
         let db = inputs.db;
         let asked: HashSet<&str> = query.iter().map(String::as_str).collect();
+        let width = query.len() * 2 + SLACK;
+        // The index checks that the words stand together. Reading the text of every message
+        // that has a sentence's common words somewhere took longer than the search may.
         let words = asked.iter().map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" ");
+        let words = format!("NEAR({words}, {width})");
         let holding = format!(
             "FROM episodes_fts CROSS JOIN episodes e ON e.seq=episodes_fts.rowid WHERE episodes_fts MATCH ?1 \
              AND e.kind IN('user','assistant') AND {RAW_FALLBACK}"
         );
-        // Where the words stand in a message. The question itself, captured a moment ago, is
-        // not its answer.
-        let mut text = db.prepare_cached("SELECT text,julianday('now')-julianday(captured_at)<0.01 FROM episodes WHERE seq=?")?;
-        let mut at = |seq: i64| -> Result<Option<usize>> {
-            let (text, recent): (String, bool) = text.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // Where the words stand in a message, and whether nobody said it. The question itself,
+        // captured a moment ago, is not its answer.
+        let mut text = db.prepare_cached(&format!(
+            "SELECT e.text,julianday('now')-julianday(e.captured_at)<0.01,{ASIDE} FROM episodes e WHERE e.seq=?"
+        ))?;
+        let mut at = |seq: i64| -> Result<Option<(usize, bool)>> {
+            let (text, recent, aside): (String, bool, bool) =
+                text.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             if recent && positions(&text).into_iter().map(|(_, word)| word).eq(query.iter().cloned()) {
                 return Ok(None);
             }
-            Ok(place(&text, &asked, query.len() * 2 + SLACK))
+            Ok(place(&text, &asked, width).map(|at| (at, aside)))
         };
         let mut newest = db.prepare_cached(&format!(
             "SELECT e.seq,e.id,e.source,e.conversation_id {holding} ORDER BY episodes_fts.rowid DESC LIMIT {READ}"
         ))?;
         let mut rows = newest.query([&words])?;
         let mut chats = Vec::<(String, String, i64)>::new();
-        while let Some(row) = rows.next()? {
-            if found.len() >= limit || Instant::now() >= until {
+        // Older rows of the chats found, with the place of the chat.
+        let mut older = Vec::<(usize, i64, String)>::new();
+        let (mut read, mut all) = (0, false);
+        while found.len() < limit && Instant::now() < until {
+            let Some(row) = rows.next()? else {
+                all = read < READ;
                 break;
-            }
-            let (source, conversation): (String, String) = (row.get(2)?, row.get(3)?);
-            if chats.iter().any(|chat| chat.0 == source && chat.1 == conversation) {
-                continue;
-            }
-            let seq = row.get(0)?;
-            if let Some(at) = at(seq)? {
-                found.push((row.get(1)?, at));
+            };
+            read += 1;
+            let (seq, id, source, conversation): (i64, String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            if let Some(chat) = chats.iter().position(|chat| chat.0 == source && chat.1 == conversation) {
+                older.push((chat, seq, id));
+            } else if let Some((at, _)) = at(seq)? {
+                found.push((id, at));
                 chats.push((source, conversation, seq));
             }
         }
+        if all {
+            let mut first = vec![false; found.len()];
+            for (chat, seq, id) in older.into_iter().rev() {
+                if !first[chat] && let Some((at, false)) = at(seq)? {
+                    (found[chat], first[chat]) = ((id, at), true);
+                }
+            }
+            return Ok(());
+        }
+        // Words so common that the search above stopped early are soon found from the start of
+        // a chat as well. Rare ones are not, but then it did not stop early.
         let mut first = db.prepare_cached(&format!(
-            "SELECT e.seq,e.id {holding} AND NOT {SUMMARY} AND e.source=?2 AND e.conversation_id=?3 AND episodes_fts.rowid<=?4 \
+            "SELECT e.seq,e.id {holding} AND e.source=?2 AND e.conversation_id=?3 AND episodes_fts.rowid<?4 \
              AND episodes_fts.rowid>=(SELECT min(seq) FROM episodes WHERE source=?2 AND conversation_id=?3) \
              ORDER BY episodes_fts.rowid"
         ))?;
         for ((source, conversation, seq), found) in chats.into_iter().zip(found) {
             let mut rows = first.query(params![words, source, conversation, seq])?;
             while let Some(row) = rows.next()? {
-                if let Some(at) = at(row.get(0)?)? {
+                if let Some((at, false)) = at(row.get(0)?)? {
                     *found = (row.get(1)?, at);
                     break;
                 }

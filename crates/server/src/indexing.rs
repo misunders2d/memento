@@ -49,7 +49,6 @@ macro_rules! summary {
         )
     };
 }
-pub const SUMMARY: &str = summary!("e");
 /// A message nobody said: thinking and other blocks an assistant turn is stored with as
 /// JSON (mostly their signatures), and summaries. They get vectors after everything else.
 macro_rules! aside {
@@ -58,6 +57,8 @@ macro_rules! aside {
             ".kind='user' AND ", summary!($alias), ")")
     };
 }
+/// See `aside`, for a row `e`.
+pub const ASIDE: &str = aside!("e");
 /// Newest message episode in `(?1, ?2]` that still needs chunks or a vector: a spoken one,
 /// or with `?3` one of the others. Episodes are scanned by seq; membership uses the message
 /// index, so only the text of messages is read.
