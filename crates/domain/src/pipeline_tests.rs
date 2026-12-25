@@ -4070,6 +4070,8 @@ fn failing_preparation_is_set_aside_uncharged_within_the_claim_pass() {
         .unwrap();
     let before = f.stored::<i64>(&format!("SELECT attempts FROM jobs WHERE id='{first}'"));
     f.capture("two", "other", "The relay cabinet uses brass hinges.", "user", "contract", json!({}), "2026-10-18T13:00:00Z");
+    // The turn of the longest waiting job, which is the failing one.
+    f.processing.queue.next_turn(3);
     let claimed = f.processing.claim(Claim {
         agent: "fixture".into(),
         timezone_name: "UTC".into(),
@@ -4108,19 +4110,20 @@ fn persistent_preparation_failures_are_bounded_per_claim_and_deferred_across_pas
     let mut bad = vec![];
     for n in 0..6 {
         let conversation = format!("bad{n}");
-        f.capture(&format!("bad-{n}"), &conversation, FACT, "user", "contract", json!({}), "2026-10-18T12:00:00Z");
+        f.capture(&format!("bad-{n}"), &conversation, FACT, "user", "contract", json!({}), "2026-10-18T14:00:00Z");
         let id = f.claim("contract", &conversation, Some(vec!["extract".into()]))["work"][0]["id"]
             .as_str()
             .unwrap()
             .to_string();
         bad.push(id);
     }
-    // Test-only corruption: these preparations now fail deterministically.
+    // Test-only corruption: these preparations now fail deterministically. Said after the
+    // healthy words, they are tried first.
     f.graph
         .store
         .write(|tx| {
             tx.sql().execute(
-                "UPDATE jobs SET payload=json_set(payload,'$.windows','corrupt'),state='pending',owner=NULL,\
+                "UPDATE jobs SET payload=json_set(payload,'$.windows[0].start','corrupt'),state='pending',owner=NULL,\
                     lease_until=NULL,attempts=0 WHERE kind='extract'",
                 [],
             )?;
@@ -4273,6 +4276,36 @@ fn deterministic_preparation_failure_is_held_and_never_blocks_healthy_work() {
         assert!(!f.processing.queue.set_aside(&job, "OSError", crate::processing::PREP_RETRY).unwrap());
         assert_eq!(state(&flaky), "pending:0:OSError", "transient failure held");
     }
+}
+
+// Chats arrive faster than one lane reads them: the words said last are read first, whatever
+// was added to the pile first, and the job that waited longest still gets every fourth turn.
+#[test]
+fn the_latest_words_are_read_first_and_the_longest_waiting_job_keeps_its_turn() {
+    let f = Fixture::new();
+    // Said on days 9, 1, 8, 2, 7, 3 and piled up in that order.
+    for (n, day) in [9, 1, 8, 2, 7, 3].iter().enumerate() {
+        let chat = format!("day{day}");
+        f.capture(&format!("said-{n}"), &chat, FACT, "user", "contract", json!({}), &format!("2026-10-0{day}T10:00:00Z"));
+        assert_eq!(f.claim("contract", &chat, Some(vec!["consolidate".into()]))["work"], json!([]));
+    }
+    assert_eq!(f.stored::<i64>("SELECT count(*) FROM jobs WHERE kind='extract' AND state='pending'"), 6);
+    f.graph
+        .store
+        .write(|tx| {
+            // Due in the order they were added; day 8 was tried once and refused.
+            tx.sql().execute("UPDATE jobs SET available_at=rowid,attempts=(json_extract(payload,'$.conversation_id')='day8')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let queue = &f.processing.queue;
+    let taken: Vec<String> = (0..6)
+        .map(|_| queue.claim(&["extract".into()], &[]).unwrap().unwrap().payload["conversation_id"].as_str().unwrap().into())
+        .collect();
+    // Turns 1 to 3 the latest, turn 4 the longest waiting, then the latest again; the tried
+    // one comes after all that were not.
+    assert_eq!(taken, ["day9", "day7", "day3", "day1", "day2", "day8"]);
+    assert!(queue.claim(&["extract".into()], &[]).unwrap().is_none());
 }
 
 // Recheck-B #5 (lane guard): reaching the failing-extraction cap must not stop the same
