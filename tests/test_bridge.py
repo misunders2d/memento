@@ -2438,3 +2438,12 @@ def test_an_upload_that_was_started_for_a_closed_harness_or_failed_starts_no_oth
     monkeypatch.setattr(bridge, 'UPLOAD_IDLE', 3)
     assert bridge.upload(config, own.config, background=True)['pending'] == 1
     own.close()
+
+
+def test_a_queue_kept_by_an_older_client_counts_as_left_behind(tmp_path):
+    spool = tmp_path / 'runner.bridge.sqlite3'
+    with contextlib.closing(sqlite3.connect(spool)) as db:
+        db.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY,state TEXT)")
+        db.execute("CREATE TABLE journals(path TEXT PRIMARY KEY,harness TEXT,conversation TEXT,offset INTEGER)")
+        db.commit()
+    assert bridge.left_behind(spool)

@@ -1000,6 +1000,10 @@ def left_behind(spool):
     db = sqlite3.connect(spool.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)
     try:
         return bool(db.execute("SELECT 1 FROM outbox WHERE state='pending' LIMIT 1").fetchone() or unread_journals(db))
+    except sqlite3.OperationalError as error:
+        if 'no such' in str(error):
+            return True  # Kept by an older client: only its own upload can tell.
+        raise
     finally:
         db.close()
 
