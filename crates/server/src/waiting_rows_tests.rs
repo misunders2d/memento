@@ -192,6 +192,10 @@ pub(super) fn admit_every_hit(
     } = *inputs;
     for hit in hits {
         check(deadline)?;
+        // Newer than this copy: automatic recall leaves out pictures from chats.
+        if hit.kind == "segment" && inputs.hydrated.hint(tx, &hit, request.automatic)?.is_none() {
+            continue;
+        }
         // Node and candidate keys are their targets. Media segments can map
         // to a different keyword target, so resolve those before testing it.
         if f64::from(hit.cosine) < MIN_FLOOR
