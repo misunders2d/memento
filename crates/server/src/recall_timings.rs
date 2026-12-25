@@ -49,6 +49,8 @@ keys!(
     PartialAnchors = "partial_anchors",
     // After the legacy offer: J3 lexical rows beyond main's window and whole-prompt names.
     Additive = "additive",
+    // Raw messages searched for an explicit question (`retrieval/messages.rs`).
+    Messages = "messages",
     Scorer = "scorer",
     ScorerLockWait = "scorer_lock_wait",
     // Name-SQL families (debate 2 item 2), nested: noted by `note` on the request thread.
@@ -131,6 +133,7 @@ keys!(
     // Passages not sent to the scorer: scored earlier in this request, or a repeat of
     // another passage in the same batch.
     ScorerMemoHits = "scorer_memo_hits",
+    Messages = "messages",
     // Rows the additive phase added: J3 lexical rows, whole-prompt name anchors.
     AdditiveRows = "additive_rows",
     AdditiveNames = "additive_names",

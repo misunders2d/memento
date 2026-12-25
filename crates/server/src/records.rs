@@ -332,6 +332,22 @@ pub fn matched_passage(
         }
     }
     let position = hits.into_iter().min().unwrap_or(0);
+    passage_around(tx, &episode, position, historical)
+}
+/// The stored passage of an episode that holds this character position.
+pub fn passage_at(tx: &ReadTxn<'_>, id: &str, position: usize, historical: bool) -> Result<Option<Value>> {
+    match tx.episode(id)? {
+        Some(episode) => passage_around(tx, &episode, position, historical),
+        None => Ok(None),
+    }
+}
+fn passage_around(
+    tx: &ReadTxn<'_>,
+    episode: &Value,
+    position: usize,
+    historical: bool,
+) -> Result<Option<Value>> {
+    let id = episode["id"].as_str().unwrap();
     let chunk = one(
         tx.sql(),
         "SELECT id,start,end FROM episode_chunks WHERE episode_id=? AND start<=? AND end>? ORDER BY \
@@ -341,7 +357,7 @@ pub fn matched_passage(
     if let Some(chunk) = chunk {
         return episode_passage(
             tx,
-            &episode,
+            episode,
             chunk["start"].as_u64().unwrap() as usize,
             Some(chunk["end"].as_u64().unwrap() as usize),
             chunk["id"].as_str(),
@@ -352,9 +368,9 @@ pub fn matched_passage(
     let start = position.saturating_sub(200);
     episode_passage(
         tx,
-        &episode,
+        episode,
         start,
-        Some(source.chars().count().min(start + 1000)),
+        Some(episode["text"].as_str().unwrap().chars().count().min(start + 1000)),
         None,
         historical,
         Some(position),

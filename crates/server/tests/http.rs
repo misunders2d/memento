@@ -84,6 +84,13 @@ async fn revision_header_covers_capture_and_unavailable_recall() {
             StatusCode::SERVICE_UNAVAILABLE,
             true,
         ),
+        (
+            "POST",
+            "/episodes/batch",
+            Body::from(json!({"episodes":[capture("Synthetic capture.")]}).to_string()),
+            StatusCode::OK,
+            true,
+        ),
         ("GET", "/health", Body::empty(), StatusCode::OK, false),
     ] {
         let request = Request::builder()
@@ -1326,5 +1333,43 @@ async fn explicit_reconcile_http_and_mcp_preserve_the_private_review_boundary() 
             history["versions"].as_array().unwrap().last().unwrap()["state"],
             "merged"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_capture_batch_answers_per_record_and_recall_says_what_is_still_on_its_way() {
+    let (_dir, state) = fixture();
+    let one = |event: &str, text: &str| {
+        let mut value = capture(text);
+        value["event_id"] = json!(event);
+        value
+    };
+    let send = |body: Value| {
+        let state = state.clone();
+        async move { request(&state, "POST", "/episodes/batch", Some(body)).await }
+    };
+    let (status, first) = send(json!({"episodes":[one("a", "alpha said"), one("b", "beta said")]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = first["results"][0]["id"].clone();
+    assert_eq!(first["results"][0]["created"], true);
+    let (status, again) = send(json!({"late":7,"episodes":[
+        one("a", "alpha said"), one("a", "another text"), {"source":42}, one("c", "gamma said")
+    ]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let results = again["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0], json!({"id":id,"created":false}));
+    assert_eq!((results[1]["status"].as_u64(), results[2]["status"].as_u64()), (Some(409), Some(422)));
+    assert_eq!(results[3]["created"], true);
+    // Literal recall works without the embedding runtime.
+    let recall = || rpc(&state, "tools/call", json!({"name":"recall","arguments":{"query":"gamma","source":"native:synthetic:pi"}}));
+    let (_, reply) = recall().await;
+    assert_eq!(reply["result"]["structuredContent"]["late_messages"], 7, "{reply}");
+    assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("7 messages older than two minutes"));
+    send(json!({"late":0,"episodes":[one("d", "delta said")]})).await;
+    let (_, reply) = recall().await;
+    assert!(reply["result"]["structuredContent"].get("late_messages").is_none(), "{reply}");
+    for bad in [json!({"episodes":[]}), json!({"episodes":vec![one("x", "x"); 101]}), json!([])] {
+        assert_eq!(send(bad).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

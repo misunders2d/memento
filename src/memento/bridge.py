@@ -313,6 +313,65 @@ def journal_mark(info):
     return encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]).decode()
 
 
+def journal_file(path, harness):
+    """Where a registered journal is now: Codex archives and compresses finished chats."""
+    if harness != 'codex' or os.path.exists(path):
+        return path
+    home, _, inside = path.rpartition('/sessions/')
+    archived = home + '/archived_sessions/' + os.path.basename(inside)
+    for candidate in (path + '.zst', archived, archived + '.zst') if home else (path + '.zst',):
+        if os.path.exists(candidate):
+            return candidate
+    return path
+
+
+class Unpacked:
+    """A compressed journal read forward like the plain file it was, at the same offsets."""
+
+    def __init__(self, path):
+        self.path = path
+        self.open()
+
+    def open(self):
+        self.at = 0
+        try:
+            self.process = subprocess.Popen(['zstd', '-dcq', '--', self.path], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=1 << 20)
+        except FileNotFoundError:
+            raise OSError('zstd is needed to read ' + self.path) from None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        self.process.stdout.close()
+        self.process.kill()
+        self.process.wait()
+
+    def tell(self):
+        return self.at
+
+    def seek(self, offset):
+        if offset < self.at:
+            self.close()
+            self.open()
+        while self.at < offset:
+            block = self.process.stdout.read(min(1 << 20, offset - self.at))
+            if not block:
+                raise OSError('compressed journal is shorter than what was read before')
+            self.at += len(block)
+
+    def readline(self):
+        line = self.process.stdout.readline()
+        self.at += len(line)
+        if not line.endswith(b'\n') and self.process.wait():
+            raise OSError('compressed journal is damaged')
+        return line
+
+
 def aware_time(value):
     if isinstance(value, (int, float)):
         try:
@@ -476,7 +535,7 @@ class Spool:
             row = self.db.execute('SELECT id,endpoint,body,content_type FROM outbox WHERE id=?', (identifier,)).fetchone()
             total += len(row[2]) + 1
             # One request carries only episodes and stays under the request limit.
-            if rows and (row[1] != rows[0][1] or row[1] != '/episodes' or total > MAX_BODY - 32):
+            if rows and (row[1] != rows[0][1] or row[1] != '/episodes' or total > MAX_BODY - 64):
                 break
             rows.append(row)
         return rows
@@ -484,13 +543,18 @@ class Spool:
     def unread(self):
         """(modified, path) of journals with content not read yet, the one in use first."""
         found = []
-        for path, fingerprint, progress, error in self.db.execute('SELECT path,fingerprint,progress,error FROM journals'):
+        for path, harness, fingerprint, progress, error in self.db.execute(
+                'SELECT path,harness,fingerprint,progress,error FROM journals'):
             try:
                 info = os.stat(path)
             except OSError:
-                if not error:
+                if error:
+                    continue
+                try:
+                    info = os.stat(journal_file(path, harness))
+                except OSError:
                     found.append((0, path))
-                continue
+                    continue
             if progress or fingerprint != journal_mark(info):
                 found.append((info.st_mtime, path))
         return sorted(found, reverse=True)
@@ -783,13 +847,16 @@ class Spool:
         harness, conversation, offset, prefix, fingerprint, progress, former = row
         added = 0
         try:
-            info = os.stat(path)
+            place = journal_file(path, harness)
+            moved, packed = place != path, place.endswith('.zst')
+            info = os.stat(place)
             current = journal_mark(info)
             if not force and not progress and current == fingerprint:
                 return 0
-            with open(path, 'rb') as stream:
-                info = os.fstat(stream.fileno())
-                current = journal_mark(info)
+            with Unpacked(place) if packed else open(place, 'rb') as stream:
+                if not packed:
+                    info = os.fstat(stream.fileno())
+                    current = journal_mark(info)
                 first = stream.readline()
                 actual_prefix = digest(first)
                 # Codex children share a session but restart their ordinal sequence.
@@ -810,7 +877,9 @@ class Spool:
                 baseline = json.loads(marker) if marker else None
                 replaced = bool(baseline and baseline[:2] != [info.st_dev, info.st_ino])
                 rewritten = bool(baseline and info.st_size == baseline[2] and current != marker)
-                if force or replaced or rewritten or prefix != actual_prefix or info.st_size < offset:
+                # The same chat under another name continues at its saved offset.
+                if (force or prefix != actual_prefix or not moved and (replaced or rewritten)
+                        or not packed and info.st_size < offset):
                     offset = 0
                 stream.seek(offset)
                 committed_offset = offset
@@ -880,9 +949,14 @@ class Spool:
                 'journal_errors': [{'path': path, 'error': error} for path, error in self.db.execute(
                     'SELECT path,error FROM journals WHERE error IS NOT NULL ORDER BY path')]}
 
+    def late(self, sending=()):
+        """How many messages wait longer than they should, and for how many minutes the first."""
+        return self.db.execute('''SELECT count(*),(julianday('now')-min(queued))*1440 FROM lanes
+            WHERE lane=0 AND queued<julianday('now')-? AND id NOT IN (''' + ','.join(str(row[0]) for row in sending) + ')',
+                               (LAG_SECONDS / 86400,)).fetchone()
+
     def lag(self):
-        waiting, oldest = self.db.execute('''SELECT count(*),(julianday('now')-min(queued))*1440 FROM lanes
-            WHERE lane=0 AND queued<julianday('now')-?''', (LAG_SECONDS / 86400,)).fetchone()
+        waiting, oldest = self.late()
         # Rows queued before this client recorded a time have no known age.
         return {'late_messages': waiting, 'late_minutes': int(oldest) if waiting and oldest < 10**7 else None,
                 'unread_journals': sum(0 < modified < time.time() - LAG_SECONDS for modified, _ in self.unread())}
@@ -979,6 +1053,8 @@ def upload(config_path, config, *, background=False, paths=()):
                 # An explicit upload retries terminally refused rows once (e.g. after a
                 # service update); a repeated refusal parks them again without blocking.
                 spool.db.execute("UPDATE outbox SET state='pending' WHERE state='rejected'")
+                # Likewise look once more for journals that could not be opened before.
+                spool.db.execute('UPDATE journals SET error=NULL WHERE error IS NOT NULL')
                 spool.commit()
             spool.classify()
             # The journal that started this run first, then every registered one: a chat whose
@@ -1023,7 +1099,7 @@ def upload(config_path, config, *, background=False, paths=()):
                         # transfer instead of consuming the whole hook budget.
                         timeout = min(timeout, remaining / 2 if content_type else remaining)
                     revisions = [] if check_revision and endpoint == '/episodes' else None
-                    body = (b'{"episodes":[' + b','.join(row[2] for row in rows) + b']}' if many
+                    body = (b'{"late":%d,"episodes":[' % spool.late(rows)[0] + b','.join(row[2] for row in rows) + b']}' if many
                             else raw if content_type else json.loads(raw))
                     answer = http(config, endpoint + '/batch' if many else endpoint, body, timeout=timeout,
                                   **({'content_type': content_type} if content_type else {}),

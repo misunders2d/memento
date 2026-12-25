@@ -1236,6 +1236,27 @@ impl Projection {
         pool: Pool,
         until: Instant,
     ) -> ArchiveSearch {
+        self.archive_thread(vector, limit, pool, until, false)
+    }
+    /// One quick look at the archive as it stands, for a caller that reads and checks every hit
+    /// itself: neither a catch-up nor a second step is waited for.
+    pub fn glance_archive(
+        self: &Arc<Self>,
+        vector: &[f32; 768],
+        limit: usize,
+        pool: Pool,
+        until: Instant,
+    ) -> ArchiveSearch {
+        self.archive_thread(vector, limit, pool, until, true)
+    }
+    fn archive_thread(
+        self: &Arc<Self>,
+        vector: &[f32; 768],
+        limit: usize,
+        pool: Pool,
+        until: Instant,
+        glance: bool,
+    ) -> ArchiveSearch {
         let (found, steps) = mpsc::channel();
         let (projection, vector) = (self.clone(), *vector);
         // Without a thread `found` is dropped with the closure: nothing found.
@@ -1243,7 +1264,7 @@ impl Projection {
             .name("memento-archive-search".into())
             .spawn(move || {
                 let searched = (projection.archive_turn(until))
-                    .and_then(|_turn| projection.archive_steps(&vector, limit, pool, until, &found));
+                    .and_then(|_turn| projection.archive_steps(&vector, limit, pool, until, glance, &found));
                 if let Err(error) = searched {
                     let _ = found.send(Err(error));
                 }
@@ -1269,13 +1290,18 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        glance: bool,
         found: &mpsc::Sender<Result<(Vec<SearchHit>, bool)>>,
     ) -> Result<()> {
         // Nothing found yet. Refused when the caller has gone while this search waited its turn.
         if found.send(Ok((Vec::new(), false))).is_err() {
             return Ok(());
         }
-        let state = self.current_archive(until)?;
+        let state = if glance {
+            self.cold.read_until(until, true)?
+        } else {
+            self.current_archive(until)?
+        };
         let view = SearchView {
             hot: None,
             cold: state.shard.as_deref(),
@@ -1289,13 +1315,13 @@ impl Projection {
             if at + took >= until {
                 break;
             }
-            let last = effort == full;
-            let limit = if last { limit } else { limit.min(effort) };
+            let last = glance || effort == full;
+            let limit = if effort == full { limit } else { limit.min(effort) };
             let hits = view.search_effort(Tier::Cold, vector, limit, effort, "episode", pool, None, None, None);
             took = at.elapsed();
             match hits {
                 Ok(hits) => {
-                    if found.send(Ok((hits, last))).is_err() {
+                    if found.send(Ok((hits, last))).is_err() || last {
                         break;
                     }
                 }

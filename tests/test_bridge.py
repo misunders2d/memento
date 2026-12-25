@@ -2219,3 +2219,65 @@ def test_only_one_background_upload_waits_for_a_running_one(tmp_path):
         started = time.monotonic()
         assert bridge.upload(path, config, background=True) is None
         assert time.monotonic() - started < 1 and waiter.is_alive()
+
+
+@pytest.mark.parametrize('place', ['archived', 'compressed', 'archived and compressed'])
+def test_a_codex_chat_moved_before_its_ending_was_read_is_finished(tmp_path, place):
+    import shutil
+    import subprocess
+
+    if place != 'archived' and not shutil.which('zstd'):
+        pytest.skip('zstd is not installed')
+
+    def line(ordinal, text):
+        return json.dumps({'type': 'response_item', 'ordinal': ordinal, 'payload': {
+            'type': 'message', 'role': 'user', 'content': text}}) + '\n'
+
+    spool = spool_at(tmp_path, preset='codex')
+    journal = tmp_path / 'sessions/2026/12/25/rollout-chat.jsonl'
+    journal.parent.mkdir(parents=True)
+    (tmp_path / 'archived_sessions').mkdir()
+    journal.write_text(json.dumps({'type': 'session_meta', 'ordinal': 1, 'payload': {'id': 'chat'}}) + '\n'
+                       + line(2, 'read in time'))
+    spool.journal(journal, 'codex', 'chat')
+    before = pending(spool)
+    with journal.open('a') as stream:
+        stream.write(line(3, 'written just before the move') + line(4, 'the last words'))
+    target = tmp_path / 'archived_sessions' / journal.name if 'archived' in place else journal
+    if target != journal:
+        journal.rename(target)
+    if 'compressed' in place:
+        subprocess.run(['zstd', '-q', '--rm', str(target)], check=True)
+    assert not journal.exists()
+    # An older client had already given this chat up.
+    spool.db.execute("UPDATE journals SET error='missing'")
+    spool.commit()
+    assert spool.unread() == []
+    spool.db.execute('UPDATE journals SET error=NULL')
+    for _ in range(9):
+        spool.reconcile_all(limit=1)
+    texts = [b['text'] for b in pending(spool)[len(before):] if b['kind'] == 'user']
+    assert texts == ['written just before the move', 'the last words']
+    assert spool.unread() == [] and spool.status()['journal_errors'] == []
+    spool.close()
+
+
+def test_a_damaged_compressed_chat_is_reported_and_not_counted_as_read(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which('zstd'):
+        pytest.skip('zstd is not installed')
+    spool = spool_at(tmp_path, preset='codex')
+    journal = tmp_path / 'sessions/rollout-chat.jsonl'
+    journal.parent.mkdir()
+    journal.write_text(''.join(json.dumps({'type': 'response_item', 'ordinal': ordinal, 'payload': {
+        'type': 'message', 'role': 'user', 'content': os.urandom(5000).hex()}}) + '\n' for ordinal in range(100)))
+    spool.journal(journal, 'codex', 'chat', defer=True)
+    subprocess.run(['zstd', '-q', '--rm', str(journal)], check=True)
+    packed = journal.with_name(journal.name + '.zst')
+    packed.write_bytes(packed.read_bytes()[:-200000])
+    spool.reconcile_all()
+    assert [row['error'] for row in spool.status()['journal_errors']] == ['unreadable']
+    assert spool.db.execute('SELECT fingerprint FROM journals').fetchone() == ('',)
+    spool.close()

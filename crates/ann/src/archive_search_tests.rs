@@ -82,7 +82,7 @@ fn an_archive_search_looks_quickly_first_and_every_look_improves_on_the_last() {
     let (_dir, _store, index) = archive(120);
     let (found, steps) = mpsc::channel();
     let until = Instant::now() + 10 * SECOND;
-    index.archive_steps(&axis(1.), 100, Pool::Ordinary, until, &found).unwrap();
+    index.archive_steps(&axis(1.), 100, Pool::Ordinary, until, false, &found).unwrap();
     drop(found);
     let steps: Vec<_> = steps.iter().map(|step| step.unwrap()).collect();
     let sizes: Vec<_> = steps.iter().map(|(hits, last)| (hits.len(), *last)).collect();
@@ -119,11 +119,11 @@ fn an_archive_search_stops_at_its_limit_and_when_its_caller_has_gone() {
     let building = index.cold.state.write().unwrap();
     let (found, caller) = mpsc::channel();
     drop(caller);
-    index.archive_steps(&query, 2, Pool::Ordinary, started + 60 * SECOND, &found).unwrap();
+    index.archive_steps(&query, 2, Pool::Ordinary, started + 60 * SECOND, false, &found).unwrap();
     drop(building);
     // No time for even one look.
     let (found, steps) = mpsc::channel();
-    let late = index.archive_steps(&query, 2, Pool::Ordinary, Instant::now(), &found);
+    let late = index.archive_steps(&query, 2, Pool::Ordinary, Instant::now(), false, &found);
     drop(found);
     assert!(deadline(&late), "{late:?}");
     assert!(steps.iter().all(|step| step.unwrap().0.is_empty()));

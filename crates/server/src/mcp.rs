@@ -383,6 +383,13 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                      full, so something may be missing.",
                 );
             }
+            if let Some(count) = state.late_messages.count() {
+                value["late_messages"] = json!(count);
+                text.push_str(&format!(
+                    "\nDelivery is behind: {count} messages older than two minutes are still on \
+                     their way here and cannot be found yet."
+                ));
+            }
             return Ok((value, text));
         }
         "remember" => {

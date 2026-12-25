@@ -214,6 +214,23 @@ pub struct AppState {
     explicit_recall: Arc<tokio::sync::Semaphore>,
     recall_repairs: Arc<std::sync::Mutex<std::collections::HashSet<Vec<String>>>>,
     processing_watch: Arc<processing_watch::Watch>,
+    late_messages: Arc<LateMessages>,
+}
+/// Messages a client said it still holds longer than it should, by source, while it uploads.
+#[derive(Default)]
+struct LateMessages(std::sync::Mutex<std::collections::HashMap<String, (u64, Instant)>>);
+impl LateMessages {
+    fn told(&self, source: &str, count: u64) {
+        if let Ok(mut held) = self.0.lock() {
+            held.insert(source.to_owned(), (count, Instant::now()));
+        }
+    }
+    /// What is known to be missing now; a client that stopped telling is not guessed about.
+    fn count(&self) -> Option<u64> {
+        let mut held = self.0.lock().ok()?;
+        held.retain(|_, (count, at)| *count > 0 && at.elapsed() < std::time::Duration::from_secs(120));
+        Some(held.values().map(|(count, _)| count).sum()).filter(|count| *count > 0)
+    }
 }
 impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
@@ -235,6 +252,7 @@ impl AppState {
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             processing_watch,
+            late_messages: Arc::default(),
         })
     }
     /// Tells the stall watch which kind of work was finished. The commit already succeeded,
@@ -506,9 +524,9 @@ impl From<Error> for ApiError {
         Self(value)
     }
 }
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = match &self.0 {
+impl ApiError {
+    fn status(&self) -> StatusCode {
+        match &self.0 {
             Error::Validation("Request body exceeds the endpoint size limit") => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
@@ -516,8 +534,12 @@ impl IntoResponse for ApiError {
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             _ => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        (status, Json(json!({"detail":self.0.to_string()}))).into_response()
+        }
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status(), Json(json!({"detail":self.0.to_string()}))).into_response()
     }
 }
 pub(crate) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
@@ -609,7 +631,8 @@ async fn admission(State(state): State<AppState>, request: Request, next: Next) 
         return deny(StatusCode::FORBIDDEN);
     }
     let recall = request.method() == Method::GET && request.uri().path() == "/recall";
-    let capture = request.method() == Method::POST && request.uri().path() == "/episodes";
+    let capture = request.method() == Method::POST
+        && matches!(request.uri().path(), "/episodes" | "/episodes/batch");
     let mut response = next.run(request).await;
     if recall || (capture && response.status().is_success()) {
         response.headers_mut().insert(
@@ -642,6 +665,7 @@ pub fn router(state: AppState) -> Router {
         .route("/drive/connect/begin", post(drive_api::begin))
         .route("/drive/connect/finish", post(drive_api::finish))
         .route("/episodes", post(capture))
+        .route("/episodes/batch", post(capture_batch))
         .route("/episodes/search", get(search))
         .route("/episodes/{id}", get(episode))
         .route("/remember", post(remember))
@@ -765,6 +789,47 @@ async fn capture(
         Json(json!({"id":result.id})),
     )
         .into_response())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureBatch {
+    episodes: Vec<Value>,
+    /// Messages the client keeps longer than two minutes, without these.
+    #[serde(default)]
+    late: Option<u64>,
+}
+/// Most records one request may store: one writer turn must stay short for everyone else.
+const BATCH_RECORDS: usize = 100;
+/// One answer per record, in order; a refused record never stops the others.
+async fn capture_batch(
+    State(state): State<AppState>,
+    request: Request,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let CaptureBatch { episodes, late } = json_body(request).await?;
+    if episodes.is_empty() || episodes.len() > BATCH_RECORDS {
+        return Err(ApiError(Error::Validation("Send between 1 and 100 episodes")));
+    }
+    let results = blocking(move || {
+        let inputs: Vec<Result<EpisodeInput>> = episodes.into_iter().map(parse).collect();
+        let valid = inputs.iter().filter_map(|input| input.as_ref().ok().cloned()).collect();
+        let source = inputs.iter().flatten().next().map(|input: &EpisodeInput| input.source.clone());
+        let mut stored = state.store.capture_batch(valid)?.into_iter();
+        if let (Some(late), Some(source)) = (late, source) {
+            state.late_messages.told(&source, late);
+        }
+        Ok(inputs
+            .into_iter()
+            .map(|input| match input.and_then(|_| stored.next().expect("one result per record")) {
+                Ok(result) => json!({"id":result.id,"created":result.created}),
+                Err(error) => {
+                    let error = ApiError(error);
+                    json!({"status":error.status().as_u16(),"detail":error.0.to_string()})
+                }
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    Ok(Json(json!({"results":results})))
 }
 #[derive(Deserialize)]
 struct SearchRequest {
@@ -977,6 +1042,7 @@ async fn recall(
     let revision = state.assets.revision.clone();
     let started = Instant::now();
     let stalled = state.processing_watch.stalled_hours(started);
+    let late = state.late_messages.count();
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
     let admission = (!query.automatic).then(|| state.explicit_recall.clone());
     let memories = recall_blocking(admission, deadline, move || {
@@ -1028,6 +1094,10 @@ async fn recall(
     // Additive: processing stopped finishing work; clients tell the owner.
     if let Some(hours) = stalled {
         body["processing_stalled_hours"] = json!(hours);
+    }
+    // Additive: recent messages are still on their way here, so one may be missing above.
+    if let Some(count) = late {
+        body["late_messages"] = json!(count);
     }
     // Additive: a knowingly partial result says so; clients must not present it as complete.
     if let Some((status, class)) = partial {
