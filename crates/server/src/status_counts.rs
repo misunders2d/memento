@@ -24,10 +24,13 @@ const QUICK: f64 = 1.;
 /// A slower part is counted again once it is this many times older than it took, so it
 /// reads the store at most 1 % of the time however often status is asked.
 const REST: f64 = 100.;
+/// The same for new messages waiting: their number must be recent to be of use, and only
+/// the first count after a start is slow (24 s measured, below 1 s once the pages are read).
+const REST_MESSAGES: f64 = 10.;
 /// Sources remembered at once; the source is free text from the caller.
 const SOURCES: usize = 64;
 /// Rename when a part changes its meaning, so that no older count is shown for it.
-const FILE: &str = "status-counts-v1.json";
+const FILE: &str = "status-counts-v2.json";
 const INDEX: [(&str, Part); 1] =
     [("indexing", |db, _, _| crate::indexing::status(db, None, false, false, false))];
 const MESSAGES: [(&str, Part); 1] = [("messages", |db, _, _| crate::indexing::waiting_messages(db))];
@@ -48,6 +51,9 @@ impl Of {
             _ => &STORED,
         }
     }
+    fn rest(&self) -> f64 {
+        if *self == Of::Messages { REST_MESSAGES } else { REST }
+    }
     fn source(&self) -> Option<&str> {
         match self {
             Of::Source(source) => Some(source),
@@ -63,8 +69,8 @@ struct Counted {
 }
 impl Counted {
     /// A clock that was set back must not keep a count forever: hence the distance.
-    fn due(&self, now: f64) -> bool {
-        self.took < QUICK || (now - self.at).abs() >= self.took * REST
+    fn due(&self, now: f64, rest: f64) -> bool {
+        self.took < QUICK || (now - self.at).abs() >= self.took * rest
     }
 }
 #[derive(Default)]
@@ -164,7 +170,7 @@ impl StatusCounts {
             .parts()
             .iter()
             .map(|part| (entry.parts.get(part.0), *part))
-            .filter(|(last, _)| last.is_none_or(|last| last.due(now)))
+            .filter(|(last, _)| last.is_none_or(|last| last.due(now, of.rest())))
             .map(|(last, part)| (last.map(|last| last.took), part))
             .collect();
         if due.is_empty() {
@@ -350,6 +356,15 @@ mod tests {
             assert_eq!(counts.latest(&of)["captured"]["episodes"], episodes);
             capture(&store, &format!("after {episodes}"));
         }
+        // Waiting messages: a first slow count does not hide the recent number for long.
+        let of = Of::Messages;
+        counts.get(&store, &of, soon()).await.unwrap();
+        finished(&counts, &of).await;
+        set(&counts, &of, "messages", timestamp() - 241., 24.);
+        counts.get(&store, &of, soon()).await.unwrap();
+        finished(&counts, &of).await;
+        assert!(fresh(&counts.latest(&of)["messages"]));
+        let of = Of::Store;
         // What was slow is kept for the next start.
         let kept = StatusCounts::load(&store).latest(&of);
         assert_eq!(kept["captured"]["episodes"], 3);

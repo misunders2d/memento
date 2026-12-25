@@ -513,3 +513,72 @@ fn a_long_question_is_not_its_own_answer() {
         }
     }
 }
+
+/// One message of a long chat, with a passage vector this near to the question when `cosine` is given.
+fn chat(f: &Fixture, event: &str, kind: &str, text: &str, eligible: bool, cosine: Option<f32>, seq: i64) -> String {
+    let metadata = if eligible { json!({}) } else { json!({"evidence_eligible":false}) };
+    let id = f.store.capture(serde_json::from_value(json!({
+        "source":"native:synthetic:claude", "event_id":event, "conversation_id":"long chat",
+        "kind":kind, "text":text, "metadata":metadata
+    })).unwrap()).unwrap().id;
+    if let Some(cosine) = cosine {
+        let mut vector = [0.; 768];
+        vector[0] = cosine;
+        vector[1] = (1. - cosine * cosine).sqrt();
+        f.store.write(|tx| {
+            tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,0,?)", params![event, id, text.chars().count() as i64])?;
+            tx.put_vector(&VectorWrite { seq, target: event.into(), kind: VectorKind::Episode, version: 1, current: true,
+                tier: Tier::Cold, embedding: F32Blob::from_values(&vector)? })?;
+            Ok(())
+        }).unwrap();
+    }
+    id
+}
+
+#[test]
+fn an_original_statement_wins_over_what_repeats_it_later_in_its_chat() {
+    let said = "I keep an eye on Pi Roam, check whether the kiln updates matter for us";
+    let summary = format!("This session is being continued from a previous conversation that ran out of context. The user said: {said}");
+    let tool = format!("[{{\"type\":\"tool_use\",\"input\":{{\"command\":\"echo {said}\"}}}}]");
+    let reply = format!("You wrote \"{said}\", so I checked it");
+    // Found by its words alone, and then also when every message has its vector and the
+    // repeats are nearer to the question than the original.
+    for vectors in [false, true] {
+        let f = Fixture::new();
+        let near = |cosine: f32| vectors.then_some(cosine);
+        let thinking = format!("[{{\"type\":\"thinking\",\"thinking\":\"They will say: {said}\"}}]");
+        chat(&f, "thinking", "assistant", &thinking, true, near(0.96), -9);
+        let original = chat(&f, "original", "user", said, true, near(0.90), -1);
+        for i in 0..150 {
+            chat(&f, &format!("call{i}"), "assistant", &tool, false, None, 0);
+            chat(&f, &format!("output{i}"), "tool", said, false, None, 0);
+        }
+        chat(&f, "reply", "assistant", &reply, true, near(0.91), -2);
+        for i in 0..3 {
+            chat(&f, &format!("summary{i}"), "user", &summary, true, near(0.95), -3 - i);
+        }
+        searchable(&f);
+        for query in ["Pi Roam", "check whether the kiln updates matter for us", "do those updates of the oven concern our work"] {
+            let rows = ask(&f, query, "normal", 10);
+            let shown: Vec<_> = rows.iter().filter(|row| row["conversation_id"] == "long chat").collect();
+            if vectors || !query.starts_with("do those") {
+                assert_eq!(shown[0]["episode_id"], original, "vectors {vectors} {query}: {shown:?}");
+            }
+        }
+    }
+    // What was said and is near counts more than a summary that alone holds the words.
+    let f = Fixture::new();
+    let near = chat(&f, "near", "user", "Tell me if the oven firmware matters here", true, Some(0.93), 0);
+    chat(&f, "summary", "user", &summary, true, Some(0.95), -1);
+    searchable(&f);
+    for query in ["Pi Roam", "check whether the kiln updates matter for us"] {
+        let rows = ask(&f, query, "normal", 10);
+        let shown: Vec<_> = rows.iter().filter(|row| row["conversation_id"] == "long chat").collect();
+        assert_eq!(shown[0]["episode_id"], near, "{query}: {shown:?}");
+    }
+    // A summary is still better than nothing when it alone holds the words.
+    let f = Fixture::new();
+    let alone = chat(&f, "summary", "user", &summary, true, None, 0);
+    searchable(&f);
+    assert_eq!(ask(&f, "Pi Roam", "normal", 10)[0]["episode_id"], alone);
+}

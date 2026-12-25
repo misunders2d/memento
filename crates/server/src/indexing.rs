@@ -1,5 +1,5 @@
 //! Bounded background text indexing. Model and ANN hint work never hold the writer.
-use crate::{index_cleanup::Cleanup, records};
+use crate::{index_cleanup::Cleanup, records, state_file};
 use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE};
 use memento_core::{CharSpan, Error, F32Blob, Result, Store, Tier, VectorKind, VectorWrite, raw};
 use memento_domain::{self as domain, jobs::timestamp};
@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -39,19 +40,52 @@ macro_rules! message {
         )
     };
 }
-/// Newest message episode in `(?1, ?2]` that still needs chunks or a vector. Episodes
-/// are scanned by seq; membership uses the message index, so no body is read.
-const WALK: &str = concat!(
-    "SELECT e.id,e.seq,EXISTS(SELECT 1 FROM episode_chunks x WHERE x.episode_id=e.id) AS chunked \
-    FROM episodes e WHERE e.seq>?1 AND e.seq<=?2 AND EXISTS(SELECT 1 FROM episodes m INDEXED BY \
-    episodes_status_indexable_v2 WHERE m.id=e.id AND ",
+/// What the harness writes when a long chat is compacted: it repeats what was said.
+macro_rules! summary {
+    ($alias:literal) => {
+        concat!(
+            "coalesce(",
+            $alias,
+            ".text,'') LIKE 'This session is being continued from a previous conversation%'"
+        )
+    };
+}
+/// A message nobody said: thinking and other blocks an assistant turn is stored with as
+/// JSON (mostly their signatures), and summaries. They get vectors after everything else.
+macro_rules! aside {
+    ($alias:literal) => {
+        concat!("(", $alias, ".kind='assistant' AND ", $alias, ".text LIKE '[{\"type\":\"%' OR ", $alias,
+            ".kind='user' AND ", summary!($alias), ")")
+    };
+}
+/// See `aside`, for a row `e`.
+pub const ASIDE: &str = aside!("e");
+/// Messages in `(?1, ?2]` from the message index alone: 0.7 s for the 507,000 among 8.5
+/// million records, where a walk over the records themselves takes hours.
+const LISTED: &str = concat!(
+    "SELECT m.rowid,m.id FROM episodes m INDEXED BY episodes_status_indexable_v2 WHERE ",
     message!("m"),
-    ") AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND \
-    f.event_id=e.event_id) AND (NOT EXISTS(SELECT 1 FROM episode_chunks x WHERE \
-    x.episode_id=e.id) OR EXISTS(SELECT 1 FROM episode_chunks x WHERE x.episode_id=e.id AND NOT \
-    EXISTS(SELECT 1 FROM vector_items i JOIN vector_blobs b ON b.seq=i.seq WHERE i.target=x.id \
-    AND i.kind='episode' AND i.version=1) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE \
-    f.target=x.id AND f.version=1 AND f.resolved=0))) ORDER BY e.seq DESC LIMIT 1"
+    " AND m.rowid>?1 AND m.rowid<=?2"
+);
+/// The same for a few new records.
+const ARRIVED: &str = concat!(
+    "SELECT e.seq,e.id FROM episodes e WHERE e.seq>?1 AND e.seq<=?2 AND ",
+    message!("e")
+);
+/// So many new records are read one by one; more are cheaper to list from the index.
+const FEW: i64 = 20_000;
+/// The message `?1` if it still needs chunks or a vector. A finished one, as nearly all are,
+/// is known from the indexes; its record is not read.
+const WAITS: &str = concat!(
+    "SELECT ",
+    aside!("e"),
+    ",EXISTS(SELECT 1 FROM episode_chunks x WHERE x.episode_id=?1) FROM episodes e WHERE e.id=?1 AND \
+    (NOT EXISTS(SELECT 1 FROM episode_chunks x WHERE x.episode_id=?1) OR EXISTS(SELECT 1 FROM \
+    episode_chunks x WHERE x.episode_id=?1 AND NOT EXISTS(SELECT 1 FROM vector_items i JOIN vector_blobs b \
+    INDEXED BY vector_blobs_status_current_v1 ON b.seq=i.seq AND b.current=1 WHERE i.target=x.id AND \
+    i.kind='episode' AND i.version=1) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE f.target=x.id \
+    AND f.version=1 AND f.resolved=0))) AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE \
+    f.source=e.source AND f.event_id=e.event_id)"
 );
 const EPISODE: &str = concat!(
     "SELECT x.id,'episode' AS kind,1 AS version,NULL AS text,NULL AS \
@@ -251,8 +285,8 @@ pub struct Indexer {
     /// Ascending cursors for nodes and candidates, which are served before episodes.
     cursors: Mutex<[i64; 2]>,
     /// Newest-first walk over message episodes: chunking happens when the walk
-    /// reaches an episode, so new chunks never land behind the cursor.
-    episodes: Mutex<Frontier>,
+    /// reaches an episode, so new chunks never land behind it.
+    messages: Mutex<Walk>,
     /// Retirement cursors: episode vector seqs, then chunk rowids removing excluded chunks
     /// the vector pass left vectorless. Finished once per database, across restarts.
     cleanup: Mutex<Cleanup>,
@@ -283,12 +317,13 @@ impl Indexer {
         stop: Arc<AtomicBool>,
     ) -> Arc<Self> {
         let cleanup = Mutex::new(Cleanup::load(&store));
+        let messages = Mutex::new(Walk::load(&store));
         Arc::new(Self {
             store,
             projection,
             model,
             cursors: Mutex::new([0; 2]),
-            episodes: Mutex::new(Frontier::default()),
+            messages,
             cleanup,
             timings: Mutex::new(IndexTimings::new(Instant::now())),
             #[cfg(test)]
@@ -382,17 +417,21 @@ impl Indexer {
         Ok(())
     }
     /// Next raw chunk, newest message episode first.
-    fn episode_unit(&self, tally: &Tally) -> Result<Option<Value>> {
-        let mut frontier = self
-            .episodes
+    fn episode_unit(&self, tally: &Tally) -> Result<Pending> {
+        let mut walk = self
+            .messages
             .lock()
             .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
+        let until = Instant::now() + SLICE;
         loop {
             let mut at = Instant::now();
-            let next = self.store.read(|tx| next_episode(tx.sql(), &mut frontier));
+            let next = self.store.read(|tx| walk.next(tx.sql(), until));
+            walk.keep(&self.store);
             tally.lap(Stage::SelectWalk, &mut at);
-            let Some((id, seq, chunked)) = next? else {
-                return Ok(None);
+            let (seq, id, chunked) = match next? {
+                Next::Message(seq, id, chunked) => (seq, id, chunked),
+                Next::Unfinished => return Ok(Pending::Unfinished),
+                Next::Nothing => return Ok(Pending::Nothing),
             };
             if !chunked {
                 self.prepare(&id, tally)?;
@@ -405,14 +444,11 @@ impl Indexer {
                     i.version=a.version) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE f.target=a.id AND \
                     f.version=a.version AND f.resolved=0) ORDER BY a.start LIMIT 1"), [&id]));
             tally.lap(Stage::SelectChunk, &mut at);
-            let chunk = chunk?;
-            if chunk.is_some() {
-                return Ok(chunk);
+            if let Some(chunk) = chunk? {
+                return Ok(Pending::Unit(chunk));
             }
             // Forgotten meanwhile, or every chunk awaits its failure retry.
-            if let Some(range) = frontier.ranges.last_mut() {
-                range.1 = range.1.min(seq - 1);
-            }
+            walk.pass(seq);
         }
     }
     fn retire_excluded(&self) -> Result<bool> {
@@ -434,7 +470,7 @@ impl Indexer {
         cleanup.advanced(&self.store, next.is_none());
         Ok(scanned > 0)
     }
-    fn pending(&self, tally: &Tally) -> Result<Option<Value>> {
+    fn pending(&self, tally: &Tally) -> Result<Pending> {
         let mut cursors = self
             .cursors
             .lock()
@@ -468,7 +504,7 @@ impl Indexer {
         tally.lap(stage, &mut at);
         drop(cursors);
         match ordered? {
-            Some(row) => Ok(Some(row)),
+            Some(row) => Ok(Pending::Unit(row)),
             None => self.episode_unit(tally),
         }
     }
@@ -505,8 +541,11 @@ impl Indexer {
         tally.lap(Stage::Retire, &mut at);
         let retired = retired?;
         tally.count(Count::RetireBatches, usize::from(retired));
-        let Some(mut row) = self.pending(tally)? else {
-            return Ok(retired);
+        let mut row = match self.pending(tally)? {
+            Pending::Unit(row) => row,
+            // Not idle: the next call looks at candidates and new messages, then goes on.
+            Pending::Unfinished => return Ok(true),
+            Pending::Nothing => return Ok(retired),
         };
         let mut at = Instant::now();
         if row["kind"] == "episode" {
@@ -697,45 +736,157 @@ impl Indexer {
         commit_index(&self.store, row, vector, hints)
     }
 }
-/// Newest-first ranges over episode seq, `(exclusive low, inclusive cursor)`.
-/// Episodes captured above the newest range open a range that is served first;
-/// the older range resumes where it stopped.
-#[derive(Default)]
-struct Frontier {
-    top: Option<i64>,
-    ranges: Vec<(i64, i64)>,
+/// What to encode next.
+enum Pending {
+    Unit(Value),
+    /// Nothing found in this slice of the walk, which is not at its end.
+    Unfinished,
+    Nothing,
 }
-fn next_episode(db: &Connection, frontier: &mut Frontier) -> Result<Option<(String, i64, bool)>> {
-    let high: i64 = db.query_row("SELECT coalesce(max(seq),0) FROM episodes", [], |r| {
-        r.get(0)
-    })?;
-    let low = frontier.top.unwrap_or(i64::MIN);
-    if high > low {
-        frontier.ranges.push((low, high));
-        frontier.top = Some(high);
+enum Next {
+    Message(i64, String, bool),
+    Unfinished,
+    Nothing,
+}
+/// Messages are checked for so long before memories, candidates and new messages are looked at
+/// again. A check costs up to 5 ms on a cold store, the whole archive 40 minutes.
+#[cfg(not(test))]
+const SLICE: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const SLICE: Duration = Duration::ZERO;
+/// Rename when it changes which messages get vectors, so that all are checked once more.
+const WALK_FILE: &str = "index-messages-v1.json";
+/// Checked messages between saves; a restart checks at most so many again.
+const WALK_SAVE: usize = 5_000;
+/// The messages not known to have all their vectors, newest first: what was said before
+/// `aside` rows. New ones come before the archive, wherever the walk stands in it.
+#[derive(Default)]
+struct Walk {
+    /// Ascending; the last one is checked next.
+    unchecked: Vec<(i64, String)>,
+    /// `aside` rows that wait, served once nothing is unchecked.
+    aside: BTreeSet<i64>,
+    /// Records up to here were listed.
+    top: i64,
+    /// What is unchecked above this one came while the walk was under way.
+    under_way: i64,
+    /// Every message up to here is finished or in `aside`.
+    finished: i64,
+    /// From the previous run: messages above this one, up to `top`, were checked.
+    resumed: Option<i64>,
+    unsaved: usize,
+    /// Whether the file says that the whole archive was checked.
+    complete: bool,
+}
+impl Walk {
+    fn load(store: &Store) -> Self {
+        Self::saved(store).unwrap_or_default()
     }
-    while let Some(&(low, cursor)) = frontier.ranges.last() {
-        let found = db
-            .query_row(WALK, params![low, cursor], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })
-            .optional()?;
-        match found {
-            // Inclusive: sibling chunks of this episode are served next.
-            Some(found) => {
-                frontier.ranges.last_mut().unwrap().1 = found.1;
-                return Ok(Some(found));
+    fn saved(store: &Store) -> Option<Self> {
+        let saved = state_file::read(store, WALK_FILE)?;
+        let (top, finished) = (saved["top"].as_i64()?, saved["finished"].as_i64()?);
+        let resumed = saved["unchecked_to"].as_i64()?;
+        let aside = saved["aside"].as_array()?.iter().map(Value::as_i64).collect::<Option<_>>()?;
+        let high = store.read(|tx| highest(tx.sql())).ok()?;
+        // More was checked than there is: an older copy of the database.
+        (top <= high).then(|| Self {
+            aside,
+            top,
+            finished,
+            resumed: Some(resumed),
+            complete: finished > 0,
+            ..Self::default()
+        })
+    }
+    /// Lists records captured since the last call; the first call lists the archive.
+    fn list(&mut self, db: &Connection) -> Result<()> {
+        let high = highest(db)?;
+        let from = if self.resumed.is_some() { self.finished } else { self.top };
+        if high <= from {
+            self.resumed = None;
+            return Ok(());
+        }
+        let mut query = db.prepare(if high - from > FEW { LISTED } else { ARRIVED })?;
+        let mut found = query
+            .query_map([from, high], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if let Some(to) = self.resumed.take() {
+            found.retain(|(seq, _)| *seq <= to || *seq > self.top);
+            self.under_way = to;
+        } else if self.unchecked.is_empty() {
+            self.under_way = high;
+        }
+        found.sort_unstable();
+        self.unchecked.append(&mut found);
+        self.top = high;
+        Ok(())
+    }
+    /// The next message that waits. It is served again until all of it has vectors.
+    fn next(&mut self, db: &Connection, until: Instant) -> Result<Next> {
+        self.list(db)?;
+        let mut waits = db.prepare(WAITS)?;
+        let mut waits = |id: &str| {
+            waits.query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).optional()
+        };
+        while let Some((seq, id)) = self.unchecked.last() {
+            let seq = *seq;
+            match waits(id)? {
+                Some((false, chunked)) => return Ok(Next::Message(seq, id.clone(), chunked)),
+                Some((true, _)) => {
+                    self.aside.insert(seq);
+                }
+                None => {}
             }
-            None => {
-                frontier.ranges.pop();
+            self.pass(seq);
+            if Instant::now() >= until {
+                return Ok(Next::Unfinished);
             }
         }
+        while let Some(&seq) = self.aside.last() {
+            let id: Option<String> =
+                db.query_row("SELECT id FROM episodes WHERE seq=?", [seq], |r| r.get(0)).optional()?;
+            if let Some(id) = id && let Some((_, chunked)) = waits(&id)? {
+                return Ok(Next::Message(seq, id, chunked));
+            }
+            self.aside.remove(&seq);
+            if Instant::now() >= until {
+                return Ok(Next::Unfinished);
+            }
+        }
+        Ok(Next::Nothing)
     }
-    Ok(None)
+    /// This message needs no more work now.
+    fn pass(&mut self, seq: i64) {
+        if self.unchecked.last().is_some_and(|(last, _)| *last == seq) {
+            self.unchecked.pop();
+            self.unsaved += 1;
+        } else {
+            self.aside.remove(&seq);
+        }
+        if self.unchecked.is_empty() {
+            self.unchecked = Vec::new();
+            self.finished = self.top;
+        }
+    }
+    /// Saves the position now and then, and when the archive was checked for the first time.
+    fn keep(&mut self, store: &Store) {
+        let ended = self.unchecked.is_empty() && self.finished > 0 && !self.complete;
+        let between = self.unchecked.last().is_some_and(|(seq, _)| *seq > self.under_way);
+        // While a newer message is served, one number does not say how far the walk came.
+        if between || !ended && self.unsaved < WALK_SAVE {
+            return;
+        }
+        self.unsaved = 0;
+        self.complete |= ended;
+        let unchecked_to = self.unchecked.last().map_or(self.finished, |(seq, _)| *seq);
+        let position = json!({"top":self.top, "finished":self.finished, "unchecked_to":unchecked_to, "aside":self.aside});
+        if state_file::write(store, WALK_FILE, position).is_err() {
+            eprintln!("Position in the message index was not saved; a restart repeats it");
+        }
+    }
+}
+fn highest(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT coalesce(max(seq),0) FROM episodes", [], |r| r.get(0))?)
 }
 /// One bounded batch from `from`: remove pre-rule vectors of excluded raw chunks.
 /// The projection drops touched points whose rows are gone; chunk rows remain here.
@@ -1600,12 +1751,16 @@ const RECENT: i64 = 100_000;
 /// is hours old when it is read, so it did not show that new messages got no vectors.
 pub fn waiting_messages(db: &Connection) -> Result<Value> {
     let sql = concat!(
-        "SELECT count(*) AS waiting,CAST(round((julianday('now')-min(julianday(e.captured_at)))*86400) AS INTEGER) AS \
-        oldest_seconds,?1 AS among_newest_records FROM episodes e \
-        WHERE e.seq>(SELECT coalesce(max(seq),0) FROM episodes)-?1 AND EXISTS(SELECT 1 FROM episodes m \
-        INDEXED BY episodes_status_indexable_v2 WHERE m.id=e.id AND ",
-        message!("m"),
-        ") AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) \
+        "SELECT coalesce(sum(NOT ",
+        aside!("e"),
+        "),0) AS waiting,CAST(round((julianday('now')-min(CASE WHEN NOT ",
+        aside!("e"),
+        " THEN julianday(e.captured_at) END))*86400) AS INTEGER) AS oldest_seconds,coalesce(sum(",
+        aside!("e"),
+        "),0) AS waiting_blocks_and_summaries,?1 AS among_newest_records FROM episodes e \
+        WHERE e.seq>(SELECT coalesce(max(seq),0) FROM episodes)-?1 AND ",
+        message!("e"),
+        " AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) \
         AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN vector_items i ON i.target=x.id AND i.kind='episode' \
         AND i.version=1 JOIN vector_blobs b INDEXED BY vector_blobs_status_current_v1 ON b.seq=i.seq \
         AND b.current=1 WHERE x.episode_id=e.id) AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN \
@@ -1687,6 +1842,109 @@ mod status_tests {
             })
             .unwrap();
     }
+    /// The next message, with as many slices as it takes.
+    fn walked(store: &Store, walk: &mut Walk) -> Option<(i64, String, bool)> {
+        loop {
+            match store.read(|tx| walk.next(tx.sql(), Instant::now())).unwrap() {
+                Next::Message(seq, id, chunked) => return Some((seq, id, chunked)),
+                Next::Unfinished => {}
+                Next::Nothing => return None,
+            }
+        }
+    }
+    #[test]
+    fn a_finished_archive_is_checked_in_slices_that_let_new_messages_in_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let capture = |event: &str| {
+            store.capture(serde_json::from_value(json!({
+                "source":"synthetic", "event_id":event, "conversation_id":"walk", "kind":"user", "text":event, "metadata":{}
+            })).unwrap()).unwrap().id
+        };
+        // Stands in for a vector: nothing is left to do for this message.
+        let finish = |id: &str| {
+            store.write(|tx| {
+                tx.sql().execute("INSERT INTO episode_chunks VALUES(?1,?1,0,1)", [id])?;
+                tx.sql().execute("INSERT INTO index_failures VALUES(?,1,1,'Fixture',0,0)", [id])?;
+                Ok(())
+            }).unwrap();
+        };
+        let waits = capture("the oldest one waits");
+        for n in 0..200 {
+            finish(&capture(&format!("finished {n}")));
+        }
+        let mut walk = Walk::load(&store);
+        let slice = |walk: &mut Walk| {
+            let next = store.read(|tx| walk.next(tx.sql(), Instant::now())).unwrap();
+            walk.keep(&store);
+            next
+        };
+        for _ in 0..50 {
+            assert!(matches!(slice(&mut walk), Next::Unfinished));
+        }
+        let arrival = capture("new");
+        assert!(matches!(slice(&mut walk), Next::Message(_, id, false) if id == arrival));
+        assert_eq!(walk.unchecked.len(), 152);
+        // Not saved while the new one is under way: the archive would be checked again.
+        walk.unsaved = WALK_SAVE;
+        walk.keep(&store);
+        assert_eq!(walk.unsaved, WALK_SAVE);
+        finish(&arrival);
+        assert!(matches!(slice(&mut walk), Next::Unfinished));
+        assert_eq!(walk.unsaved, 0);
+        // Stopped here, the next run goes on from the saved position.
+        let mut walk = Walk::load(&store);
+        assert!(matches!(slice(&mut walk), Next::Unfinished));
+        assert_eq!(walk.unchecked.len(), 150);
+        assert_eq!(walked(&store, &mut walk).unwrap().1, waits);
+        finish(&waits);
+        assert!(walked(&store, &mut walk).is_none());
+        walk.keep(&store);
+        // Checked to its end: a restart looks at newer records only.
+        let mut walk = Walk::load(&store);
+        assert!(matches!(slice(&mut walk), Next::Nothing));
+        assert_eq!(walk.unsaved, 0);
+        let later = capture("after the restart");
+        assert!(matches!(slice(&mut walk), Next::Message(_, id, false) if id == later));
+        assert_eq!(walk.unchecked.len(), 1);
+    }
+    #[test]
+    fn what_was_said_gets_its_vector_before_thinking_blocks_and_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let capture = |event: &str, kind: &str, text: &str| {
+            store.capture(serde_json::from_value(json!({
+                "source":"native:synthetic:claude", "event_id":event, "conversation_id":"walk", "kind":kind,
+                "text":text, "metadata":{}
+            })).unwrap()).unwrap().id
+        };
+        let said = capture("said", "user", "The kiln stays closed on Friday");
+        let answer = capture("answer", "assistant", "Noted: closed on Friday");
+        let thinking = capture("thinking", "assistant", r#"[{"type":"thinking","thinking":"","signature":"EqoBCkgIBRABGAIiQA"}]"#);
+        let summary = capture("summary", "user", "This session is being continued from a previous conversation that ran out of context.");
+        let waiting = || store.read(|tx| waiting_messages(tx.sql())).unwrap();
+        assert_eq!((&waiting()["waiting"], &waiting()["waiting_blocks_and_summaries"]), (&json!(2), &json!(2)));
+        let mut walk = Walk::default();
+        let mut next = || {
+            let found = walked(&store, &mut walk)?.1;
+            // A row waiting for a retry is no longer served: stands in for its vector.
+            store.write(|tx| {
+                tx.sql().execute("INSERT INTO episode_chunks VALUES(?1,?1,0,1)", [&found])?;
+                tx.sql().execute("INSERT INTO index_failures VALUES(?,1,1,'Fixture',0,0)", [&found])?;
+                Ok(())
+            }).unwrap();
+            Some(found)
+        };
+        assert_eq!(next(), Some(answer));
+        assert_eq!(next(), Some(said));
+        assert_eq!(next(), Some(summary));
+        // Said meanwhile: before the thinking that is still left.
+        let arrival = capture("arrival", "user", "Open it on Monday");
+        assert_eq!(next(), Some(arrival));
+        assert_eq!(next(), Some(thinking));
+        assert_eq!(next(), None);
+        assert_eq!(waiting()["waiting"], 0);
+    }
     #[test]
     fn episode_walk_serves_newest_first_and_arrivals_before_the_backlog() {
         let dir = tempfile::tempdir().unwrap();
@@ -1745,12 +2003,9 @@ mod status_tests {
                 })
                 .unwrap()
         };
-        let mut frontier = Frontier::default();
+        let mut walk = Walk::default();
         let mut next = || {
-            store
-                .read(|tx| next_episode(tx.sql(), &mut frontier))
-                .unwrap()
-                .map(|(id, _, chunked)| (id, chunked))
+            walked(&store, &mut walk).map(|(_, id, chunked)| (id, chunked))
         };
         chunk(&old);
         chunk(&mid);
@@ -1779,22 +2034,14 @@ mod status_tests {
         assert_eq!(next(), Some((old.clone(), true)));
         embed(&old);
         assert_eq!(next(), None);
-        // Episodes are walked by seq with index-only membership, never a full sort.
+        // The archive is listed from the message index alone.
         store
             .read(|tx| {
-                let mut query = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {WALK}"))?;
+                let mut query = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {LISTED}"))?;
                 let plan = query
-                    .query_map(params![0, 100], |r| r.get::<_, String>(3))?
+                    .query_map([0, 100], |r| r.get::<_, String>(3))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                assert!(
-                    plan.iter()
-                        .any(|step| step.starts_with("SEARCH e USING INTEGER PRIMARY KEY")),
-                    "{plan:?}"
-                );
-                assert!(
-                    plan.iter().all(|step| !step.contains("TEMP B-TREE")),
-                    "{plan:?}"
-                );
+                assert!(plan[0].contains("USING INDEX episodes_status_indexable_v2"), "{plan:?}");
                 Ok(())
             })
             .unwrap();

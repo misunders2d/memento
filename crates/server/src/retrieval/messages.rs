@@ -4,13 +4,16 @@
 //! the question. The word index is written by the capture transaction, so a message is found
 //! by its words as soon as it is stored, whatever waits in the vector index.
 use super::*;
+use crate::indexing::ASIDE;
 
 /// The longest wait for the nearest messages; they are searched for beside the work on memories.
 pub(super) const GLANCE: Duration = Duration::from_secs(3);
 /// The longest search for messages holding every word.
 const WORDS: Duration = Duration::from_millis(1000);
-/// Newest messages holding every word that are read.
-const READ: usize = 100;
+/// Newest messages holding every word that are looked at.
+const READ: usize = 1000;
+/// Passages of one chat this close are about the same thing: the first one said it.
+const REPEAT: f64 = 0.02;
 /// Words around a message's best place that count as one place.
 const SLACK: usize = 8;
 /// A message less near than this is not about the question.
@@ -60,6 +63,9 @@ fn place(text: &str, asked: &HashSet<&str>, width: usize) -> Option<usize> {
     }
     None
 }
+fn chat(row: &Value) -> [&Value; 2] {
+    [&row["source"], &row["conversation_id"]]
+}
 /// Whether this message is the question itself, captured a moment ago: not its own answer.
 /// A row holds a short passage, so the stored text is compared.
 pub(super) fn just_asked(tx: &ReadTxn<'_>, query: &str, row: &Value) -> Result<bool> {
@@ -95,37 +101,66 @@ impl Retrieval {
             searched => searched?,
         }
         let mut exact = Vec::new();
-        for (id, at) in said {
+        let mut exact_aside = HashSet::new();
+        for (id, at, aside) in said {
             let Some(historical) = Self::raw_fallback_state(tx, &id)? else { continue };
             if let Some(mut row) = records::passage_at(tx, &id, at, historical)? {
                 records::merge(&mut row, json!({"score":TEXT_FLOOR+0.25,"cosine":null,"match":"keyword"}));
+                if aside {
+                    exact_aside.insert(id);
+                }
                 exact.push(row);
             }
         }
         let mut nearest = Vec::new();
         for hit in near.into_iter().filter(|hit| f64::from(hit.cosine) >= NEAR) {
-            let episode: Option<String> = db
-                .query_row("SELECT episode_id FROM episode_chunks WHERE id=?", [&hit.target], |r| r.get(0))
+            let found: Option<(String, i64, bool)> = db
+                .query_row(
+                    &format!(
+                        "SELECT e.id,e.seq,{ASIDE} FROM episode_chunks x JOIN episodes e ON e.id=x.episode_id WHERE x.id=?"
+                    ),
+                    [&hit.target],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()?;
-            let Some(episode) = episode else { continue };
-            // Found both ways: shown once, at the place that holds the words.
-            if let Some(row) = exact.iter_mut().find(|row| row["episode_id"] == episode) {
-                records::merge(row, json!({"score":hit.cosine+0.25,"cosine":hit.cosine,"match":"hybrid"}));
-                nearest.push(row.clone());
-                continue;
-            }
+            let Some((episode, seq, mut aside)) = found else { continue };
             let Some(historical) = Self::raw_fallback_state(tx, &episode)? else { continue };
             let Some(mut row) = hydrate(tx, &hit, historical)? else { continue };
             if just_asked(tx, &request.query, &row)? {
                 continue;
             }
-            records::merge(&mut row, json!({"score":hit.cosine,"cosine":hit.cosine,"match":"semantic"}));
-            nearest.push(row);
+            let is_aside = |whole: &Value| exact_aside.contains(whole["episode_id"].as_str().unwrap_or(""));
+            if !aside {
+                // Something said that is near counts more than a summary holding the words.
+                exact.retain(|whole| chat(whole) != chat(&row) || !is_aside(whole));
+            }
+            // The message of this chat that holds the words is shown at this place.
+            if let Some(whole) = exact.iter_mut().find(|whole| chat(whole) == chat(&row)) {
+                aside = is_aside(whole);
+                if whole["episode_id"] == row["episode_id"] {
+                    records::merge(whole, json!({"score":hit.cosine+0.25,"cosine":hit.cosine,"match":"hybrid"}));
+                }
+                row = whole.clone();
+            } else {
+                records::merge(&mut row, json!({"score":hit.cosine,"cosine":hit.cosine,"match":"semantic"}));
+            }
+            nearest.push((aside, seq, f64::from(hit.cosine), row));
+        }
+        // One message for each chat: none of `ASIDE` if anything else was found, and the first of
+        // those about equally near.
+        let mut chats: Vec<(bool, i64, f64, Value)> = Vec::new();
+        for (aside, seq, cosine, row) in nearest {
+            match chats.iter_mut().find(|best| chat(&best.3) == chat(&row)) {
+                None => chats.push((aside, seq, cosine, row)),
+                Some(best) if best.0 && !aside => *best = (aside, seq, cosine, row),
+                Some(best) if best.0 == aside && seq < best.1 && cosine >= best.2 - REPEAT => (best.1, best.3) = (seq, row),
+                Some(_) => {}
+            }
         }
         let lead = if query.len() <= NAME_WORDS { exact.len() } else { 0 };
         let mut turns = exact.split_off(lead).into_iter();
         let mut rows = exact;
-        for row in nearest {
+        for (.., row) in chats {
             rows.push(row);
             rows.extend(turns.next());
         }
@@ -135,44 +170,93 @@ impl Retrieval {
             let words = positions(row["text"].as_str().unwrap_or("")).into_iter().map(|(_, word)| word);
             let start = words.take(40).collect::<Vec<_>>().join(" ");
             !start.is_empty()
-                && conversations.insert((row["source"].to_string(), row["conversation_id"].to_string()))
+                && conversations.insert(chat(row).map(Value::to_string))
                 && texts.insert(start)
         });
         rows.truncate(limit);
         let lead = lead.min(rows.len());
         Ok((rows, lead))
     }
-    /// The newest messages holding every word in one place, one per conversation.
+    /// Chats with a message holding every word in one place, newest first, and of each chat the
+    /// message that said it first: a long chat repeats it in replies, thinking and summaries. Tool calls
+    /// are no messages.
     fn messages_with_words(
         inputs: &PassInputs<'_, '_, '_>,
         query: &[String],
         until: Instant,
         limit: usize,
-        found: &mut Vec<(String, usize)>,
+        found: &mut Vec<(String, usize, bool)>,
     ) -> Result<()> {
         let db = inputs.db;
         let asked: HashSet<&str> = query.iter().map(String::as_str).collect();
-        // The question itself, captured a moment ago, is not its answer.
-        let mut sql = db.prepare_cached(&format!(
-            "SELECT e.id,e.source,e.conversation_id,e.text,julianday('now')-julianday(e.captured_at)<0.01 \
-             FROM episodes_fts CROSS JOIN episodes e ON e.seq=episodes_fts.rowid \
-             WHERE episodes_fts MATCH ? AND e.kind IN('user','assistant') AND {RAW_FALLBACK} \
-             ORDER BY episodes_fts.rowid DESC LIMIT {READ}"
-        ))?;
+        let width = query.len() * 2 + SLACK;
+        // The index checks that the words stand together. Reading the text of every message
+        // that has a sentence's common words somewhere took longer than the search may.
         let words = asked.iter().map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" ");
-        let mut rows = sql.query([words])?;
-        let mut conversations = HashSet::new();
-        while let Some(row) = rows.next()? {
-            if found.len() >= limit || Instant::now() >= until {
+        let words = format!("NEAR({words}, {width})");
+        let holding = format!(
+            "FROM episodes_fts CROSS JOIN episodes e ON e.seq=episodes_fts.rowid WHERE episodes_fts MATCH ?1 \
+             AND e.kind IN('user','assistant') AND {RAW_FALLBACK}"
+        );
+        // Where the words stand in a message, and whether nobody said it. The question itself,
+        // captured a moment ago, is not its answer.
+        let mut text = db.prepare_cached(&format!(
+            "SELECT e.text,julianday('now')-julianday(e.captured_at)<0.01,{ASIDE} FROM episodes e WHERE e.seq=?"
+        ))?;
+        let mut at = |seq: i64| -> Result<Option<(usize, bool)>> {
+            let (text, recent, aside): (String, bool, bool) =
+                text.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            if recent && positions(&text).into_iter().map(|(_, word)| word).eq(query.iter().cloned()) {
+                return Ok(None);
+            }
+            Ok(place(&text, &asked, width).map(|at| (at, aside)))
+        };
+        let mut newest = db.prepare_cached(&format!(
+            "SELECT e.seq,e.id,e.source,e.conversation_id {holding} ORDER BY episodes_fts.rowid DESC LIMIT {READ}"
+        ))?;
+        let mut rows = newest.query([&words])?;
+        let mut chats = Vec::<(String, String, i64)>::new();
+        // Older rows of the chats found, with the place of the chat.
+        let mut older = Vec::<(usize, i64, String)>::new();
+        let (mut read, mut all) = (0, false);
+        while found.len() < limit && Instant::now() < until {
+            let Some(row) = rows.next()? else {
+                all = read < READ;
                 break;
+            };
+            read += 1;
+            let (seq, id, source, conversation): (i64, String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            if let Some(chat) = chats.iter().position(|chat| chat.0 == source && chat.1 == conversation) {
+                older.push((chat, seq, id));
+            } else if let Some((at, aside)) = at(seq)? {
+                found.push((id, at, aside));
+                chats.push((source, conversation, seq));
             }
-            let text: String = row.get(3)?;
-            if row.get(4)? && positions(&text).into_iter().map(|(_, word)| word).eq(query.iter().cloned()) {
-                continue;
+        }
+        if all {
+            let mut first = vec![false; found.len()];
+            for (chat, seq, id) in older.into_iter().rev() {
+                if !first[chat] && let Some((at, false)) = at(seq)? {
+                    (found[chat], first[chat]) = ((id, at, false), true);
+                }
             }
-            let Some(at) = place(&text, &asked, query.len() * 2 + SLACK) else { continue };
-            if conversations.insert((row.get::<_, String>(1)?, row.get::<_, String>(2)?)) {
-                found.push((row.get(0)?, at));
+            return Ok(());
+        }
+        // Words so common that the search above stopped early are soon found from the start of
+        // a chat as well. Rare ones are not, but then it did not stop early.
+        let mut first = db.prepare_cached(&format!(
+            "SELECT e.seq,e.id {holding} AND e.source=?2 AND e.conversation_id=?3 AND episodes_fts.rowid<?4 \
+             AND episodes_fts.rowid>=(SELECT min(seq) FROM episodes WHERE source=?2 AND conversation_id=?3) \
+             ORDER BY episodes_fts.rowid"
+        ))?;
+        for ((source, conversation, seq), found) in chats.into_iter().zip(found) {
+            let mut rows = first.query(params![words, source, conversation, seq])?;
+            while let Some(row) = rows.next()? {
+                if let Some((at, false)) = at(row.get(0)?)? {
+                    *found = (row.get(1)?, at, false);
+                    break;
+                }
             }
         }
         Ok(())
