@@ -45,6 +45,8 @@ UPLOAD_LINGER = 300  # It keeps looking this long after its last delivery: long 
 UPLOAD_LIFETIME = 1800  # Hard end of one background run, however much it delivers.
 UPLOAD_REREAD = 5  # Seconds between looks for new journal lines while uploading.
 UPLOAD_FAILURES = 5  # Consecutive failures that mean the service, not one record, is down.
+UPLOAD_PEERS = 120  # So often one running upload looks for messages other harnesses left behind.
+HARNESSES = ('claude', 'codex', 'pi', 'omp', 'agy')  # Each has a directory of its own name.
 LAG_SECONDS = 120  # A message waiting longer than this is reported as not uploaded yet.
 # Service refusals that a retry of the same bytes cannot fix (validation, size, media type).
 TERMINAL_HTTP = frozenset((400, 413, 415, 422))
@@ -542,23 +544,7 @@ class Spool:
         return rows
 
     def unread(self):
-        """(modified, path) of journals with content not read yet, the one in use first."""
-        found = []
-        for path, harness, fingerprint, progress, error in self.db.execute(
-                'SELECT path,harness,fingerprint,progress,error FROM journals'):
-            try:
-                info = os.stat(path)
-            except OSError:
-                if error:
-                    continue
-                try:
-                    info = os.stat(journal_file(path, harness))
-                except OSError:
-                    found.append((0, path))
-                    continue
-            if progress or fingerprint != journal_mark(info):
-                found.append((info.st_mtime, path))
-        return sorted(found, reverse=True)
+        return unread_journals(self.db)
 
     def attachment(self, value):
         """Replace opaque content with inspectable metadata, keeping raw input exact."""
@@ -969,13 +955,72 @@ class Spool:
         self.db.close()
 
 
-def kick(config_path, paths=()):
-    argv = [sys.executable, str(Path(__file__).resolve()), 'upload', '--background', '--config', str(config_path)]
+def unread_journals(db):
+    """(modified, path) of journals with content not read yet, the one in use first."""
+    found = []
+    for path, harness, fingerprint, progress, error in db.execute(
+            'SELECT path,harness,fingerprint,progress,error FROM journals'):
+        try:
+            info = os.stat(path)
+        except OSError:
+            if error:
+                continue
+            try:
+                info = os.stat(journal_file(path, harness))
+            except OSError:
+                found.append((0, path))
+                continue
+        if progress or fingerprint != journal_mark(info):
+            found.append((info.st_mtime, path))
+    return sorted(found, reverse=True)
+
+
+def kick(config_path, paths=(), *, bridge=None, env=None):
+    argv = [sys.executable, str(Path(bridge or __file__).resolve()), 'upload', '--background', '--config', str(config_path)]
     for path in dict.fromkeys(paths):
         argv += ['--journal', str(Path(path).resolve())]
     subprocess.Popen(argv,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     close_fds=True, start_new_session=True)
+                     close_fds=True, start_new_session=True, env=env)
+
+
+def peers(config_path):
+    """Configurations of the other harnesses `memento agent add` set up beside this one."""
+    own = Path(config_path).resolve()
+    root = own.parent.parent if own.parent.name in HARNESSES else own.parent
+    for directory in (root, *(root / harness for harness in HARNESSES)):
+        for spool in sorted(directory.glob('*.bridge.sqlite3')):
+            config = spool.with_name(spool.name.removesuffix('.bridge.sqlite3') + '.json')
+            if config != own and config.is_file() and (directory / 'bridge.py').is_file():
+                yield config, spool, directory / 'bridge.py'
+
+
+def left_behind(spool):
+    """Whether a harness has messages to send or to read, seen without changing its files."""
+    db = sqlite3.connect(spool.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)
+    try:
+        return bool(db.execute("SELECT 1 FROM outbox WHERE state='pending' LIMIT 1").fetchone() or unread_journals(db))
+    finally:
+        db.close()
+
+
+def sweep_peers(config_path):
+    """Start the upload of every harness that left messages behind. A hook of its own starts it
+    otherwise, and a closed harness has none: what its last upload missed, offline or cut off,
+    would wait until someone opens it again."""
+    for config, spool, bridge in peers(config_path):
+        with contextlib.suppress(OSError, sqlite3.Error, ValueError):
+            with open(os.open(config.with_suffix('.bridge.lock'), os.O_CREAT | os.O_RDWR, 0o600), 'w') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue  # Its upload runs.
+                info = os.fstat(lock.fileno())
+                # The lock's time is that of the last such start, whichever harness did it.
+                if info.st_uid != os.getuid() or 0 <= time.time() - info.st_mtime < UPLOAD_PEERS or not left_behind(spool):
+                    continue
+                os.utime(lock.fileno())
+            kick(config, bridge=bridge, env={**os.environ, 'MEMENTO_SWEPT': '1'})
 
 
 def reclaim_spool_pages(db, deadline):
@@ -1058,7 +1103,10 @@ def upload(config_path, config, *, background=False, paths=()):
         try:
             started = time.monotonic()
             deadline = started + UPLOAD_IDLE if background else None
-            linger = started + UPLOAD_LINGER
+            # Started for another harness that is closed: nothing new comes, and it starts no more.
+            swept = os.environ.get('MEMENTO_SWEPT') == '1'
+            linger = started + (0 if swept else UPLOAD_LINGER)
+            sweep_at = started
             skip, again = set(), 0  # Rows that failed alone wait here while the others are delivered.
             files = set()  # Failed files wait for the next run; their timeouts are long.
             failure, failures, retries = None, 0, 0
@@ -1103,6 +1151,9 @@ def upload(config_path, config, *, background=False, paths=()):
                     elif background and time.monotonic() < linger and not upload_awaited(lock_path):
                         # Messages written during one long step start no hook of their own.
                         deadline = min(started + UPLOAD_LIFETIME, time.monotonic() + UPLOAD_IDLE)
+                        if failure is None and time.monotonic() >= sweep_at:
+                            sweep_peers(config_path)
+                            sweep_at = time.monotonic() + UPLOAD_PEERS
                         time.sleep(1)
                     else:
                         break
@@ -1181,7 +1232,7 @@ def upload(config_path, config, *, background=False, paths=()):
                 failures, quiet, size = 0, 0, min(UPLOAD_BATCH, size * 2)
                 if background:
                     deadline = min(started + UPLOAD_LIFETIME, time.monotonic() + UPLOAD_IDLE)
-                    linger = time.monotonic() + UPLOAD_LINGER
+                    linger = time.monotonic() + (0 if swept else UPLOAD_LINGER)
             counts = dict(spool.db.execute('SELECT state,count(*) FROM outbox GROUP BY state'))
             if background and time.monotonic() + .1 < deadline:
                 reclaim_spool_pages(spool.db, deadline)
@@ -2552,7 +2603,7 @@ def install(config_path, native_config_dir=None):
     config_path = str(Path(config_path).resolve())
     config = read_config(config_path)
     harness = config.get('preset') or config.get('agent')
-    if harness not in ('claude', 'codex', 'pi', 'omp', 'agy'):
+    if harness not in HARNESSES:
         raise ValueError('native installation requires a supported preset')
     if not config.get('client_uid'):
         config['client_uid'] = uuid4().hex
