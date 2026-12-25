@@ -76,7 +76,10 @@ fn repeated(text: &str) -> Vec<Range<usize>> {
     for mark in MARK.captures_iter(text) {
         let whole = mark.get(0).unwrap();
         let repeats = if let Some(number) = mark.get(1) {
-            let Some((_, from)) = section.filter(|(name, _)| name.starts_with("TRANSCRIPT")) else { continue };
+            let Some((name, from)) = section else { return Vec::new() };
+            if !name.starts_with("TRANSCRIPT") {
+                continue;
+            }
             let before = &text[from..whole.start()];
             if !(before.trim().is_empty() || before.ends_with("\n\n")) {
                 continue;
@@ -192,5 +195,8 @@ mod tests {
                 assert!(!unsaid("user", &text, piece), "{text}");
             }
         }
+        // Entries without a section around them.
+        let text = "The following is the Codex agent history\n[1] tool exec call: ls\n\n[2] user: fix it\n";
+        assert!(!unsaid("user", text, "fix it"));
     }
 }
