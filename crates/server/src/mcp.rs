@@ -386,6 +386,9 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                     "\nPartial result: the archive of older conversations was not searched in \
                      full, so something may be missing.",
                 );
+                if request.effort != "deep" {
+                    text.push_str(" Ask with effort=deep for the full search.");
+                }
             }
             if let Some(count) = state.late_messages.count() {
                 value["late_messages"] = json!(count);

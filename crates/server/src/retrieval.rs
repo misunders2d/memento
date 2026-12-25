@@ -662,14 +662,21 @@ impl Retrieval {
                     Self::hot_preview(view, request, vector, archive, period?, timings)
                 },
                 |tx, hot| {
-                    // The archive is searched beside the work on Hot rows, and for two thirds
-                    // of the time left: the rest is for reading and scoring what it found.
+                    // The archive is searched beside the work on Hot rows, at most for two
+                    // thirds of the time left: the rest is for reading and scoring what it
+                    // found. Only a deep question may take all of that.
                     // Whatever keeps it from finishing costs its rows, never this result.
                     let now = Instant::now();
                     let left = deadline.saturating_duration_since(now);
                     let search = if archive {
                         let (n, pool) = Self::archive_ask(request);
-                        Some(projection.search_archive(vector, n, pool, now + left * 2 / 3))
+                        let most = left * 2 / 3;
+                        let (wait, share) = if deep {
+                            (most, most)
+                        } else {
+                            (messages::ARCHIVE_WAIT.min(most), messages::ARCHIVE_SHARE)
+                        };
+                        Some(projection.search_archive(vector, n, pool, now + wait, share))
                     } else {
                         Self::asks_messages(request, hot.period.is_some()).then(|| {
                             let until = now + messages::GLANCE.min(left / 3);
