@@ -193,7 +193,7 @@ fn resolve_identity(
         let aliases = rows(
             db,
             &format!(
-                "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=m.id) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id AS target,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target WHERE alias_fts.rowid IN (SELECT value FROM json_each(?1)) AND {}",
+                "WITH RECURSIVE canonical(source,target,depth) AS (SELECT source,target,0 FROM entity_merges WHERE source IN (SELECT id FROM alias_fts WHERE rowid IN (SELECT value FROM json_each(?1))) UNION ALL SELECT c.source,m.superseded_by,c.depth+1 FROM canonical c JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) SELECT n.id AS target,alias_fts.text AS alias FROM alias_fts JOIN canonical a ON a.source=alias_fts.id JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE alias_fts.rowid IN (SELECT value FROM json_each(?1)) AND {}",
                 visible_node()
             ),
             params![rowids(&proposed, Kind::Alias), scope],
