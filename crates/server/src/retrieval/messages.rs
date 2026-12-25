@@ -4,6 +4,7 @@
 //! the question. The word index is written by the capture transaction, so a message is found
 //! by its words as soon as it is stored, whatever waits in the vector index.
 use super::*;
+use crate::indexing::SUMMARY;
 
 /// The longest wait for the nearest messages; they are searched for beside the work on memories.
 pub(super) const GLANCE: Duration = Duration::from_secs(3);
@@ -13,8 +14,6 @@ const WORDS: Duration = Duration::from_millis(1000);
 const READ: usize = 1000;
 /// Passages of one chat this close are about the same thing: the first one said it.
 const REPEAT: f64 = 0.02;
-/// Written by the harness when a long chat is compacted. It repeats what was said.
-const SUMMARY: &str = "coalesce(e.text,'') LIKE 'This session is being continued from a previous conversation%'";
 /// Words around a message's best place that count as one place.
 const SLACK: usize = 8;
 /// A message less near than this is not about the question.
