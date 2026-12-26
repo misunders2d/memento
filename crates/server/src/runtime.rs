@@ -558,8 +558,9 @@ impl Application {
                                             let at = Instant::now();
                                             eprintln!("Archive merge started");
                                             match cold_projection.merge(&stop) {
-                                                Ok(()) => eprintln!(
-                                                    "Archive merge ended after {} s",
+                                                Ok(done) => eprintln!(
+                                                    "Archive merge {} after {} s",
+                                                    if done { "ended" } else { "interrupted" },
                                                     at.elapsed().as_secs()
                                                 ),
                                                 Err(error) => {

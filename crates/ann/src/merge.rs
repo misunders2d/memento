@@ -36,7 +36,8 @@ impl Projection {
     /// followed and saved as at any other time. Each large segment replaces its small ones as
     /// soon as it is done. The library cannot be told to stop, so with `stop` the segment under
     /// way is left behind for the end of the process; a later start goes on from the others.
-    pub fn merge(&self, stop: &AtomicBool) -> Result<()> {
+    /// True when the merge is done.
+    pub fn merge(&self, stop: &AtomicBool) -> Result<bool> {
         let shard = &self.cold;
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
         let (native, _) = shard.current()?;
@@ -53,7 +54,7 @@ impl Projection {
             match merging.recv_timeout(Duration::from_millis(500)) {
                 Ok(merged) => break merged,
                 Err(RecvTimeoutError::Disconnected) => break Err(unavailable()),
-                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Acquire) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Acquire) => return Ok(false),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if Instant::now() < next {
@@ -75,7 +76,7 @@ impl Projection {
         merged?;
         shard.save(true)?;
         self.merge_left.store(edge(native.info())?.segments_count, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -131,11 +132,11 @@ mod tests {
         let small = usual().unwrap().max_segment_size;
         assert!(!index.merge_due());
         put(21);
-        index.merge(&stop).unwrap();
+        assert!(index.merge(&stop).unwrap());
         index.synchronize(Tier::Cold).unwrap();
         assert_eq!((points(&index), limit(&index)), (21, small));
         // A stop does not wait for the merge, which leaves the large limit behind.
-        index.merge(&AtomicBool::new(true)).unwrap();
+        assert!(!index.merge(&AtomicBool::new(true)).unwrap());
 
         // As a kill leaves it: the large limit and an unfinished segment.
         let native = index.cold.current().unwrap().0;
