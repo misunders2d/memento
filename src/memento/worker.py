@@ -50,6 +50,11 @@ def tick(api, config, compaction=None, *, consolidate_now=False):
     if compaction:
         service.post('/work/compaction', compaction)
     try:
+        # Old servers ignore this header and still accept the original pool body.
+        if config.get('timezone'):
+            service.consolidation_window = ' '.join((
+                config['timezone'], config.get('consolidation_start', '02:00'), config.get('consolidation_end', '07:00')
+            ))
         pool = service.post('/work/pool', {'kind': 'extract', 'policies': True})
     except api.RunnerError as exc:
         print(api.encode({'stage':'pool','error':'service_rejected',**api.rejection_diagnostics(exc)}).decode(), flush=True)

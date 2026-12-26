@@ -99,6 +99,8 @@ def native(tmp_path,monkeypatch):
         def post(self,path,command):
             calls.append((path,command))
             if path=='/work/pool':
+                assert self.consolidation_window == ' '.join((config['timezone'],
+                    config.get('consolidation_start','02:00'), config.get('consolidation_end','07:00')))
                 return dict(worker_protocol=1,lease_seconds=.12,policies=dict(extract={},consolidate={}),
                             pending_extract_conversations=0,ready_candidates=2,jobs=[],pending_maintenance_groups=0,
                             eligible_extract_conversations=int(os.environ.get('ELIGIBLE','0')))
@@ -355,3 +357,19 @@ def test_failed_generation_names_only_a_fixed_cause(native, monkeypatch, cause, 
     with pytest.raises(runner.RunnerError) as failure:
         worker.tick(runner, config, consolidate_now=True)
     assert str(failure.value) == reported
+
+
+def test_schedule_is_an_optional_pool_header_only(monkeypatch):
+    import io
+    service = runner.Service('http://127.0.0.1:1')
+    sent = []
+    def post(request, timeout):
+        sent.append((request.get_header('X-memento-consolidation-window'), json.loads(request.data)))
+        return io.BytesIO(b'{}')
+    monkeypatch.setattr(service.opener, 'open', post)
+    command = {'kind': 'extract', 'policies': True}
+    service.post('/work/pool', command)
+    service.consolidation_window = 'UTC 02:00 07:00'
+    service.post('/work/pool', command)
+    service.post('/work', {})
+    assert sent == [(None, command), ('UTC 02:00 07:00', command), (None, {})]

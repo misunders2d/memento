@@ -81,6 +81,18 @@ impl Watch {
             state.polled = Some(now);
         }
     }
+    pub(crate) fn notice(&self, now: Instant, progress: Option<&memento_domain::batch_progress::Progress>) -> Option<u64> {
+        let Some(progress) = progress else { return self.stalled_hours(now) };
+        let waiting = progress.waiting_hours(now);
+        let state = self.0.lock().ok()?;
+        let hours = |since: Instant| now.saturating_duration_since(since).as_secs() / 3600;
+        // Extraction is independent. Silence alone cannot bypass the runner's
+        // consolidation window or the queue's retry deadline.
+        state.waiting[0].map(hours)
+            .max(waiting)
+            .max(waiting.and(state.polled).map(hours))
+            .filter(|hours| *hours >= 3)
+    }
     /// Whole hours since processing last worked, once that is long enough to be a fault.
     pub(crate) fn stalled_hours(&self, now: Instant) -> Option<u64> {
         let state = self.0.lock().ok()?;
@@ -99,6 +111,20 @@ impl Watch {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn opt_in_notice_respects_schedule_and_independent_extraction() {
+        let watch = Watch::default();
+        let progress = memento_domain::batch_progress::Progress::default();
+        let start = Instant::now();
+        let later = start + SILENT;
+        watch.polled(&json!({"ready_candidates":3}), start);
+        assert_eq!(watch.notice(later, Some(&progress)), Some(3));
+        let hour = chrono::Timelike::hour(&chrono::Utc::now());
+        progress.schedule(&format!("UTC {:02}:00 {:02}:00", (hour+2)%24, (hour+4)%24));
+        assert_eq!(watch.notice(later, Some(&progress)), None);
+        watch.polled(&json!({"eligible_extract_conversations":1}), start);
+        assert_eq!(watch.notice(later, Some(&progress)), Some(3));
+    }
     #[test]
     fn only_unfinished_due_work_or_a_silent_runner_counts_as_stalled() {
         let start = Instant::now();

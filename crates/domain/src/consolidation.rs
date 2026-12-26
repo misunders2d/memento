@@ -34,6 +34,7 @@ pub trait DiscoveryProvider: Send + Sync {
 }
 #[derive(Clone)]
 pub struct Consolidator {
+    pub progress: Option<Arc<crate::batch_progress::Progress>>,
     pub graph: Graph,
     pub discovery: Option<Arc<dyn DiscoveryProvider>>,
     pub search_configured: bool,
@@ -42,6 +43,8 @@ impl Consolidator {
     pub fn new(graph: Graph) -> Self {
         Self {
             graph,
+            progress: (std::env::var("MEMENTO_CONSOLIDATION_PROGRESS").as_deref() == Ok("1"))
+                .then(Arc::default),
             discovery: None,
             search_configured: false,
         }

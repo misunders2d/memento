@@ -1014,10 +1014,12 @@ pub(super) fn apply(
     );
     // The item whose broken rule ended the commit.
     let failed = RefCell::new(None);
+    let mut fresh = false;
     let committed = consolidator
         .graph
         .store
         .command(&ctx, &request, |tx, commit| {
+            fresh = true;
             commit_plan(
                 tx,
                 commit,
@@ -1035,6 +1037,11 @@ pub(super) fn apply(
         Some(item) => about(error.into(), &item),
         None => error.into(),
     })?;
+    if fresh {
+        if let Some(progress) = &consolidator.progress {
+            progress.finished(job, &result);
+        }
+    }
     // Rule and count only; the memories concerned stay in the job's result.
     let by_rule = |items: &Value| {
         let mut rules = std::collections::BTreeMap::<&str, u64>::new();

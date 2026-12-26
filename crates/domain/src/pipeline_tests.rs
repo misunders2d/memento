@@ -220,6 +220,24 @@ fn action(candidate: &Value, op: &str) -> Value {
 }
 
 #[test]
+fn batch_progress_suppresses_a_pool_with_only_future_retries() {
+    let mut f = Fixture::new();
+    let progress = Arc::new(batch_progress::Progress::default());
+    f.processing.consolidator.progress = Some(progress.clone());
+    f.seed();
+    f.extract("contract", "thread", FACT, "knowledge", false);
+    let ready = || f.processing.pool(serde_json::from_value(json!({"kind":"extract"})).unwrap())
+        .unwrap()["ready_candidates"].clone();
+    assert_eq!(ready(), 1);
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3601);
+    assert_eq!(progress.waiting_hours(later), Some(1));
+    let work = f.consolidate_work();
+    f.complete(&work, json!({"actions":[action(&work["input"]["candidates"][0],"defer")]})).unwrap();
+    assert_eq!(ready(), 0);
+    assert_eq!(progress.waiting_hours(later), None);
+}
+
+#[test]
 fn shared_work_api_pages_pool_and_commits_a_larger_related_batch() {
     let f = Fixture::new();
     let facts = (0..40)
