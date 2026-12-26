@@ -104,7 +104,7 @@ def test_makes_no_more_room_than_needed(database, monkeypatch):
         db.commit()
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     gone, each = [], held.each
-    monkeypatch.setattr(held, "each", lambda name, some: (gone.extend(some if name == "munlock" else []), each(name, some)))
+    monkeypatch.setattr(held, "each", lambda name, some, *end: (gone.extend(some if name == "munlock" else []), each(name, some, *end)))
     assert hold.round_(database, held)[1] == ["limit reached"]
     assert len(gone) <= 4 and len(held.pages) == held.most // 4096
     held.close()
@@ -115,6 +115,15 @@ def test_a_round_that_takes_too_long_lets_go_of_nothing(database, held, monkeypa
     monkeypatch.setattr(hold, "LONGEST", -1)
     assert hold.round_(database, held)[1] == ["out of time"]
     assert held.pages == pages(database, *NAMES)
+
+
+def test_locking_stops_when_the_round_is_out_of_time(held, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(hold.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(hold.time, "sleep", lambda _: None)
+    monkeypatch.setattr(held, "call", lambda *_: clock.__setitem__(0, clock[0] + 1))
+    held.each("mlock", range(1, 5 * hold.PART + 1), end=1.5)
+    assert held.pages == set(range(1, 2 * hold.PART + 1))
 
 
 def test_pages_only_in_the_write_ahead_log_wait(database, held):
@@ -162,12 +171,12 @@ def test_holds_no_transaction_between_two_tries(database, held, monkeypatch):
     monkeypatch.setattr(hold, "part", lambda db, name, one: (whole(db, name, one)[0][: 1 + len(checked)], len(checked) > 1))
     add = held.add
 
-    def checkpoint(found, seen):
+    def checkpoint(found, seen, end):
         with contextlib.closing(sqlite3.connect(database, timeout=0.1)) as db:
             db.execute("INSERT INTO node_versions(name) VALUES('new')")
             db.commit()
             checked.append(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0])
-        return add(found, seen)
+        return add(found, seen, end)
 
     monkeypatch.setattr(held, "add", checkpoint)
     hold.round_(database, held)

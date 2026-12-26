@@ -1,25 +1,24 @@
 # Holds the name and word tables of the database in memory; see docs/agents/service.md.
-# Adjust the data directory and the user that owns it, then copy to /etc/systemd/system.
+# Adjust the data directory and the ids that own it, then copy to /etc/systemd/system.
 [Unit]
 Description=Hold Memento's name tables in memory
 
 [Service]
-User=10001
-Group=10001
-ExecStart=/usr/bin/python3 -I /usr/local/sbin/memento-hold-names.py /opt/memento/data/instance/memory.sqlite 768
+# The data belongs to an id of the container that has no account on the host. systemd refuses such an
+# id in User= (217/USER), so setpriv changes to it. It keeps one capability: the folders above the
+# data belong to root and are closed to others.
+ExecStart=/usr/bin/setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all,+dac_read_search --ambient-caps=-all,+dac_read_search --bounding-set=-all,+dac_read_search /usr/bin/python3 -I /usr/local/sbin/memento-hold-names.py /opt/memento/data/instance/memory.sqlite 768
 Restart=always
 RestartSec=60
 Nice=10
 # The most it can lock, whatever the script says.
 LimitMEMLOCK=800M
-# What it reads itself counts here and not in Memento's container.
+# A page counts for whoever read it first: here, or in Memento's container if that had it already.
 MemoryMax=1300M
 # Memory that runs out ends this helper, not Memento.
 OOMScoreAdjust=500
 UMask=0077
-# The folders above the data belong to root and are closed to others.
-AmbientCapabilities=CAP_DAC_READ_SEARCH
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_SETPCAP
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes

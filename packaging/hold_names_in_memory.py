@@ -71,12 +71,14 @@ class Held:
         now = os.stat(path)
         return self.file == (now.st_dev, now.st_ino) and now.st_size <= self.length
 
-    def each(self, name, pages):
-        """Locks or unlocks these pages, neighbours together."""
+    def each(self, name, pages, end=float("inf")):
+        """Locks or unlocks these pages, neighbours together, until `end` at the latest."""
         look, done = time.monotonic(), 0
         for _, run in itertools.groupby(enumerate(sorted(pages)), lambda x: x[1] - x[0]):
             run = [page for _, page in run]
             for at in range(0, len(run), PART):
+                if time.monotonic() > end:
+                    return
                 some = run[at : at + PART]
                 where = self.start + (some[0] - 1) * self.size, len(some) * self.size
                 try:
@@ -92,7 +94,7 @@ class Held:
                         time.sleep(min(took, ONE))
                     look, done = time.monotonic(), 0
 
-    def add(self, pages, seen=frozenset()):
+    def add(self, pages, seen=frozenset(), end=float("inf")):
         """Locks those of the pages that fit under the limit; False if some did not. If room is
         short, pages not seen in this round go first, and no more of them than needed."""
         # The newest pages may still be in the write-ahead log only; the file has no place for them.
@@ -102,7 +104,7 @@ class Held:
         if len(new) > room():
             self.each("munlock", sorted(self.pages - set(pages) - seen)[: len(new) - room()])
         fits = len(new) <= room()
-        self.each("mlock", new[: room()])
+        self.each("mlock", new[: room()], end)
         return fits
 
     def keep(self, pages):
@@ -148,7 +150,7 @@ def round_(path, held, one=ONE):
                 longest = max(longest, time.monotonic() - start)
                 # What was reached stays in memory now, so the next try gets further. If it does
                 # not, the rest of the table waits for the next round.
-                fits = held.add(found, everything)
+                fits = held.add(found, everything, end)
                 if finished or not fits or len(found) <= before or time.monotonic() > end:
                     break
                 before = len(found)
