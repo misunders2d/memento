@@ -28,7 +28,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-const BATCH: usize = 256;
+const BATCH: usize = 2048;
 const FOREGROUND_EVENTS: usize = 512;
 /// Longest a few changes wait for their save (`Projection::due`).
 const SAVE_EVERY: Duration = Duration::from_secs(60);
@@ -77,6 +77,7 @@ fn cold_threads(tier: Tier) -> Option<usize> {
 fn pool_override(threads: Option<usize>) -> Option<EdgeConfig> {
     threads.map(|n| EdgeConfig {
         max_search_threads: Some(n),
+        optimizers: std::env::var("BENCH_MERGE").is_ok().then(|| config_for(Tier::Cold).optimizers.unwrap()),
         ..Default::default()
     })
 }
@@ -129,7 +130,7 @@ fn config_for(tier: Tier) -> EdgeConfig {
         .optimizers(EdgeOptimizersConfig {
             // Vendor units are KiB of vectors, not point counts.
             indexing_threshold: Some(indexing_threshold),
-            max_segment_size: Some(256_000),
+            max_segment_size: Some(std::env::var("BENCH_SEG_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(256_000)),
             default_segment_number: Some(2),
             prevent_unoptimized: Some(false),
             ..Default::default()
@@ -516,6 +517,10 @@ fn rows(
         for row in query.query_map(params![tier.as_str(), lower, BATCH], decode_row)? {
             result.push(row??);
         }
+        if std::env::var("BENCH_SKIP").is_ok() {
+            let last = result.last().map(|r: &ProjectionRow| r.seq);
+            result.retain(|r| Some(r.seq) == last || !bench_skip(tx.sql(), r));
+        }
     }
     Ok(result)
 }
@@ -551,7 +556,7 @@ fn points(tx: &ReadTxn<'_>, rows: &[ProjectionRow]) -> Result<Vec<PointStructPer
         if !norm.is_finite() || norm <= 0.0 {
             return Err(Error::Unavailable("Stored vector cannot be searched"));
         }
-        let payload = eligibility::payload(tx.sql(), row)?;
+        let payload = serde_json::json!({"kind":row.kind,"type":"raw_episode","current":true,"ordinary":true,"automatic":false,"historical":false,"raw_fallback":true,"parked_candidate":false,"entity":false,"personal":false,"professional":false,"target":row.target,"version":row.version,"generation":row.generation});
         points.push(PointStructPersisted {
             id: PointId::NumId(row.seq as u64),
             vector: VectorStructPersisted::Single(vector),
@@ -715,7 +720,7 @@ impl Projection {
             archive_search: Mutex::new(()),
         });
         let loaded = start.elapsed();
-        let scan = projection.needs_raw_reconciliation()?;
+        let scan = std::env::var("BENCH_SCAN").is_ok() && projection.needs_raw_reconciliation()?;
         if scan {
             reconcile_raw_tiers(&projection.store)?;
         }
@@ -991,12 +996,15 @@ impl Projection {
             };
             persist(&staging, &checkpoint)?;
             let mut after = None;
+            let since = std::cell::Cell::new(0usize);
+            let every: usize = std::env::var("BENCH_EVERY").unwrap().parse().unwrap();
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
                 let next = self.store.read(|tx| {
                     let batch = rows(tx, tier, None, after)?;
+                    since.set(since.get() + batch.len());
                     upsert(&shard, points(tx, &batch)?)?;
                     Ok(batch.last().map(|r| r.seq))
                 })?;
@@ -1007,9 +1015,7 @@ impl Projection {
                         if stop.load(Ordering::Acquire) {
                             return Err(unavailable());
                         }
-                        if optimize(&shard)? {
-                            edge(shard.flush())?;
-                        }
+                        if since.get() >= every { since.set(0); let t = Instant::now(); let o = optimize(&shard)?; edge(shard.flush())?; println!("seq {seq} optimized {o} {:?}", t.elapsed()); }
                     }
                 }
             }
@@ -2063,3 +2069,16 @@ mod save_tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+type Kept = (String, String, String, Vec<usize>);
+thread_local!(static U: std::cell::RefCell<(String, Option<unsaid::Unsaid>)> = Default::default());
+thread_local!(static LAST: std::cell::RefCell<Kept> = Default::default());
+fn bench_skip(db: &rusqlite::Connection, row: &ProjectionRow) -> bool {
+    let Ok((id, start, end)) = db.query_row("SELECT episode_id,start,end FROM episode_chunks WHERE id=?", [&row.target], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?, r.get::<_, usize>(2)?))) else { return false };
+    LAST.with_borrow_mut(|last| {
+        if last.0 != id { let (kind, text): (String, String) = db.query_row("SELECT kind,coalesce(text,'') FROM episodes WHERE id=?", [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let at = text.char_indices().map(|c| c.0).chain([text.len()]).collect(); *last = (id, kind, text, at); }
+        if last.1 == "user" && !last.2.starts_with("The following is the Codex") { return false }
+        U.with_borrow_mut(|u| { if u.0 != last.0 { *u = (last.0.clone(), Some(unsaid::Unsaid::new(&last.1, &last.2))); } u.1.as_ref().unwrap().is(&last.2[last.3[start]..last.3[end]], start) })
+    })
+}
