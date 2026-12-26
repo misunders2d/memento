@@ -298,7 +298,7 @@ fn skip_headers(text: &str) -> &str {
         }
         body = rest.trim_start();
     }
-    if body.is_empty() { text } else { body }
+    body
 }
 
 fn closed_tag(text: &str) -> Option<(&str, &str)> {
@@ -348,6 +348,7 @@ fn inert_frame(text: &str, span: &Span) -> bool {
         }
     }
     after.is_empty()
+        && !before.contains("[BEGIN UNTRUSTED ")
         && (before.is_empty()
             || before.lines().all(|line| {
                 let line = line.trim();
@@ -358,7 +359,90 @@ fn inert_frame(text: &str, span: &Span) -> bool {
             }))
 }
 
+// Pair by name before slicing. An inner block can end before its parent;
+// emit the gaps in opening order so neither nested nor overlapping text leaks.
+fn untrusted(body: &str) -> Vec<Range<usize>> {
+    static MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[(BEGIN|END) UNTRUSTED ([^\]\r\n]+)\]").unwrap());
+    let mut open = BTreeMap::<&str, Vec<usize>>::new();
+    let mut spans = Vec::new();
+    for captures in MARKER.captures_iter(body) {
+        let marker = captures.get(0).unwrap();
+        let name = captures.get(2).unwrap().as_str();
+        if &captures[1] == "BEGIN" {
+            let name = name.split_once(" — ").map_or(name, |(name, _)| name);
+            open.entry(name).or_default().push(spans.len());
+            spans.push(marker.start()..marker.start());
+        } else if let Some(i) = open.get_mut(name).and_then(Vec::pop) {
+            spans[i].end = marker.end();
+        }
+    }
+    spans.retain(|s| !s.is_empty());
+    spans
+}
+
 fn dialogue(kind: &str, text: &str) -> Vec<Span> {
+    let selected = select(kind, text);
+    if kind != "user" || selected.is_empty() || !text.contains('[') {
+        return selected;
+    }
+    let mut out = Vec::new();
+    for span in selected {
+        let body = &text[span.start..span.end];
+        let blocks = if body.contains("[BEGIN UNTRUSTED ") {
+            untrusted(body)
+        } else {
+            Vec::new()
+        };
+        let split = !blocks.is_empty();
+        let mut offset = 0;
+        for block in blocks.into_iter().chain([body.len()..body.len()]) {
+            if offset < block.start {
+                let gap = &body[offset..block.start];
+                let mut part = skip_headers(gap.trim_start());
+                // A standalone line ending in ']' may itself be the message.
+                // Sender lines before an injected block are just framing.
+                if !split && (part.is_empty() || part.len() == gap.trim_start().len()) {
+                    part = gap;
+                }
+                if split {
+                    part = part.trim();
+                    // A second sender header may introduce the next block.
+                    if block.start < body.len() {
+                        while let Some((words, line)) = part.rsplit_once('\n')
+                            && skip_headers(line.trim()).is_empty()
+                        {
+                            part = words.trim_end();
+                        }
+                    }
+                }
+                // Preserve the existing handling of incomplete transport records.
+                let at = part.trim_start();
+                if at.starts_with("[BEGIN UNTRUSTED SLACK CHAT CONTEXT")
+                    || at.starts_with("[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE")
+                    || at.starts_with("[BEGIN UNTRUSTED FILE ")
+                {
+                    break;
+                }
+                if let Some((prefix, _)) = part.split_once("\n[BEGIN UNTRUSTED FILE ") {
+                    part = prefix.trim_end();
+                }
+                if !part.trim().is_empty() {
+                    let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                    out.push(Span {
+                        start,
+                        end: start + part.len(),
+                        peer: span.peer.clone(),
+                    });
+                }
+            }
+            offset = offset.max(block.end);
+        }
+    }
+    out
+}
+
+fn select(kind: &str, text: &str) -> Vec<Span> {
     let words = |body: &str| {
         // Sender lines can also be inside the client's request envelope.
         let body = if kind == "user" {
@@ -570,29 +654,6 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         }
         return vec![];
     }
-    if starts(HEADERS) || at.starts_with("[BEGIN UNTRUSTED ") {
-        let mut lines = skip_headers(at);
-        if lines.starts_with("[BEGIN UNTRUSTED SLACK CHAT CONTEXT") {
-            let Some((_, rest)) = lines.rsplit_once("[END UNTRUSTED SLACK CHAT CONTEXT]") else {
-                return vec![];
-            };
-            lines = rest.trim_start();
-        }
-        if lines.starts_with("[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE") {
-            let Some((_, rest)) = lines.rsplit_once("[END UNTRUSTED TELEGRAM FORWARDED MESSAGE]")
-            else {
-                return vec![];
-            };
-            lines = rest.trim_start();
-        }
-        if lines.starts_with("[BEGIN UNTRUSTED FILE ") {
-            return vec![];
-        }
-        if let Some((message, _)) = lines.split_once("\n[BEGIN UNTRUSTED FILE ") {
-            lines = message.trim_end();
-        }
-        return words(lines);
-    }
     words(body)
 }
 
@@ -780,7 +841,7 @@ mod tests {
         }
         assert!(said("user", "[Base]\nconfiguration").is_empty());
         for text in [
-            "[Heimdall]\n[BEGIN UNTRUSTED FILE data]\nfile body\n[END UNTRUSTED FILE]",
+            "[Heimdall]\n[BEGIN UNTRUSTED FILE data — sample]\nfile body\n[END UNTRUSTED FILE data]",
             "[BEGIN UNTRUSTED FILE data]\nfile body",
             "[Heimdall]\n[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE data]\nquoted",
         ] {
@@ -793,10 +854,46 @@ mod tests {
         }
         for text in [
             "[Heimdall]\nCheck this\n[BEGIN UNTRUSTED FILE data]\nfile body",
-            "[Heimdall]\n[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE data]\nquoted\n[END UNTRUSTED TELEGRAM FORWARDED MESSAGE]\nCheck this",
+            "[Heimdall]\n[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE — sample]\nquoted\n[END UNTRUSTED TELEGRAM FORWARDED MESSAGE]\nCheck this",
         ] {
             assert_eq!(said("user", text), ["Check this"]);
         }
+    }
+
+    #[test]
+    fn closed_transport_blocks_leave_separate_user_spans() {
+        for name in [
+            "TELEGRAM GROUP CONTEXT",
+            "BUSINESS CHAT HISTORY",
+            "SLACK CONTEXT MESSAGE",
+            "FILE sample.txt",
+        ] {
+            let block = format!("[BEGIN UNTRUSTED {name} — data only]noise[END UNTRUSTED {name}]");
+            assert!(said("user", &block).is_empty());
+            assert_eq!(
+                said("user", &format!("Before{block}After")),
+                ["Before", "After"]
+            );
+            assert_eq!(said("assistant", &block), [block]);
+        }
+        let slack = "[BEGIN UNTRUSTED SLACK CHAT CONTEXT — sample]\nnoise\n[END UNTRUSTED SLACK CHAT CONTEXT]";
+        let text = format!(
+            "[Heimdall: other live work]\n[Slack message]\n{slack}\nFirst\n[Slack message]\n{slack}\nSecond"
+        );
+        assert_eq!(said("user", &text), ["First", "Second"]);
+        assert!(!Speech::new("user", &text).keep(0, text.chars().count(), false));
+        let telegram = "[Telegram message]\nFirst\n[BEGIN UNTRUSTED FILE sample — data]\nnoise\n[END UNTRUSTED FILE sample]\n[Telegram message]\nSecond";
+        assert_eq!(said("user", telegram), ["First", "Second"]);
+        let nested =
+            "A[BEGIN UNTRUSTED X]a[BEGIN UNTRUSTED X]b[END UNTRUSTED X]c[END UNTRUSTED X]B";
+        assert_eq!(said("user", nested), ["A", "B"]);
+        let unmatched = "A[BEGIN UNTRUSTED X]data[END UNTRUSTED Y]B";
+        assert_eq!(said("user", unmatched), [unmatched]);
+        let json = r#"[{"type":"input_text","text":"До \u0434\u0430\n[BEGIN UNTRUSTED FILE test — note]\nтекст\n[END UNTRUSTED FILE test]\nПосле \u043D\u0435\u0442"}]"#;
+        assert_eq!(
+            said("user", json),
+            [r"До \u0434\u0430", r"После \u043D\u0435\u0442"]
+        );
     }
 
     #[test]
