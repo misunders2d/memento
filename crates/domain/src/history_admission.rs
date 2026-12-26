@@ -32,6 +32,7 @@ struct State {
     warned: Option<Instant>,
     forgotten: i64,
     chats: HashMap<i64, Chat>,
+    interrupted: Option<i64>,
 }
 
 #[derive(Default)]
@@ -266,11 +267,28 @@ impl State {
         )?;
         if self.forgotten != forgotten {
             self.chats.clear();
+            self.interrupted = None;
             self.forgotten = forgotten;
         }
-        let groups = rows(db,&format!("SELECT p.rowid position,p.source,p.conversation_id,
+        let mut groups = rows(db,&format!("SELECT p.rowid position,p.source,p.conversation_id,
             coalesce(h.live_seq,p.seq) cursor,p.latest_seq,p.latest_at,p.compact_through {PROGRESS}
             WHERE p.latest_seq>p.seq AND p.latest_seq>coalesce(h.live_seq,p.seq) ORDER BY p.latest_seq DESC"),[])?;
+        // Reuse settled decisions before spending the budget on fresh reads.
+        // Retry the interrupted lookup last, preserving newest-first within each group.
+        groups.sort_by_cached_key(|g| {
+            let pos = g["position"].as_i64().unwrap();
+            match self.chats.get(&pos) {
+                Some(c)
+                    if g["cursor"] == c.cursor
+                        && g["latest_seq"] == c.latest
+                        && admissible_through(g, at).ok() == Some(c.through) =>
+                {
+                    0
+                }
+                _ if self.interrupted == Some(pos) => 2,
+                _ => 1,
+            }
+        });
         admission.unknown = groups.len();
         let mut active = std::collections::HashSet::new();
         let select = format!("SELECT e.seq,CAST(round(unixepoch(e.occurred_at,'subsec')*1000) AS INTEGER),
@@ -302,6 +320,7 @@ impl State {
             ];
             // Publish both ends together. A timeout on either lookup leaves
             // the old keys intact, so the next observation retries it.
+            self.interrupted = Some(pos);
             let tail = if (latest, through) != (chat.latest, chat.through) || cursor < chat.cursor {
                 last.query_row(args, Edge::read).optional()?
             } else {
@@ -312,6 +331,7 @@ impl State {
                 _ if tail.is_none() => None,
                 _ => first.query_row(args, Edge::read).optional()?,
             };
+            self.interrupted = None;
             *chat = Chat {
                 cursor,
                 latest,
@@ -323,8 +343,8 @@ impl State {
             let (Some(head), Some(tail)) = (head, tail) else {
                 continue;
             };
-            let edge = if tail.class(now) == 0 { tail } else { head };
-            let class = edge.class(now);
+            let current_tail = tail.class(now) == 0;
+            let class = if current_tail { 0 } else { head.class(now) };
             if class != 0 {
                 admission.older.push(pos);
             } else if head.class(now) != 0 {
@@ -333,8 +353,8 @@ impl State {
             let total = &mut admission.totals[class];
             total.chats += 1;
             total.oldest = total.oldest.max(now - head.captured.unwrap_or(now));
-            let limit = if admission.paused && class == 0 {
-                edge.seq
+            let limit = if admission.paused && current_tail {
+                tail.seq
             } else {
                 through
             };
@@ -463,6 +483,68 @@ mod tests {
         assert_eq!(groups[0]["conversation_id"], "current");
         Ok(())
     }
+    #[test]
+    fn a_slow_skipped_tail_cannot_release_cached_history_or_starve_new_lookups() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        store.write(|tx| {
+            tx.sql().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<41)
+                INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+                SELECT 'm'||i,'fixture','m'||i,'chat'||i,'user','old','2001-01-01T00:00:00Z','{}','2001-02-01T00:00:00Z' FROM n;
+                INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+                SELECT source,conversation_id,seq,captured_at,seq FROM episodes WHERE seq<=40;")?;
+            Ok(())
+        })?;
+        let mut state = State::default();
+        let at = Utc::now();
+        let observe = |state: &mut State, interrupt: bool| -> Result<Admission> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut admission = Admission {
+                paused: true,
+                ..Default::default()
+            };
+            let scan = store.read_until(deadline, |tx| {
+                if interrupt {
+                    // Interrupt the long suffix deterministically, independent of disk speed.
+                    tx.sql().progress_handler(5000, Some(|| true));
+                }
+                state.lookup(tx.sql(), at, deadline, &mut admission)
+            });
+            assert_eq!(
+                state.report(scan, &admission, 10)?["scan_timed_out"],
+                interrupt
+            );
+            Ok(admission)
+        };
+        assert_eq!(observe(&mut state, false)?.held(), 40);
+        store.write(|tx| {
+            tx.sql().execute_batch(r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+                INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+                SELECT 's'||i,'fixture','s'||i,'slow','user','text','2001-01-01T00:00:00Z',
+                    CASE WHEN i=1 THEN '{}' ELSE '{"extraction_mode":"skip"}' END,'2001-02-01T00:00:00Z' FROM n;
+                INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+                SELECT source,conversation_id,max(seq),max(captured_at),max(seq) FROM episodes WHERE conversation_id='slow';"#)?;
+            Ok(())
+        })?;
+        for held in [40, 41] {
+            if held == 41 {
+                store.write(|tx| {
+                    tx.sql().execute_batch("INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+                        SELECT source,conversation_id,seq,captured_at,seq FROM episodes WHERE seq=41;")?;
+                    Ok(())
+                })?;
+            }
+            let admission = observe(&mut state, true)?;
+            assert_eq!(admission.held(), held);
+            assert_eq!(admission.unknown, 1);
+            let mut groups = store.read(|tx| rows(tx.sql(), "SELECT rowid position,conversation_id,seq cursor,latest_seq,latest_at,compact_through FROM processing_progress", []))?;
+            admission.order(&mut groups, at, &[0; 3])?;
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["conversation_id"], "slow");
+        }
+        Ok(())
+    }
+
     #[test]
     fn ordinary_poll_interval_is_not_a_failure() {
         let gate = Gate::new(10, 5).unwrap();

@@ -204,21 +204,24 @@ fn a_long_old_prefix_does_not_hide_the_latest_current_message() {
 }
 
 #[test]
-fn only_the_required_prefix_passes_while_paused() {
+fn a_current_prefix_and_old_tail_stay_in_one_batch_while_paused() {
     let mut f = Fixture::new();
     admit(&f, "facts", "fact", 2);
     f.processing = f.processing.with_history_limits(2, 1).unwrap();
-    input(&f, "mixed", "now", 1, 1);
+    for i in 0..10 {
+        input(&f, "mixed", &format!("now {i}"), 1, 1);
+    }
     input(&f, "mixed", "old suffix", 96, 1);
     let work = claim(&f);
-    assert_eq!(work["input"]["windows"].as_array().unwrap().len(), 1);
-    assert_eq!(work["input"]["windows"][0]["text"], "now");
+    assert_eq!(f.processing.history_admission().unwrap()["paused"], true);
+    let windows = work["input"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 11);
+    for (i, window) in windows[..10].iter().enumerate() {
+        assert_eq!(window["text"], format!("now {i}"));
+    }
+    assert_eq!(windows[10]["text"], "old suffix");
     finish(&f, &work);
     assert!(claim(&f).is_null());
-    assert_eq!(
-        f.processing.history_admission().unwrap()["held_conversations"],
-        1
-    );
 }
 
 #[test]
