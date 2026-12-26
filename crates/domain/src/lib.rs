@@ -3,7 +3,6 @@
 //! review/merge/forget methods after their independent OS admission boundary.
 pub mod authority;
 pub mod batch_progress;
-pub mod chronology;
 pub mod consolidation;
 pub mod curation;
 pub mod demand;
@@ -523,8 +522,7 @@ impl TxGraph {
             .map_err(|_| Error::Validation("Invalid scope"))?;
         scope(tx.sql(), new_type, &labels)?;
         if !approved
-            && (request["chronology_review"].is_string()
-                || previous["pinned"].as_i64().unwrap_or(0) != 0
+            && (previous["pinned"].as_i64().unwrap_or(0) != 0
                 || sensitive(tx.sql(), get_str(&previous, "type")?)?
                 || sensitive(tx.sql(), new_type)?
                 || !known_type(tx.sql(), new_type)?)

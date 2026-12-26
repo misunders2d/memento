@@ -3610,35 +3610,6 @@ fn revise_with_decline(work: &Value, operation: &str, target: &str, flagged: &st
 }
 
 #[test]
-fn chronology_holds_older_action_for_owner_without_touching_loops() {
-    let f = Fixture::new();
-    let (target, _) = automatic_loop(&f);
-    let work = candidate_work(&f, &target, REVISED, "2026-10-17T12:00:00Z");
-    let candidate = &work["input"]["candidates"][0];
-    let mut revise = action(candidate, "supersede");
-    revise["target"] = json!(target);
-    revise["change_kind"] = json!("correction");
-    let before = f.stored::<i64>("SELECT count(*) FROM loop_events");
-    let result = f.complete(&work, json!({"actions":[revise]})).unwrap();
-    let decision = &result["results"][candidate["id"].as_str().unwrap()];
-    if !chronology::enabled() {
-        assert_eq!(decision["decision"], "promote");
-        return;
-    }
-    assert_eq!(decision["decision"], "review");
-    assert_eq!(decision["chronology_review"], "older");
-    assert_eq!(f.graph.history(&target).unwrap().len(), 1);
-    assert_eq!(f.stored::<i64>("SELECT count(*) FROM loop_events"), before);
-    assert_eq!(f.stored::<i64>("SELECT count(*) FROM candidate_decisions WHERE decision='review'"), 1);
-    f.graph.decide_review(serde_json::from_value(json!({
-        "command_id":"resolve","actor":"owner","why":"Keep the more recent assertion",
-        "decision":"reject","proposal_id":decision["id"]
-    })).unwrap()).unwrap();
-    assert_eq!(f.stored::<String>("SELECT decision FROM candidate_decisions ORDER BY rowid DESC LIMIT 1"), "reject");
-    assert_eq!(f.graph.history(&target).unwrap().len(), 1);
-}
-
-#[test]
 fn same_plan_revision_then_decline_loop_commits_atomically() {
     for (operation, later, date) in [
         ("supersede", REVISED, "2026-10-18T12:00:00Z"),

@@ -294,9 +294,6 @@ pub const STORED: [(&str, Part); 6] = [
         let mut consolidation = jobs(db, "consolidate", source)?;
         let candidates = candidate_counts(db, source, now)?;
         consolidation.as_object_mut().unwrap().extend(candidates);
-        if source.is_none() && memento_domain::chronology::enabled() {
-            consolidation["chronology_review"] = memento_domain::chronology::pending(db)?;
-        }
         Ok(consolidation)
     }),
     ("media", |db, source, _| {

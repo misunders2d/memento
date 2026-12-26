@@ -1210,7 +1210,7 @@ fn commit_plan(
         progressed,
     )?;
     seed_lesson_links(tx, &lessons)?;
-    let mut result = json!({
+    let result = json!({
         "candidate_count":results.len(),
         "results":results,
         "reported_model":model,
@@ -1222,13 +1222,6 @@ fn commit_plan(
         "dropped_repairs":dropped,
         "set_aside":set_aside
     });
-    if crate::chronology::enabled() {
-        for (key, items) in [("same_message", &results), ("repair_reread", &repair_results)] {
-            let count = items.values().filter(|r| r["chronology_reread"] == key).count();
-            result["chronology_rereads"][key] = json!(count);
-            crate::work_timing::count(key, count as u64);
-        }
-    }
     crate::jobs::Queue::complete_in(tx, job, &result)?;
     Ok(result)
 }
@@ -1388,7 +1381,7 @@ fn apply_candidate(
                 prepared,
             )?;
         }
-    } else if state == "review" && result["chronology_review"].is_null() {
+    } else if state == "review" {
         // Only extraction, which saw the exchange itself, opens a loop.
         if let Some(due) = action["_due_at"].as_str() {
             loops::automatic_due(tx, commit, candidate_id, 1, due, &[], true, None)?;
@@ -1396,7 +1389,7 @@ fn apply_candidate(
     }
     let role_target = if state == "promote" {
         target.as_deref()
-    } else if state == "review" && result["chronology_review"].is_null() {
+    } else if state == "review" {
         Some(candidate_id)
     } else {
         None
@@ -1584,10 +1577,10 @@ fn apply_repair(
             }
             result
         }
-        "supersede" => crate::chronology::automatic(
+        "supersede" => TxGraph::supersede(
             tx,
             commit,
-            json!({
+            &json!({
                 "op":"supersede",
                 "old":target,
                 "new": {
@@ -1600,8 +1593,7 @@ fn apply_repair(
                 "evidence":evidence,
                 "retire_relations":repair["retire_relations"]
             }),
-            None,
-            crate::chronology::enabled(),
+            false,
         )?,
         "decline_loop" => loops::decline_automatic(
             tx,
@@ -1937,10 +1929,10 @@ fn apply_action(
             if action["change_kind"] == "change" && action["valid_at"].is_null() {
                 return Err(Error::Validation("consolidation_change_time_required"));
             }
-            crate::chronology::automatic(
+            TxGraph::supersede(
                 tx,
                 commit,
-                json!({
+                &json!({
                     "op":"supersede",
                     "old":target,
                     "new":{"type":action["type"],"text":action["text"],"scope":labels},
@@ -1949,8 +1941,7 @@ fn apply_action(
                     "evidence":evidence,
                     "retire_relations":action["retire_relations"]
                 }),
-                Some(get_str(action, "candidate_id")?),
-                crate::chronology::enabled(),
+                false,
             )?
         }
         "duplicate" => {
