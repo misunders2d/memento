@@ -7,12 +7,14 @@ Description=Keep Memento active search index in RAM
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/memento-lock-index.py /opt/memento/data/instance/search/hot
 Restart=always
 RestartSec=20
-LimitMEMLOCK=infinity
-MemoryMax=2G
+# The script locks 2048 MB at most. Both limits lie above that: at MemoryMax the system would end
+# it, and again after every start.
+LimitMEMLOCK=2100M
+MemoryMax=2300M
 # Memory that runs out ends this helper, not Memento.
 OOMScoreAdjust=500
-# Root, but only to get into closed folders, read and lock.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_IPC_LOCK
+# Root, but only to get into closed folders and read.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes
