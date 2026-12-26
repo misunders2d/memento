@@ -1293,10 +1293,15 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
     }
     Ok(())
 }
+/// Of so many consolidation runs one goes to repairs while candidates wait. Every second one did:
+/// a third of the time, while more candidates came than were decided.
+const REPAIR_TURN: i64 = 8;
 fn enqueue_repair(tx: &WriteTxn) -> Result<bool> {
     for group in rows(
         tx.sql(),
-        "SELECT * FROM repair_groups WHERE state='pending' ORDER BY created_at,id",
+        // The group with the fewest runs first: one that spreads over thousands of memories
+        // does not keep the small new ones waiting.
+        "SELECT * FROM repair_groups WHERE state='pending' ORDER BY generation,created_at,id",
         [],
     )? {
         let group_id = get_str(&group, "id")?;
@@ -1432,15 +1437,17 @@ fn enqueue_night(
         "SELECT * FROM consolidation_nights WHERE id=?",
         [&night],
     )?;
-    let previous = one(
+    // While candidates wait, repairs of existing memories get one run in `REPAIR_TURN`. With none
+    // waiting they get every run, below. A failed repair has had its turn, or repairs that fail
+    // could take one run after another.
+    let mut prefer = true;
+    for row in rows(
         tx.sql(),
-        "SELECT payload FROM jobs WHERE kind='consolidate' ORDER BY rowid DESC LIMIT 1",
-        [],
-    )?;
-    let prefer = previous
-        .map(|row| decode_json(row["payload"].as_str().unwrap()))
-        .transpose()?
-        .is_none_or(|payload| payload["repair_group_id"].as_str().is_none());
+        "SELECT payload FROM jobs WHERE kind='consolidate' ORDER BY rowid DESC LIMIT ?",
+        [REPAIR_TURN - 1],
+    )? {
+        prefer &= decode_json(get_str(&row, "payload")?)?["repair_group_id"].is_null();
+    }
     if prefer && enqueue_repair(tx)? {
         return Ok(true);
     }
