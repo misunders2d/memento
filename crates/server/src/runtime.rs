@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -355,6 +355,7 @@ impl Application {
             let background_services = services.clone();
             let graph = state.graph.clone();
             let queue = state.processing.queue.clone();
+            let recalls = state.status_counts.recalls.clone();
             let pdfium = config.pdfium;
             let thread = thread::Builder::new()
                 .name("memento-startup".into())
@@ -420,7 +421,7 @@ impl Application {
                             .map_err(|_| Error::Unavailable("Search state is unavailable"))? =
                             Some(projection.clone());
                         // Initial HOT build gates background encoding only. Capture/health are already serving.
-                        rebuild_until_ready(&projection, Tier::Hot, &background_services.stop)?;
+                        rebuild_until_ready(&projection, Tier::Hot, &background_services.stop, &recalls)?;
                         if background_services.stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -529,11 +530,12 @@ impl Application {
                             Error::Unavailable("Background worker is unavailable")
                         })? = Some(worker);
                         let cold_projection = projection.clone();
+                        let cold_recalls = recalls.clone();
                         let stop = background_services.stop.clone();
                         let cold_thread = thread::Builder::new()
                             .name("memento-archive".into())
                             .spawn(move || {
-                                let _ = rebuild_until_ready(&cold_projection, Tier::Cold, &stop);
+                                let _ = rebuild_until_ready(&cold_projection, Tier::Cold, &stop, &cold_recalls);
                                 let mut saved = Instant::now();
                                 while !stop.load(Ordering::Acquire) {
                                     // An unreadable backlog is the step's to report and repair.
@@ -547,6 +549,7 @@ impl Application {
                                                 &cold_projection,
                                                 Tier::Cold,
                                                 &stop,
+                                                &cold_recalls,
                                             );
                                         }
                                         drop(step);
@@ -580,6 +583,7 @@ impl Application {
                                     &projection,
                                     Tier::Hot,
                                     &background_services.stop,
+                                    &recalls,
                                 )?;
                             }
                             drop(step);
@@ -663,7 +667,7 @@ pub(crate) fn pause(stop: &AtomicBool, duration: Duration) {
         thread::sleep(Duration::from_millis(20));
     }
 }
-fn rebuild_until_ready(projection: &Projection, tier: Tier, stop: &AtomicBool) -> Result<()> {
+fn rebuild_until_ready(projection: &Projection, tier: Tier, stop: &AtomicBool, recalls: &AtomicUsize) -> Result<()> {
     while !stop.load(Ordering::Acquire) {
         match projection.synchronize(tier) {
             Ok(true) => return Ok(()),
@@ -672,7 +676,7 @@ fn rebuild_until_ready(projection: &Projection, tier: Tier, stop: &AtomicBool) -
             Ok(false) => continue,
             Err(_) => {}
         }
-        match projection.rebuild(tier, stop) {
+        match projection.rebuild_with_recalls(tier, stop, recalls) {
             Ok(()) => return Ok(()),
             Err(_) if !stop.load(Ordering::Acquire) => pause(stop, Duration::from_secs(1)),
             Err(error) => return Err(error),
@@ -747,7 +751,7 @@ mod startup_tests {
                 tx.fence(Tier::Hot)
             })
             .unwrap();
-        rebuild_until_ready(&projection, Tier::Hot, &stop).unwrap();
+        rebuild_until_ready(&projection, Tier::Hot, &stop, &AtomicUsize::new(0)).unwrap();
         assert_eq!(std::fs::metadata(&hot).unwrap().ino(), inode);
         let ready: Value =
             serde_json::from_slice(&std::fs::read(hot.join("checkpoint.json")).unwrap()).unwrap();
