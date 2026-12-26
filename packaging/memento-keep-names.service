@@ -12,6 +12,8 @@ RestartSec=60
 Nice=10
 # Recalls go first at the disk, where its scheduler knows such classes.
 IOSchedulingClass=idle
+# What it reads counts here and not in Memento's container; over this, its oldest pages go.
+MemoryMax=1300M
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes
