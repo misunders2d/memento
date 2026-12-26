@@ -32,11 +32,11 @@ struct State {
     warned: Option<Instant>,
     forgotten: i64,
     chats: HashMap<i64, Chat>,
-    interrupted: Option<i64>,
 }
 
 #[derive(Default)]
 struct Chat {
+    interrupted: bool,
     cursor: i64,
     latest: i64,
     through: i64,
@@ -267,14 +267,13 @@ impl State {
         )?;
         if self.forgotten != forgotten {
             self.chats.clear();
-            self.interrupted = None;
             self.forgotten = forgotten;
         }
         let mut groups = rows(db,&format!("SELECT p.rowid position,p.source,p.conversation_id,
             coalesce(h.live_seq,p.seq) cursor,p.latest_seq,p.latest_at,p.compact_through {PROGRESS}
             WHERE p.latest_seq>p.seq AND p.latest_seq>coalesce(h.live_seq,p.seq) ORDER BY p.latest_seq DESC"),[])?;
         // Reuse settled decisions before spending the budget on fresh reads.
-        // Retry the interrupted lookup last, preserving newest-first within each group.
+        // Retry interrupted lookups last, preserving newest-first within each group.
         groups.sort_by_cached_key(|g| {
             let pos = g["position"].as_i64().unwrap();
             match self.chats.get(&pos) {
@@ -285,7 +284,7 @@ impl State {
                 {
                     0
                 }
-                _ if self.interrupted == Some(pos) => 2,
+                Some(c) if c.interrupted => 2,
                 _ => 1,
             }
         });
@@ -320,7 +319,7 @@ impl State {
             ];
             // Publish both ends together. A timeout on either lookup leaves
             // the old keys intact, so the next observation retries it.
-            self.interrupted = Some(pos);
+            chat.interrupted = true;
             let tail = if (latest, through) != (chat.latest, chat.through) || cursor < chat.cursor {
                 last.query_row(args, Edge::read).optional()?
             } else {
@@ -331,8 +330,8 @@ impl State {
                 _ if tail.is_none() => None,
                 _ => first.query_row(args, Edge::read).optional()?,
             };
-            self.interrupted = None;
             *chat = Chat {
+                interrupted: false,
                 cursor,
                 latest,
                 through,
@@ -526,8 +525,18 @@ mod tests {
                 SELECT source,conversation_id,max(seq),max(captured_at),max(seq) FROM episodes WHERE conversation_id='slow';"#)?;
             Ok(())
         })?;
-        for held in [40, 41] {
+        for (held, unknown) in [(40, 1), (41, 2)] {
             if held == 41 {
+                // A second slow read interrupts the next pass before it can
+                // retry the first. Both must yield to the fresh conversation.
+                store.write(|tx| {
+                    tx.sql().execute_batch("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+                        SELECT 'b'||id,source,'b'||event_id,'second',kind,text,occurred_at,metadata,captured_at FROM episodes WHERE conversation_id='slow';
+                        INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+                        SELECT source,conversation_id,max(seq),max(captured_at),max(seq) FROM episodes WHERE conversation_id='second';")?;
+                    Ok(())
+                })?;
+                assert_eq!(observe(&mut state, true)?.unknown, 2);
                 store.write(|tx| {
                     tx.sql().execute_batch("INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
                         SELECT source,conversation_id,seq,captured_at,seq FROM episodes WHERE seq=41;")?;
@@ -536,12 +545,13 @@ mod tests {
             }
             let admission = observe(&mut state, true)?;
             assert_eq!(admission.held(), held);
-            assert_eq!(admission.unknown, 1);
+            assert_eq!(admission.unknown, unknown);
             let mut groups = store.read(|tx| rows(tx.sql(), "SELECT rowid position,conversation_id,seq cursor,latest_seq,latest_at,compact_through FROM processing_progress", []))?;
             admission.order(&mut groups, at, &[0; 3])?;
-            assert_eq!(groups.len(), 1);
+            assert_eq!(groups.len(), unknown);
             assert_eq!(groups[0]["conversation_id"], "slow");
         }
+        assert_eq!(observe(&mut state, false)?.held(), 43);
         Ok(())
     }
 
