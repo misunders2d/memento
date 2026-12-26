@@ -156,7 +156,7 @@ impl<'a> Hydrations<'a> {
     }
 }
 /// Pictures from chats in the answer to an ordinary question.
-const PICTURES: i32 = 3;
+const PICTURES: i32 = 1;
 /// Hits whose memories are read only if the result gets to them.
 #[derive(Default)]
 struct Waiting {

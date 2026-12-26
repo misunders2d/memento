@@ -37,10 +37,10 @@ fn pictures_from_chats_come_last_and_only_when_asked_for() {
     let found = ids(&explicit);
     // Words take every place they can fill, however near the pictures are.
     assert_eq!(found[..4], facts[..]);
-    assert_eq!(found[4..], pictures[..2]);
+    assert_eq!(found[4..], pictures[..1]);
     assert_eq!(ids(&f.recall("quartz", 4, false, None)), facts);
-    // Of the places left over, an ordinary question gives them only a few.
-    assert_eq!(ids(&f.recall("quartz", 10, false, None))[4..], pictures[..3]);
+    // Of the places left over, an ordinary question gives them only one.
+    assert_eq!(ids(&f.recall("quartz", 10, false, None))[4..], pictures[..1]);
     let automatic = f.recall("quartz", 6, true, None);
     assert!(automatic.iter().all(|r| r["type"] != "media"), "{automatic:?}");
     assert!(facts.iter().all(|id| ids(&automatic).contains(id)), "{automatic:?}");
