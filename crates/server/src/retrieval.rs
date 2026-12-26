@@ -121,7 +121,7 @@ impl<'a> Hydrations<'a> {
         let part = tx
             .sql()
             .prepare_cached(
-                "SELECT s.node_id,s.modality,f.sha256,s.modality='image' AND s.page IS NULL AND trim(s.text)='' AND \
+                "SELECT s.node_id,s.modality,f.sha256,s.modality='image' AND s.page IS NULL AND trim(s.text,char(9,10,13,32))='' AND \
                 EXISTS(SELECT 1 FROM captured_media c WHERE c.node_id=s.node_id) FROM segments s JOIN media_files f ON f.node_id=s.node_id WHERE s.id=?",
             )?
             .query_row([segment], |r| {
@@ -1181,11 +1181,12 @@ impl Retrieval {
             }
             output = Self::beside_messages(output, first, rest, older, limit, limit - kept);
         }
-        // Words first, also among the rows that kept their rank.
+        // Words first: a picture that kept its place is still shown after them.
         output.sort_by_key(captured_image);
         if !request.automatic && !pictures.is_empty() && output.len() < limit {
             pictures.sort_by(primary_order);
             let mut last = Emitter::new(output);
+            last.media = last.output.iter().filter(|row| captured_image(row)).count() as i32;
             for picture in pictures {
                 if last.output.len() >= limit || last.media >= PICTURES {
                     break;
@@ -1839,8 +1840,8 @@ impl Retrieval {
         Ok(())
     }
     /// Whether this row waits until all words have their places: a picture from a chat has to be
-    /// opened before it says anything. One whose name was asked for keeps its rank, and so do
-    /// all with `effort=deep`, where passages would leave them no place.
+    /// opened before it says anything. One whose name was asked for keeps its place, and so do
+    /// all with `effort=deep`, where passages would leave them none.
     fn set_aside(inputs: &PassInputs<'_, '_, '_>, row: &Value, and_targets: &HashSet<String>) -> Result<bool> {
         Ok(inputs.request.effort != "deep" && !and_targets.contains(key(row)) && inputs.hydrated.picture(inputs.tx, row)?)
     }

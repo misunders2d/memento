@@ -88,7 +88,7 @@ fn a_message_gets_its_place_before_a_picture() {
 }
 
 #[test]
-fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_rank() {
+fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_place() {
     let mut f = Fixture::new();
     let pictures: Vec<_> = (0..3).map(|n| chat_picture(&f, n, 0.95 - n as f32 / 100.)).collect();
     for n in 0..4 {
@@ -97,6 +97,9 @@ fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_rank() {
     for limit in [2, 4] {
         assert!(ids(&f.recall(&format!("{:064}", 1), limit, false, None)).contains(&pictures[1]), "limit {limit}");
     }
+    // It is the one picture of that answer.
+    let named = ids(&f.recall(&format!("{:064}", 1), 10, false, None));
+    assert_eq!(named.iter().filter(|id| pictures.contains(id)).collect::<Vec<_>>(), [&pictures[1]], "{named:?}");
     searchable(&f);
     // More messages than places: with `deep` they would leave the pictures none.
     for n in 0..12 {
