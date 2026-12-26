@@ -1140,7 +1140,7 @@ impl Retrieval {
         // A Hot result the archive cut replaces gets no additions (they would only spend the
         // archive cut's time).
         if additive_enabled() && !(need_archive && !archive) {
-            Self::additive(&inputs, allowed, &mut emit, &found, &or_only, cached_or.as_deref(), reserve);
+            Self::additive(&inputs, allowed, &mut emit, (&found, &population), &or_only, cached_or.as_deref(), reserve);
             timings.lap(Stage::Additive, clock);
             timings.absorb_notes(false);
         }
@@ -1222,7 +1222,7 @@ impl Retrieval {
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
         emit: &mut Emitter,
-        found: &BTreeMap<String, Value>,
+        found: anchors::PreviousNames<'_>,
         or_only: &HashSet<String>,
         cached_or: Option<&[(String, String, i64)]>,
         reserve: usize,
@@ -1241,7 +1241,7 @@ impl Retrieval {
         inputs: &PassInputs<'_, '_, '_>,
         allowed: Option<&str>,
         emit: &mut Emitter,
-        found: &BTreeMap<String, Value>,
+        found: anchors::PreviousNames<'_>,
         or_only: &HashSet<String>,
         cached_or: Option<&[(String, String, i64)]>,
         soft: Instant,

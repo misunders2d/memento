@@ -1,6 +1,7 @@
 //! Literal name context; partial-name relevance never establishes identity.
 mod connections;
 mod first_name;
+mod ranks;
 use crate::records::{self, merge, one, rows};
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, legacy_only, visible_sql};
 use memento_core::{Error, Result};
@@ -189,6 +190,7 @@ pub struct Legacy {
 /// Unrelated growth only raises it, so it can only return a name to main's order.
 #[derive(Default)]
 pub(crate) struct NamePopulation {
+    reads: ranks::Reads,
     /// The exact threshold max(16, eligible/100), once known on this read snapshot.
     threshold: Option<i64>,
     /// What this snapshot has learned about the eligible count without the full exception read.
@@ -587,7 +589,7 @@ fn a_memory_changed_thousands_of_times_costs_a_name_no_more_than_one_changed_onc
                     false
                 }));
                 let until = Instant::now() + std::time::Duration::from_secs(20);
-                let named = exact(db, &tokens("quillmark yard"), None, &mut BTreeMap::new(), &mut false, until)?;
+                let named = exact(db, &tokens("quillmark yard"), None, &mut BTreeMap::new(), &mut false, until, &ranks::Reads::default())?;
                 let names = steps.swap(0, Ordering::Relaxed);
                 let part = partials(db, "about yard", &[1.0; 768], None, -1.0, &mut NamePopulation::default(), false)?;
                 let half_known = steps.swap(0, Ordering::Relaxed);
@@ -1065,7 +1067,7 @@ pub fn legacy_until(
     let request = tokens(query);
     let mut aliases = BTreeMap::new();
     let mut partial_view = false;
-    let found = exact(db, &request, scope, &mut aliases, &mut partial_view, until)?;
+    let found = exact(db, &request, scope, &mut aliases, &mut partial_view, until, &out.population.reads)?;
     out.found = found.clone();
     let spelled = spellings(found.values());
     let mut ordered = found.into_values().collect::<Vec<_>>();
@@ -1131,16 +1133,17 @@ pub fn early_context(
     let (rows, _) = fill_in(db, query, scope, None, &HashSet::new(), limit.min(2), until, true, true)?;
     Ok(rows)
 }
+pub(crate) type PreviousNames<'a> = (&'a BTreeMap<String, Value>, &'a NamePopulation);
 /// Name offers for the additive phase (J2): exact names the whole prompt contains that main's
 /// selection did not deliver (found only past its token/bm25 window, or left over its
 /// budget), in main's anchor order and rendering, at most `want`. Parked entries are never
 /// offered here (J11 holds at most one, chosen by the main selection). The whole-prompt
 /// index is used only when ready; its state is returned for coverage reporting.
-pub fn fill(
+pub(crate) fn fill(
     db: &Connection,
     query: &str,
     scope: Option<&str>,
-    legacy_found: Option<&BTreeMap<String, Value>>,
+    legacy_found: Option<PreviousNames<'_>>,
     skip: &HashSet<String>,
     want: usize,
     until: std::time::Instant,
@@ -1157,7 +1160,7 @@ fn fill_in(
     db: &Connection,
     query: &str,
     scope: Option<&str>,
-    legacy_found: Option<&BTreeMap<String, Value>>,
+    legacy_found: Option<PreviousNames<'_>>,
     skip: &HashSet<String>,
     want: usize,
     until: std::time::Instant,
@@ -1170,7 +1173,9 @@ fn fill_in(
     let lookup = crate::name_index::lookup(db, &request, shortest, until)?;
     let mut found = BTreeMap::<String, (Value, bool)>::new();
     if let crate::name_index::Lookup::Ready(proposed) = &lookup {
-        for (id, row) in resolve(db, &request, scope, proposed)? {
+        let fresh = ranks::Reads::default();
+        let reads = legacy_found.map_or(&fresh, |(_, population)| &population.reads);
+        for (id, row) in resolve_with_aliases(db, &request, scope, proposed, None, None, reads)? {
             // Single words can be ordinary prose or ambiguous across aliases and types; an entry
             // the prompt also names by its own single word is one.
             let own = tokens(row["text"].as_str().unwrap_or(""));
@@ -1180,7 +1185,7 @@ fn fill_in(
         }
     }
     // Main's own rows keep their spelling and alias label.
-    if let Some(legacy_found) = legacy_found {
+    if let Some((legacy_found, _)) = legacy_found {
         for (id, row) in legacy_found {
             found.insert(id.clone(), (row.clone(), false));
         }
@@ -1303,6 +1308,7 @@ fn exact(
     named_aliases: &mut BTreeMap<String, Vec<String>>,
     partial_view: &mut bool,
     until: Instant,
+    reads: &ranks::Reads,
 ) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -1335,6 +1341,7 @@ fn exact(
             &proposed,
             Some(named_aliases),
             Some(&window),
+            reads,
         )?;
         note(Stage::NamesLoad, at);
         return Ok(found);
@@ -1350,7 +1357,7 @@ fn exact(
         "{entity} AND n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) AND {} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id) AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id)",
         visible_sql("n.id")
     );
-    let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
+    let count = reads.count();
     let node = format!(
         "SELECT {},{count},?3 AS alias,'durable' AS tier FROM node_versions n WHERE n.id=?1 AND n.version=?2",
         records::NODE_SUMMARY
@@ -1396,21 +1403,21 @@ fn exact(
         }
     }
     at = note(Stage::NamesLoad, at);
-    let candidate = "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.id=?1";
-    let posted = rows(
-        db,
-        &format!(
-            "SELECT c.id,c.text FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
-        ),
-        params![matched, scope],
-    );
+    let date = reads.date();
+    let candidate = format!("SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,{date} FROM candidates c WHERE c.id=?1");
+    let posted = reads.candidates(db, params![matched, scope], |active| format!(
+            "SELECT c.id,c.text FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND c.kind='entity' AND {active} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
+    ));
     at = note(Stage::NamesPosting, at);
     for row in posted? {
         let id = row["id"].as_str().unwrap();
         if contained(row["text"].as_str().unwrap_or(""), request) && !found.contains_key(id) {
-            let full = one(db, candidate, [id])?;
+            let full = one(db, &candidate, [id])?;
             found.insert(id.to_owned(), full.ok_or_else(missing)?);
         }
+    }
+    for item in found.values_mut() {
+        reads.rank(db, item)?;
     }
     note(Stage::NamesLoad, at);
     Ok(found)
@@ -1424,13 +1431,13 @@ fn visible_node() -> String {
 }
 /// The current, visible, in-scope, unmerged and unforgotten entity rows among the proposed node
 /// version rowids (a JSON array), light columns only.
-fn live_nodes(db: &Connection, rowids: &str, scope: Option<&str>) -> Result<Vec<Value>> {
+fn live_nodes(db: &Connection, rowids: &str, scope: Option<&str>, count: &str) -> Result<Vec<Value>> {
     let visible = visible_node();
     rows(
         db,
         &format!(
             "SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,NULL AS alias,'durable' AS tier,\
-            (SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count \
+            {count} \
             FROM node_versions n WHERE n.rowid IN (SELECT value FROM json_each(?1)) AND {visible} ORDER BY n.id"
         ),
         params![rowids, scope],
@@ -1438,13 +1445,14 @@ fn live_nodes(db: &Connection, rowids: &str, scope: Option<&str>) -> Result<Vec<
 }
 /// Re-reads every proposed row on this cut under the live rules; containment is checked
 /// on the live spelling.
+#[cfg(test)]
 fn resolve(
     db: &Connection,
     request: &[String],
     scope: Option<&str>,
     proposed: &[(crate::name_index::Kind, i64)],
 ) -> Result<BTreeMap<String, Value>> {
-    resolve_with_aliases(db, request, scope, proposed, None, None)
+    resolve_with_aliases(db, request, scope, proposed, None, None, &ranks::Reads::default())
 }
 fn resolve_with_aliases(
     db: &Connection,
@@ -1453,6 +1461,7 @@ fn resolve_with_aliases(
     proposed: &[(crate::name_index::Kind, i64)],
     mut named_aliases: Option<&mut BTreeMap<String, Vec<String>>>,
     window: Option<&HashSet<&str>>,
+    reads: &ranks::Reads,
 ) -> Result<BTreeMap<String, Value>> {
     let mut found = BTreeMap::new();
     if proposed.is_empty() {
@@ -1477,8 +1486,9 @@ fn resolve_with_aliases(
         }
     };
     // One live read per source over every proposed row; containment re-checked on live text.
+    let count = reads.count();
     if let Some(node_ids) = ids(Kind::Node)? {
-        for row in live_nodes(db, &node_ids, scope)? {
+        for row in live_nodes(db, &node_ids, scope, count)? {
             let id = row["id"].as_str().unwrap().to_owned();
             let text = row["text"].as_str().unwrap_or("");
             if in_window(text) && contained(text, request) {
@@ -1523,7 +1533,7 @@ fn resolve_with_aliases(
                 "WITH RECURSIVE seed(rank,source,alias) AS (SELECT json_extract(value,'$.rank'),json_extract(value,'$.source'),json_extract(value,'$.text') FROM json_each(?1)), \
                 canonical(rank,alias,target,depth) AS (SELECT s.rank,s.alias,m.target,0 FROM seed s CROSS JOIN entity_merges m ON m.source=s.source \
                 UNION ALL SELECT c.rank,c.alias,m.superseded_by,c.depth+1 FROM canonical c CROSS JOIN node_versions m ON m.id=c.target AND m.state IN ('merged','refined') AND m.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=c.target) WHERE m.superseded_by IS NOT NULL AND c.depth<64) \
-                SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count,a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE {visible} ORDER BY a.rank,n.id"
+                SELECT n.id,n.version,n.type,substr(n.text,1,240) AS text,a.alias AS alias,'durable' AS tier,{count},a.rank AS rank FROM canonical a CROSS JOIN node_versions n ON n.id=a.target AND n.version=(SELECT max(v.version) FROM node_versions v WHERE v.id=a.target) WHERE {visible} ORDER BY a.rank,n.id"
             );
             let mut per_alias = std::collections::HashMap::<i64, usize>::new();
             for mut row in rows(db, &canonical, params![seeds, scope])? {
@@ -1550,10 +1560,11 @@ fn resolve_with_aliases(
         }
     }
     if let Some(cand_ids) = ids(Kind::Candidate)? {
-        let candidates = format!(
-            "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY c.id"
-        );
-        for row in rows(db, &candidates, params![cand_ids, scope])? {
+        let date = reads.date();
+        let candidates = reads.candidates(db, params![cand_ids, scope], |active| format!(
+            "SELECT c.id,c.type,c.text,c.scope,'candidate' AS tier,{date} FROM candidates c WHERE c.rowid IN (SELECT value FROM json_each(?1)) AND c.kind='entity' AND {active} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY c.id"
+        ))?;
+        for row in candidates {
             let id = row["id"].as_str().unwrap().to_owned();
             let text = row["text"].as_str().unwrap_or("");
             if in_window(text) && contained(text, request) {
@@ -1561,16 +1572,18 @@ fn resolve_with_aliases(
             }
         }
     }
+    for item in found.values_mut() {
+        reads.rank(db, item)?;
+    }
     Ok(found)
 }
 /// The full durable summary row (as the name lookup returned it before J2) for one pick.
 fn summary(db: &Connection, item: &Value) -> Result<Value> {
     let sql = format!(
-        "SELECT {},(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS \
-        evidence_count,?3 AS alias,'durable' AS tier FROM node_versions n WHERE n.id=?1 AND n.version=?2",
+        "SELECT {},?4 AS evidence_count,?3 AS alias,'durable' AS tier FROM node_versions n WHERE n.id=?1 AND n.version=?2",
         records::NODE_SUMMARY
     );
-    one(db, &sql, params![item["id"].as_str(), item["version"].as_i64(), item["alias"].as_str()])?
+    one(db, &sql, params![item["id"].as_str(), item["version"].as_i64(), item["alias"].as_str(), item["evidence_count"].as_i64()])?
         .ok_or(Error::Unavailable("Entity name row is unavailable"))
 }
 fn durable(
@@ -1926,7 +1939,8 @@ fn partials(
     let eligible = format!(
         "{entity} AND {active} AND NOT EXISTS(SELECT 1 FROM entity_merges m WHERE m.source=n.id)"
     );
-    let count = "(SELECT count(*) FROM graph_evidence g WHERE g.target=n.id AND g.version=n.version) AS evidence_count";
+    let reads = &population.reads;
+    let count = reads.count();
     let mut found = BTreeMap::<String, (Value, HashSet<String>, bool)>::new();
     let mut collect = |row: Value, name: &str| {
         let name = tokens(&possessive_free(name_head(name), automatic));
@@ -1982,13 +1996,10 @@ fn partials(
         collect(row, &alias);
     }
     let at = Instant::now();
-    let posted = rows(
-        db,
-        &format!(
-            "SELECT c.id,1 AS version,c.type,c.text,c.text AS name,c.scope,'candidate' AS tier,(SELECT max(julianday(e.occurred_at)) FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=c.id AND g.version=1 AND e.occurred_at IS NOT NULL) AS source_at FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND (?3 IS NULL OR substr(?3,candidate_fts.rowid,1)=x'01') AND c.kind='entity' AND {ACTIVE_CANDIDATE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
-        ),
-        params![matched, scope, candidates],
-    );
+    let date = reads.date();
+    let posted = reads.candidates(db, params![matched, scope, candidates], |active| format!(
+            "SELECT c.id,1 AS version,c.type,c.text,c.text AS name,c.scope,'candidate' AS tier,{date} FROM candidate_fts JOIN candidates c ON c.id=candidate_fts.id WHERE candidate_fts MATCH ?1 AND (?3 IS NULL OR substr(?3,candidate_fts.rowid,1)=x'01') AND c.kind='entity' AND {active} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(c.scope) WHERE value=?2)) ORDER BY bm25(candidate_fts),c.id LIMIT 64"
+    ));
     note(Stage::PartialPosting, at);
     for row in posted? {
         let name = row["name"].as_str().unwrap().to_owned();
@@ -2048,14 +2059,18 @@ fn partials(
         if !norm.is_finite() || norm <= 0. || !cosine.is_finite() || cosine < floor {
             continue;
         }
-        let at = Instant::now();
-        let only = legacy_only(db, id, version);
-        note(Stage::PartialVectors, at);
-        if only? {
+        let legacy = || {
+            let at = Instant::now();
+            let only = legacy_only(db, id, version);
+            note(Stage::PartialVectors, at);
+            only
+        };
+        // Keep both gates ahead of ambiguity counting. The fast path avoids
+        // loading original episodes for names with no rare word in common.
+        let defer_legacy = population.reads.enabled;
+        if !defer_legacy && legacy()? {
             continue;
         }
-        // A name that cannot clear the vector gate cannot consume a slot or affect ambiguity.
-        // Check it before potentially scanning postings or reading the eligible population.
         let mut rare = Vec::new();
         for token in &overlap {
             if !rarity.contains_key(token) {
@@ -2068,10 +2083,13 @@ fn partials(
                 rare.push(token.clone());
             }
         }
-        if rare.is_empty() {
+        if rare.is_empty() || (defer_legacy && legacy()?) {
             continue;
         }
         item.as_object_mut().unwrap().remove("name");
+        let at = Instant::now();
+        population.reads.rank(db, &mut item)?;
+        note(Stage::PartialPosting, at);
         result.push(Partial {
             item,
             rare,
@@ -3392,7 +3410,7 @@ mod name_anchor_scale {
                     let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
                     let free = 2usize.saturating_sub(out.len());
                     let until = Instant::now() + Duration::from_secs(5);
-                    out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until, true)?.0);
+                    out.extend(fill(db, &prompt, None, Some((&legacy.found, &legacy.population)), &delivered, free, until, true)?.0);
                     Ok(out)
                 })
                 .unwrap();
@@ -3467,7 +3485,7 @@ mod name_anchor_scale {
                 let delivered = out.iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
                 let free = 2usize.saturating_sub(out.len());
                 let until = Instant::now() + Duration::from_secs(5);
-                out.extend(fill(db, &prompt, None, Some(&legacy.found), &delivered, free, until, true)?.0);
+                out.extend(fill(db, &prompt, None, Some((&legacy.found, &legacy.population)), &delivered, free, until, true)?.0);
                 Ok(out)
             };
             let (main_t, main) = store.read(|tx| Ok(best(tx.sql(), &|| full(tx.sql())))).unwrap();

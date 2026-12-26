@@ -162,7 +162,7 @@ fn resolve_identity(
     }
     let spells = |text: &str| collision_tokens(text).contains(key);
     // Entities: every current visible one that spells the word, in any position, gloss included.
-    let entities = live_nodes(db, &rowids(&proposed, Kind::Node), scope)?
+    let entities = live_nodes(db, &rowids(&proposed, Kind::Node), scope, super::ranks::Reads::default().count())?
         .into_iter()
         .filter(|row| spells(row["text"].as_str().unwrap_or("")))
         .collect::<Vec<_>>();

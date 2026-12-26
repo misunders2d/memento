@@ -2,6 +2,8 @@
 
 Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is binding.
 
+Set `MEMENTO_FAST_NAME_READS=1` on the service to reuse candidate dates and check forgotten sources once per name lookup snapshot. Missing or stale dates and large changes fall back to the original queries. Unset the flag to restore the original read path. No migration or rebuild is needed.
+
 Name rarity uses a conservative bound on hidden media. Store open counts indexed captures lacking an existing episode reference. Writer-local temporary triggers widen the bound on publication without a source or possible reference loss, including replacement by rowid. Readers check forgotten targets, shared blobs and forgotten-source references on their own snapshot. Ambiguous cases still use the exact visibility query.
 
 Raw passage discovery uses FTS5 rank and episode ID, then reads the original evidence once for each selected passage. The history endpoint keeps its own excerpts. Recall loads source dates, decay and feedback in groups tied on relevance and score. Each tie is complete before ordering by the remaining fields. After the response fills, lower groups need no details. The timing count `finished` reflects rows actually completed.
