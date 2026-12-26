@@ -54,7 +54,7 @@ fn deadline<T: std::fmt::Debug>(result: &Result<T>) -> bool {
 }
 
 #[test]
-fn glance_effort_changes_one_look_without_rebuilding_v7() {
+fn glance_effort_changes_one_look_without_rebuilding_v8() {
     const SETTING: &str = "MEMENTO_ARCHIVE_GLANCE_EFFORT";
     const FIXTURE: &str = "MEMENTO_TEST_GLANCE_DIR";
     let Some(path) = std::env::var_os(FIXTURE) else {
@@ -62,7 +62,7 @@ fn glance_effort_changes_one_look_without_rebuilding_v7() {
         let dir = tempfile::tempdir().unwrap();
         for setting in [None, Some("128"), Some(""), Some("8"), Some("900")] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "archive_search_tests::glance_effort_changes_one_look_without_rebuilding_v7"])
+            child.args(["--exact", "archive_search_tests::glance_effort_changes_one_look_without_rebuilding_v8"])
                 .env(FIXTURE, dir.path().join("data"))
                 .env("MEMENTO_SPEECH_ONLY", "1")
                 .env_remove(SETTING);
@@ -71,7 +71,7 @@ fn glance_effort_changes_one_look_without_rebuilding_v7() {
             }
             assert!(child.status().unwrap().success(), "setting {setting:?}");
         }
-        assert!(dir.path().join("data/search/cold-speech-v7-000/edge").is_dir());
+        assert!(dir.path().join("data/search/cold-speech-v8-000/edge").is_dir());
         return;
     };
     let store = Store::open(path).unwrap();

@@ -19,7 +19,7 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v7-{}{}{}",
+        "cold-speech-v8-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
