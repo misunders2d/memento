@@ -4,7 +4,7 @@ mod first_name;
 use crate::records::{self, merge, one, rows};
 use memento_ann::eligibility::{ACTIVE_CANDIDATE, legacy_only, visible_sql};
 use memento_core::{Error, Result};
-use memento_domain::unicode::{name_contained as contained, name_tokens as tokens};
+use memento_domain::unicode::{has_name_token, name_contained as contained, name_tokens as tokens};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use crate::recall_timings::{Stage, note};
@@ -1021,7 +1021,7 @@ fn read_common_word(
     let mut count = 0;
     let df = |cap: i64| -> Result<i64> {
         while let Some(row) = rows.next()? {
-            if tokens(&row.get::<_, String>(0)?).iter().any(|t| t == token) {
+            if has_name_token(row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?, token) {
                 count += 1;
                 if count >= cap {
                     break;

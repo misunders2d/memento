@@ -35,8 +35,12 @@ fn pictures_from_chats_come_last_and_only_when_asked_for() {
         .collect();
     let explicit = f.recall("quartz", 6, false, None);
     let found = ids(&explicit);
-    assert_eq!(found[..3], facts[..3]);
-    assert_eq!(found[3..], pictures[..3]);
+    // Words take every place they can fill, however near the pictures are.
+    assert_eq!(found[..4], facts[..]);
+    assert_eq!(found[4..], pictures[..1]);
+    assert_eq!(ids(&f.recall("quartz", 4, false, None)), facts);
+    // Of the places left over, an ordinary question gives them only one.
+    assert_eq!(ids(&f.recall("quartz", 10, false, None))[4..], pictures[..1]);
     let automatic = f.recall("quartz", 6, true, None);
     assert!(automatic.iter().all(|r| r["type"] != "media"), "{automatic:?}");
     assert!(facts.iter().all(|id| ids(&automatic).contains(id)), "{automatic:?}");
@@ -68,4 +72,41 @@ fn a_document_page_read_as_a_picture_is_no_undescribed_picture() {
         assert_eq!(ids(&f.recall("quartz", 6, false, None))[0], document, "{words} {page:?}");
         assert!(ids(&f.recall("quartz", 6, true, None)).contains(&document), "{words} {page:?}");
     }
+}
+
+#[test]
+fn a_message_gets_its_place_before_a_picture() {
+    let f = Fixture::new();
+    let pictures: Vec<_> = (0..3).map(|n| chat_picture(&f, n, 0.99 - n as f32 / 100.)).collect();
+    searchable(&f);
+    let message = say(&f, "said", "chat", "user", "remind me when the quartz gate opens, I always forget");
+    for limit in [1, 2, 6] {
+        let rows = ask(&f, "remind me when the quartz gate opens", "normal", limit);
+        assert_eq!(rows[0]["episode_id"], message, "limit {limit}: {rows:?}");
+        assert_eq!(rows[1..].iter().map(key).collect::<Vec<_>>(), pictures[..limit.min(2) - 1].iter().collect::<Vec<_>>(), "limit {limit}");
+    }
+}
+
+#[test]
+fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_place() {
+    let mut f = Fixture::new();
+    let pictures: Vec<_> = (0..3).map(|n| chat_picture(&f, n, 0.95 - n as f32 / 100.)).collect();
+    for n in 0..4 {
+        f.add(&format!("Quartz fact number {n}"), "knowledge", "2026-10-20T00:00:00Z", 0.5, 0.9 - n as f32 / 100., "personal");
+    }
+    for limit in [2, 4] {
+        for query in [format!("{:064}", 1), format!("what was in {:064}.png again", 1)] {
+            assert!(ids(&f.recall(&query, limit, false, None)).contains(&pictures[1]), "limit {limit}: {query}");
+        }
+    }
+    // It is the one picture of that answer.
+    let named = ids(&f.recall(&format!("{:064}", 1), 10, false, None));
+    assert_eq!(named.iter().filter(|id| pictures.contains(id)).collect::<Vec<_>>(), [&pictures[1]], "{named:?}");
+    searchable(&f);
+    // More messages than places: with `deep` they would leave the pictures none.
+    for n in 0..12 {
+        say(&f, &format!("said{n}"), &format!("chat{n}"), "user", &format!("the quartz gate opens at hour {n}"));
+    }
+    let found = ask(&f, "when the quartz gate opens", "deep", 10);
+    assert!(pictures.iter().all(|id| found.iter().any(|row| key(row) == id)), "{found:?}");
 }
