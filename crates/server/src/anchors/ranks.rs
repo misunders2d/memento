@@ -173,6 +173,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rare_word_does_not_admit_an_instruction_as_a_second_match() -> Result<()> {
+        let (_dir, store, live) = population_store(&[]);
+        store.write(|tx| {
+            let db = tx.sql();
+            db.execute_batch(
+                "INSERT INTO episodes(seq,id,source,event_id,conversation_id,kind,text,metadata,captured_at)
+                 VALUES (2,'legacy','native:fixture:codex','e','c','developer','rule','{}','2026-01-01');
+                 INSERT INTO node_versions VALUES
+                    ('one',1,'c0','project','Meadow East','active',NULL,NULL,NULL,0,'[]'),
+                    ('two',1,'c0','project','Meadow West','active',NULL,NULL,NULL,0,'[]');
+                 INSERT INTO vector_items(target,kind,version) SELECT id,'node',1 FROM node_versions;",
+            )?;
+            let vector = 1f32.to_le_bytes().repeat(768);
+            db.execute("INSERT INTO vector_blobs(seq,embedding,current,generation,tier) SELECT seq,?,1,0,'hot' FROM vector_items", [vector])?;
+            db.execute("INSERT INTO graph_evidence VALUES ('one',1,?,0,1,'P'),('two',1,'legacy',0,1,'r')", [&live])?;
+            Ok(())
+        })?;
+        store.read(|tx| {
+            for enabled in [false, true] {
+                let mut population = NamePopulation::default();
+                population.reads.enabled = enabled;
+                let found = partials(
+                    tx.sql(),
+                    "meadow",
+                    &[1.; 768],
+                    None,
+                    0.,
+                    &mut population,
+                    false,
+                )?;
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].item["id"], "one");
+                assert_eq!(found[0].item["evidence_count"], 1);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn stale_missing_and_forgotten_dates_keep_the_original_order() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = memento_core::Store::open(dir.path().join("data"))?;
