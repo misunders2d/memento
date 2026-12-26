@@ -116,6 +116,13 @@ impl Projection {
             at.merged = true;
             return at.save(&shard.path);
         }
+        // The index keeps its settings on disk: a merge that was killed left the larger limit.
+        let (native, _) = shard.current()?;
+        let usual = config_for(Tier::Cold).optimizers.ok_or_else(unavailable)?;
+        if native.config().optimizers.as_ref().map(|o| o.max_segment_size) != Some(usual.max_segment_size) {
+            edge(native.set_optimizers_config(usual))?;
+        }
+        drop(native);
         let until = Instant::now() + SLICE;
         let mut reader = Reader::default();
         while let Some(from) = at.next
@@ -298,7 +305,14 @@ mod tests {
         let kept: i64 = store.read(|tx| Ok(tx.sql().query_row("SELECT count(*) FROM vector_blobs", [], |r| r.get(0))?)).unwrap();
         assert_eq!(kept, 5);
         index.drop_unsaid.store(false, Ordering::Relaxed);
+        // As a killed merge leaves it.
+        let limit = |index: &Projection| index.cold.current().unwrap().0.config().optimizers.clone().unwrap();
+        let usual = limit(&index);
+        let native = index.cold.current().unwrap().0;
+        native.set_optimizers_config(EdgeOptimizersConfig { max_segment_size: Some(MERGED), ..usual.clone() }).unwrap();
+        drop(native);
         work(&index);
+        assert_eq!(limit(&index).max_segment_size, usual.max_segment_size);
         assert_eq!(found(&index), BTreeSet::from([1, 2, 3, 4, 5]));
     }
 }
