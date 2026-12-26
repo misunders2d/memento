@@ -29,6 +29,8 @@ pub struct Span {
     pub start: usize,
     pub end: usize,
     pub peer: Option<String>,
+    // Another part of the same occurrence after an embedded block.
+    continuation: bool,
 }
 
 #[derive(Default)]
@@ -216,6 +218,7 @@ impl Speech {
                         start,
                         end: start + raw.len(),
                         peer: None,
+                        continuation: false,
                     });
                     self.framed.push(start..start + raw.len());
                 }
@@ -381,6 +384,29 @@ fn untrusted(body: &str) -> Vec<Range<usize>> {
     spans
 }
 
+fn user_content(body: &str) -> &str {
+    let plain = body.trim_start();
+    let content = plain
+        .split_once('\n')
+        .filter(|(line, _)| {
+            line.starts_with("[T3 Code: the agent in T3 thread ")
+                && line
+                    .trim_end()
+                    .ends_with(" sent this message, not the user.]")
+        })
+        .map_or(body, |(_, rest)| rest.trim_start());
+    if content
+        .trim_start()
+        .starts_with("Read the message with t3_thread_read {")
+        || content
+            .trim_start()
+            .starts_with("Delegated task finished. Read the result with task_status {")
+    {
+        return "";
+    }
+    content
+}
+
 fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     let selected = select(kind, text);
     if kind != "user" || selected.is_empty() || !text.contains('[') {
@@ -388,6 +414,7 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     }
     let mut out = Vec::new();
     for span in selected {
+        let first = out.len();
         let body = &text[span.start..span.end];
         let blocks = if body.contains("[BEGIN UNTRUSTED ") {
             untrusted(body)
@@ -427,12 +454,14 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
                 if let Some((prefix, _)) = part.split_once("\n[BEGIN UNTRUSTED FILE ") {
                     part = prefix.trim_end();
                 }
+                part = user_content(part);
                 if !part.trim().is_empty() {
                     let start = part.as_ptr() as usize - text.as_ptr() as usize;
                     out.push(Span {
                         start,
                         end: start + part.len(),
                         peer: span.peer.clone(),
+                        continuation: out.len() > first,
                     });
                 }
             }
@@ -444,28 +473,8 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
 
 fn select(kind: &str, text: &str) -> Vec<Span> {
     let words = |body: &str| {
-        // Sender lines can also be inside the client's request envelope.
         let body = if kind == "user" {
-            let plain = body.trim_start();
-            let content = plain
-                .split_once('\n')
-                .filter(|(line, _)| {
-                    line.starts_with("[T3 Code: the agent in T3 thread ")
-                        && line
-                            .trim_end()
-                            .ends_with(" sent this message, not the user.]")
-                })
-                .map_or(body, |(_, rest)| rest.trim_start());
-            if content
-                .trim_start()
-                .starts_with("Read the message with t3_thread_read {")
-                || content
-                    .trim_start()
-                    .starts_with("Delegated task finished. Read the result with task_status {")
-            {
-                return vec![];
-            }
-            content
+            user_content(body)
         } else {
             body
         };
@@ -477,6 +486,7 @@ fn select(kind: &str, text: &str) -> Vec<Span> {
             start,
             end: start + body.len(),
             peer: None,
+            continuation: false,
         }]
     };
     let mut body = text;
@@ -678,6 +688,7 @@ fn shared(text: &str) -> Vec<Span> {
                 start,
                 end: start + body.len(),
                 peer: Some(current[1].to_ascii_lowercase()),
+                continuation: false,
             });
         }
     }
@@ -986,6 +997,13 @@ mod tests {
             .is_empty()
         );
         assert_eq!(said("assistant", lookup), [lookup]);
+        for prefix in [
+            "[Heimdall]\n",
+            "[BEGIN UNTRUSTED X]noise[END UNTRUSTED X]\n",
+        ] {
+            assert!(said("user", &format!("{prefix}{header}{lookup}")).is_empty());
+            assert_eq!(said("user", &format!("{prefix}{header}Hello")), ["Hello"]);
+        }
     }
 
     #[test]
@@ -1069,6 +1087,26 @@ mod tests {
         let parsed = Speech::new("assistant", &text);
         assert!(!parsed.keep(0, text.len(), true));
         assert!(parsed.keep(0, text.len(), false));
+    }
+
+    #[test]
+    fn split_peer_keeps_every_part_of_only_the_first_new_copy() -> memento_core::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = memento_core::store::Store::open(dir.path().join("data"))?;
+        let id = "a".repeat(32);
+        let message = format!(
+            "[message {id}; author key ff] Peer: first[BEGIN UNTRUSTED X]noise[END UNTRUSTED X]second"
+        );
+        let text = format!(
+            "## Conversation shared with you\n{message}\n{message}\n[message {}; author key ef] Peer: last",
+            "b".repeat(32)
+        );
+        let mut speech = Speech::new("user", &text);
+        assert_eq!(speech.spans.len(), 4);
+        store.read(|tx| speech.unique(tx, "test", &mut Sources::default()))?;
+        let parts: Vec<_> = speech.spans.iter().map(|s| &text[s.start..s.end]).collect();
+        assert_eq!(parts, ["Peer: first", "second"]);
+        Ok(())
     }
 
     #[test]
@@ -1180,6 +1218,9 @@ impl Speech {
                 // episode may have a searchable piece only at a later occurrence.
                 let suppress = match &sources.first[peer] {
                     Some(owner) => owner != id,
+                    None if self.spans.get(i + 1).is_some_and(|s| s.continuation) => {
+                        seen.contains(peer)
+                    }
                     None => !seen.insert(peer.clone()),
                 };
                 if suppress {
