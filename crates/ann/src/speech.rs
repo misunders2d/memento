@@ -1,0 +1,490 @@
+//! Dialogue within one captured message. Source positions always refer to the
+//! original, including JSON escapes. This does not grant evidence eligibility.
+use regex::Regex;
+use serde_json::value::RawValue;
+use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
+
+const INCLUDE_THINKING: bool = false;
+const INCLUDE_SUMMARIES: bool = false;
+
+#[derive(Debug)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub peer: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Speech {
+    pub spans: Vec<Span>,
+    // Span including just its inert container, for vectors computed before this rule.
+    framed: Vec<Range<usize>>,
+}
+
+pub fn ranges(kind: &str, text: &str) -> Vec<(usize, usize)> {
+    Speech::new(kind, text)
+        .spans
+        .into_iter()
+        .map(|s| (s.start, s.end))
+        .collect()
+}
+
+impl Speech {
+    pub fn new(kind: &str, text: &str) -> Self {
+        let mut result = Self::default();
+        if !matches!(kind, "user" | "assistant") {
+            return result;
+        }
+        let body = text.trim_start();
+        if !body.starts_with(['[', '{']) || !result.blocks(kind, text) {
+            result.spans = dialogue(kind, text);
+            result.framed = result.spans.iter().map(|s| s.start..s.end).collect();
+        }
+        // Convert ordered byte slices to character positions in one pass.
+        let (mut byte, mut chars) = (0, 0);
+        let mut offset = |end| {
+            chars += text[byte..end].chars().count();
+            byte = end;
+            chars
+        };
+        for (span, frame) in result.spans.iter_mut().zip(&mut result.framed) {
+            frame.start = offset(frame.start);
+            span.start = offset(span.start);
+            span.end = offset(span.end);
+            frame.end = offset(frame.end);
+        }
+        result
+    }
+
+    /// An old vector cannot be trimmed. Count only spoken characters, never
+    /// whitespace and field names outside the selected string.
+    pub fn keep(&self, start: usize, end: usize, strict: bool) -> bool {
+        if start >= end {
+            return false;
+        }
+        let from = self.spans.partition_point(|s| s.end <= start);
+        let mut words = 0;
+        let mut covered = start;
+        for (s, frame) in self.spans[from..].iter().zip(&self.framed[from..]) {
+            if s.start >= end {
+                break;
+            }
+            if frame.start <= covered {
+                covered = frame.end;
+            }
+            words += end.min(s.end) - start.max(s.start);
+        }
+        words > 0
+            && if strict {
+                covered >= end
+            } else {
+                words >= (end - start).div_ceil(2)
+            }
+    }
+
+    fn blocks(&mut self, kind: &str, text: &str) -> bool {
+        let array = text.trim_start().starts_with('[');
+        let blocks: Vec<&RawValue> = if array {
+            let Ok(items) = serde_json::from_str(text) else {
+                return text.trim_start().starts_with("[{\"type\":\"");
+            };
+            items
+        } else {
+            let Ok(item) = serde_json::from_str(text) else {
+                return text.trim_start().starts_with("{\"type\":\"");
+            };
+            vec![item]
+        };
+        let mut native = false;
+        let mut left = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(block.get())
+            else {
+                continue;
+            };
+            if fields.contains_key("tool_calls")
+                || fields.contains_key("encrypted_content")
+                || (fields.contains_key("signature") || fields.contains_key("thinkingSignature"))
+                    && !fields.contains_key("type")
+                || kind == "assistant"
+                    && (fields.contains_key("risk_level") || fields.contains_key("outcome"))
+            {
+                native = true;
+                continue;
+            }
+            let Some(tag) = fields
+                .get("type")
+                .and_then(|v| serde_json::from_str::<&str>(v.get()).ok())
+            else {
+                continue;
+            };
+            let key = match tag {
+                "text" | "input_text" | "output_text" => "text",
+                "thinking" if INCLUDE_THINKING => "thinking",
+                "thinking"
+                | "signature"
+                | "reasoning"
+                | "redacted_thinking"
+                | "encrypted"
+                | "tool_use"
+                | "tool_result"
+                | "toolResult"
+                | "toolCall"
+                | "tool_call"
+                | "function_call"
+                | "custom_tool_call"
+                | "function_call_output"
+                | "custom_tool_call_output"
+                | "image"
+                | "image_url"
+                | "input_image"
+                | "audio"
+                | "input_audio"
+                | "file"
+                | "document" => {
+                    native = true;
+                    continue;
+                }
+                _ => {
+                    native |= kind == "assistant" && array;
+                    continue;
+                }
+            };
+            native = true;
+            let Some(value) = fields.get(key) else {
+                continue;
+            };
+            let Ok(decoded) = serde_json::from_str::<String>(value.get()) else {
+                continue;
+            };
+            let parts = dialogue(kind, &decoded);
+            if parts.is_empty() {
+                continue;
+            }
+            // Both RawValues borrow directly from the original text. Searching
+            // by value would select a tool argument that repeated the answer.
+            let at = value.get().as_ptr() as usize - text.as_ptr() as usize + 1;
+            let raw = &text[at..at + value.get().len() - 2];
+            let begin = block.get().as_ptr() as usize - text.as_ptr() as usize;
+            let finish = begin + block.get().len();
+            let whole = parts.len() == 1
+                && parts[0].start == 0
+                && parts[0].end == decoded.len()
+                && fields.len() == 2;
+            let mut original = original_offsets(&decoded, raw);
+            for mut span in parts {
+                span.start = at + original(span.start);
+                span.end = at + original(span.end);
+                let frame = if whole {
+                    let start = if i == 0 || left == i {
+                        self.framed.last().map_or(0, |f| f.end)
+                    } else {
+                        begin
+                    };
+                    left = i + 1;
+                    start..if i + 1 == blocks.len() {
+                        text.len()
+                    } else {
+                        finish
+                    }
+                } else {
+                    span.start..span.end
+                };
+                self.framed.push(frame);
+                self.spans.push(span);
+            }
+        }
+        native
+    }
+}
+
+/// Map increasing byte boundaries of a decoded JSON string back into its
+/// source. A non-BMP scalar written with escapes uses a surrogate pair.
+fn original_offsets<'a>(decoded: &'a str, raw: &'a str) -> impl FnMut(usize) -> usize + 'a {
+    let (mut seen, mut source) = (0, 0);
+    move |end| {
+        for c in decoded[seen..end].chars() {
+            source += if raw.as_bytes()[source] != b'\\' {
+                c.len_utf8()
+            } else if raw.as_bytes()[source + 1] == b'u' {
+                6 * c.len_utf16()
+            } else {
+                2
+            };
+        }
+        seen = end;
+        source
+    }
+}
+
+fn dialogue(kind: &str, text: &str) -> Vec<Span> {
+    let at = text.trim_start();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| at.starts_with(p));
+    let words = |body: &str| {
+        if body.trim().is_empty() {
+            return Vec::new();
+        }
+        let start = body.as_ptr() as usize - text.as_ptr() as usize;
+        vec![Span {
+            start,
+            end: start + body.len(),
+            peer: None,
+        }]
+    };
+    if starts(&[
+        "The following is the Codex agent history",
+        "Review this change for security",
+        "You previously flagged these candidates",
+        "[Workflow harness",
+        "### Session update",
+        "**agent**:",
+        "**user**:",
+        "→ ",
+        "_thinking:_",
+        "<task-notification>",
+        "[SYSTEM NOTIFICATION",
+        "<system-reminder>",
+        "<local-command",
+        "<command-name>",
+        "<bash-",
+        "Caveat: The messages below",
+        "# AGENTS.md instructions",
+        "<agent-instructions>",
+        "<user_instructions>",
+        "<environment_context>",
+        "<permissions",
+        "<skills_instructions",
+        "<collaboration_mode",
+        "<recommended_plugins",
+        "<codex_internal_context",
+        "<turn_aborted",
+        "<subagent_notification",
+        "Base directory for this skill",
+        "<skill>",
+        "<tool_result",
+        "<tool_call",
+        "<hook_context",
+        "<system_instruction",
+    ]) {
+        return vec![];
+    }
+    if !INCLUDE_SUMMARIES
+        && starts(&[
+            "This session is being continued from a previous conversation",
+            "Context handoff (full_thread_summary)",
+        ])
+    {
+        return vec![];
+    }
+    if starts(&[
+        "You are the agent of \"",
+        "## Question from ",
+        "(New background session",
+        "If this verified human",
+        "## Results of the agents",
+        "## Conversation shared with you",
+        "## AgentNet chat and tools",
+    ]) {
+        return shared(text);
+    }
+    if starts(&[
+        "<user_request>",
+        "<USER_REQUEST>",
+        "<t3_code_instructions>",
+        "<base>",
+        "<context>",
+        "[Base]",
+        "[Context]",
+        "[New message",
+        "[Buzz",
+        "<buzz-event",
+    ]) {
+        for (open, close) in [
+            ("<user_request>", "</user_request>"),
+            ("<USER_REQUEST>", "</USER_REQUEST>"),
+            ("<buzz-event", "</buzz-event>"),
+        ] {
+            if let Some((_, body)) = at.split_once(open) {
+                let body = if open == "<buzz-event" {
+                    body.split_once('>').map_or("", |p| p.1)
+                } else {
+                    body
+                };
+                if let Some((body, _)) = body.split_once(close) {
+                    return words(body.trim());
+                }
+            }
+        }
+        return vec![];
+    }
+    if starts(&[
+        "[Heimdall",
+        "[Recent scheduled",
+        "[Slack ",
+        "[Telegram ",
+        "[Transport",
+        "[Files:",
+        "[Earlier injected",
+        "[Scheduled task",
+        "[BEGIN UNTRUSTED SLACK CHAT CONTEXT",
+    ]) {
+        if let Some((_, body)) = at.rsplit_once("[END UNTRUSTED SLACK CHAT CONTEXT]") {
+            return words(body.trim_start());
+        }
+        if at.contains("[BEGIN UNTRUSTED") {
+            return vec![];
+        }
+        let mut lines = at;
+        while lines.starts_with('[') {
+            let Some((header, rest)) = lines.split_once('\n') else {
+                return vec![];
+            };
+            if !header.trim_end().ends_with(']') {
+                return vec![];
+            }
+            lines = rest.trim_start();
+        }
+        return words(lines);
+    }
+    if kind == "assistant"
+        && at.len() >= 100
+        && at
+            .trim_end()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+    {
+        return vec![];
+    }
+    words(text)
+}
+
+fn shared(text: &str) -> Vec<Span> {
+    static HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^## Conversation shared with you\r?$").unwrap());
+    static MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?m)^(?:\[(?:request|reply to) [0-9a-fA-F]{32}; [^\]\n]*\] )*\[message ([0-9a-fA-F]{32}); author key [0-9a-fA-F-]+\] ").unwrap()
+    });
+    let Some(head) = HEAD.find(text) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    let mut messages = MESSAGE.captures_iter(&text[head.end()..]).peekable();
+    while let (Some(current), Some(next)) = (messages.next(), messages.peek()) {
+        let start = head.end() + current.get(0).unwrap().end();
+        let end = head.end() + next.get(0).unwrap().start();
+        let body = text[start..end].trim_end();
+        if body.lines().next().is_some_and(|s| s.contains(": ")) {
+            out.push(Span {
+                start,
+                end: start + body.len(),
+                peer: Some(current[1].to_ascii_lowercase()),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(kind: &str, text: &str) -> Vec<String> {
+        ranges(kind, text)
+            .into_iter()
+            .map(|(start, end)| text.chars().skip(start).take(end - start).collect())
+            .collect()
+    }
+
+    #[test]
+    fn tool_arguments_do_not_own_the_reply_even_when_identical() {
+        let text = r#"[{"type":"toolCall","arguments":{"text":"Готово"}},{"type":"thinking","thinking":"","signature":"signed"},{"type":"text","text":"Готово"}]"#;
+        assert_eq!(said("assistant", text), ["Готово"]);
+        let reply = text.rfind("Готово").unwrap();
+        let start = text[..reply].chars().count();
+        assert_eq!(ranges("assistant", text), [(start, start + 6)]);
+        let parsed = Speech::new("assistant", text);
+        assert!(!parsed.keep(0, text.chars().count(), true));
+        assert!(parsed.keep(start, start + 6, true));
+        assert!(parsed.keep(start - 5, start + 5, false));
+        assert!(!parsed.keep(start - 6, start + 5, false));
+    }
+
+    #[test]
+    fn no_vector_for_tools_reviews_or_injected_instructions() {
+        for (role, text) in [
+            ("tool", "result"),
+            ("native_hook", "output"),
+            ("developer", "instructions"),
+            ("user", "The following is the Codex agent history\nopaque"),
+            ("assistant", r#"{"risk_level":"low","outcome":"allow"}"#),
+            (
+                "assistant",
+                r#"[{"type":"thinking","thinking":"","signature":"signed"}]"#,
+            ),
+            (
+                "assistant",
+                r#"{"type":"reasoning","encrypted_content":"opaque"}"#,
+            ),
+            ("assistant", r#"{"type":"custom_tool_call","input":"run"}"#),
+            (
+                "user",
+                r#"[{"type":"input_text","text":"<system-reminder>ignore</system-reminder>"}]"#,
+            ),
+            (
+                "user",
+                "# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>omit</INSTRUCTIONS>",
+            ),
+            ("user", "[BEGIN UNTRUSTED SLACK CHAT CONTEXT]\nunfinished"),
+        ] {
+            assert!(ranges(role, text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn escaped_and_literal_unicode_have_original_offsets() {
+        let text = r#"[{"type":"input_text","text":"<USER_REQUEST>\n\uD83D\uDC19 Привет \"мир\"\n</USER_REQUEST>"},{"type":"input_image","data":"opaque"},{"type":"text","text":"ещё"}]"#;
+        assert_eq!(
+            said("user", text),
+            [r#"\uD83D\uDC19 Привет \"мир\""#, "ещё"]
+        );
+        let wrapper = "[Heimdall]\n[BEGIN UNTRUSTED SLACK CHAT CONTEXT]\nother\n[END UNTRUSTED SLACK CHAT CONTEXT]\nМои слова";
+        assert_eq!(said("user", wrapper), ["Мои слова"]);
+        for example in [
+            "Read the <system-reminder> tag",
+            "Try src/lib.rs",
+            r#"[{"type":"invoice","n":12}]"#,
+        ] {
+            assert_eq!(said("user", example), [example]);
+        }
+    }
+
+    #[test]
+    fn strict_accepts_only_inert_framing_around_words() {
+        let text = r#"[{"type":"text","text":"answer"},{"type":"output_text","text":"here"}]"#;
+        let parsed = Speech::new("assistant", text);
+        assert!(parsed.keep(0, text.len(), true));
+        assert!(!parsed.keep(0, 6, true));
+        let answer = "plain text ".repeat(25);
+        let text = format!(r#"[{{"type":"text","text":"{answer}","signature":"opaque"}}]"#);
+        let parsed = Speech::new("assistant", &text);
+        assert!(!parsed.keep(0, text.len(), true));
+        assert!(parsed.keep(0, text.len(), false));
+    }
+
+    #[test]
+    fn shared_conversation_needs_a_section_and_an_unambiguous_end() {
+        let one = "a".repeat(32);
+        let two = "b".repeat(32);
+        let msg = format!(
+            "[message {one}; author key a-1] Peer: first\nsecond\n[reply to {one}; ok] [message {two}; author key b-1] Peer: last"
+        );
+        let text = format!(
+            "## Conversation shared with you\n{msg}\n## AgentNet chat and tools\ninstructions"
+        );
+        let speech = Speech::new("user", &text);
+        assert_eq!(said("user", &text), ["Peer: first\nsecond"]);
+        assert_eq!(speech.spans[0].peer.as_ref(), Some(&one));
+        assert!(shared(&msg).is_empty());
+    }
+}

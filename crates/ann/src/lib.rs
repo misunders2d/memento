@@ -1,6 +1,7 @@
 //! Disposable native hot/cold vector indexes. SQLite remains the sole authority.
 pub mod discovery;
 pub mod eligibility;
+pub mod speech;
 pub mod unsaid;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
