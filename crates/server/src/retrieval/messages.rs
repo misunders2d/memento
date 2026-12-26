@@ -12,7 +12,7 @@ pub(super) const GLANCE: Duration = Duration::from_secs(3);
 /// reading and scoring. What a slow disk has not given by then is reported as
 /// `archive_incomplete`. A deep question has all the time that is left.
 pub(super) fn archive_part(request: &RecallRequest) -> Duration {
-    if request.effort == "deep" { Duration::from_secs(60) } else { Duration::from_millis(6500) }
+    if request.effort == "deep" { Duration::from_secs(60) } else { Duration::from_secs(8) }
 }
 /// Its share while other such questions are under way.
 pub(super) const ARCHIVE_SHARE: Duration = Duration::from_millis(2500);
