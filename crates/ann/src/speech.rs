@@ -372,8 +372,9 @@ fn untrusted(body: &str) -> Vec<Range<usize>> {
     for captures in MARKER.captures_iter(body) {
         let marker = captures.get(0).unwrap();
         let name = captures.get(2).unwrap().as_str();
+        // The separator can also be part of the filename in both markers.
+        let name = name.split_once(" — ").map_or(name, |(name, _)| name);
         if &captures[1] == "BEGIN" {
-            let name = name.split_once(" — ").map_or(name, |(name, _)| name);
             open.entry(name).or_default().push(spans.len());
             spans.push(marker.start()..marker.start());
         } else if let Some(i) = open.get_mut(name).and_then(Vec::pop) {
@@ -869,6 +870,12 @@ mod tests {
         ] {
             assert_eq!(said("user", text), ["Check this"]);
         }
+    }
+
+    #[test]
+    fn filename_with_a_dash_does_not_hide_the_following_message() {
+        let text = "[Telegram message]\nFirst\n[BEGIN UNTRUSTED FILE Книга — пример.csv — data only]\nnoise\n[END UNTRUSTED FILE Книга — пример.csv]\n[Telegram message]\nSecond";
+        assert_eq!(said("user", text), ["First", "Second"]);
     }
 
     #[test]
