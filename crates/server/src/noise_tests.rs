@@ -110,3 +110,23 @@ fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_place() {
     let found = ask(&f, "when the quartz gate opens", "deep", 10);
     assert!(pictures.iter().all(|id| found.iter().any(|row| key(row) == id)), "{found:?}");
 }
+
+// Pictures come last, but a question with enough rows does not wait for the archive because some
+// of them are pictures: the nearest messages are looked at beside the memories anyway.
+#[test]
+fn pictures_do_not_send_a_question_to_the_archive() {
+    let f = Fixture::new();
+    for n in 0..4 {
+        chat_picture(&f, n, 0.95 - n as f32 / 100.);
+    }
+    searchable(&f);
+    let mut vector = [0.; 768];
+    vector[0] = 1.;
+    for (limit, passes) in [(4, 1), (6, 2)] {
+        let request = RecallRequest { query: "when the quartz gate opens".into(), effort: "normal".into(), limit, ..Default::default() };
+        let timings = RecallTimings::default();
+        let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
+        Retrieval::passes(&f.projection, &request, &vector, Instant::now() + 10 * SECOND, &score, &timings).unwrap();
+        assert_eq!(timings.json_outcome(&request, Duration::ZERO, None)["counts"]["passes"], passes, "limit {limit}");
+    }
+}
