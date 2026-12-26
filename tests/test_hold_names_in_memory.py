@@ -96,6 +96,27 @@ def test_pages_no_longer_in_use_make_room_for_new_ones(database):
     held.close()
 
 
+def test_makes_no_more_room_than_needed(database, monkeypatch):
+    held = hold.Held(database, 4096, len(pages(database, *NAMES)) * 4096)
+    hold.round_(database, held)
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.execute("INSERT INTO node_versions(name) VALUES(?)", ("name" * 1500,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    gone, each = [], held.each
+    monkeypatch.setattr(held, "each", lambda name, some: (gone.extend(some if name == "munlock" else []), each(name, some)))
+    assert hold.round_(database, held)[1] == ["limit reached"]
+    assert len(gone) <= 4 and len(held.pages) == held.most // 4096
+    held.close()
+
+
+def test_a_round_that_takes_too_long_lets_go_of_nothing(database, held, monkeypatch):
+    hold.round_(database, held)
+    monkeypatch.setattr(hold, "LONGEST", -1)
+    assert hold.round_(database, held)[1] == ["out of time"]
+    assert held.pages == pages(database, *NAMES)
+
+
 def test_pages_only_in_the_write_ahead_log_wait(database, held):
     with contextlib.closing(sqlite3.connect(database)) as writer:
         writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -141,12 +162,12 @@ def test_holds_no_transaction_between_two_tries(database, held, monkeypatch):
     monkeypatch.setattr(hold, "part", lambda db, name, one: (whole(db, name, one)[0][: 1 + len(checked)], len(checked) > 1))
     add = held.add
 
-    def checkpoint(found):
+    def checkpoint(found, seen):
         with contextlib.closing(sqlite3.connect(database, timeout=0.1)) as db:
             db.execute("INSERT INTO node_versions(name) VALUES('new')")
             db.commit()
             checked.append(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0])
-        return add(found)
+        return add(found, seen)
 
     monkeypatch.setattr(held, "add", checkpoint)
     hold.round_(database, held)

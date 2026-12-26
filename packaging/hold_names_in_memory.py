@@ -40,8 +40,8 @@ class Held:
     """The locked pages of one file."""
 
     def __init__(self, path, size, most):
-        if size % os.sysconf("SC_PAGE_SIZE"):
-            sys.exit("the database's pages are smaller than the system's: nothing can be held")
+        if not size or size % os.sysconf("SC_PAGE_SIZE"):
+            sys.exit("no database, or one with smaller pages than the system's: nothing can be held")
         self.size, self.most, self.pages = size, most, set()
         self.c = ctypes.CDLL(None, use_errno=True)
         word, address = ctypes.c_size_t, ctypes.c_void_p
@@ -92,14 +92,18 @@ class Held:
                         time.sleep(min(took, ONE))
                     look, done = time.monotonic(), 0
 
-    def add(self, pages):
-        """Locks those of the pages that fit under the limit; False if some did not."""
+    def add(self, pages, seen=frozenset()):
+        """Locks those of the pages that fit under the limit; False if some did not. If room is
+        short, pages not seen in this round go first, and no more of them than needed."""
         # The newest pages may still be in the write-ahead log only; the file has no place for them.
         there = os.stat(self.path).st_size // self.size
         new = sorted(page for page in set(pages) - self.pages if page <= there)
-        fit = max(0, self.most // self.size - len(self.pages))
-        self.each("mlock", new[:fit])
-        return len(new) <= fit
+        room = lambda: max(0, self.most // self.size - len(self.pages))
+        if len(new) > room():
+            self.each("munlock", sorted(self.pages - set(pages) - seen)[: len(new) - room()])
+        fits = len(new) <= room()
+        self.each("mlock", new[: room()])
+        return fits
 
     def keep(self, pages):
         """Lets go of all others."""
@@ -144,10 +148,7 @@ def round_(path, held, one=ONE):
                 longest = max(longest, time.monotonic() - start)
                 # What was reached stays in memory now, so the next try gets further. If it does
                 # not, the rest of the table waits for the next round.
-                fits = held.add(found)
-                if not fits:
-                    held.keep(everything.union(found))
-                    fits = held.add(found)
+                fits = held.add(found, everything)
                 if finished or not fits or len(found) <= before or time.monotonic() > end:
                     break
                 before = len(found)
@@ -157,6 +158,9 @@ def round_(path, held, one=ONE):
                 break
             if not finished:
                 missing.append(name)
+            if time.monotonic() > end:
+                missing.append("out of time")
+                break
         if not missing:
             held.keep(everything)
         return longest, missing
