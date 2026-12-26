@@ -1,4 +1,6 @@
 //! Frozen synthetic semantic controls; no model invocation or acceptance claim.
+#[path = "history_admission_tests.rs"]
+mod history_admission_tests;
 #[path = "claim_link_tests.rs"]
 mod claim_link_tests;
 #[path = "due_tests.rs"]
