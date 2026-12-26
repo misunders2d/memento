@@ -109,6 +109,11 @@ impl<'a> Hydrations<'a> {
         self.rows.borrow_mut().insert(key, row.clone());
         Ok(row)
     }
+    /// Whether this row, not completed yet, is a `captured_image`.
+    fn picture(&self, tx: &ReadTxn<'_>, row: &Value) -> Result<bool> {
+        let Some(segment) = row["segment_id"].as_str() else { return Ok(false) };
+        Ok(self.part(tx, segment)?.is_some_and(|part| part.captured_image))
+    }
     fn part(&self, tx: &ReadTxn<'_>, segment: &str) -> Result<Option<FilePart>> {
         if let Some(part) = self.parts.borrow().get(segment) {
             return Ok(part.clone());
@@ -1002,17 +1007,23 @@ impl Retrieval {
                 // without it. Those not read then are read below if the result gets to them. A
                 // short name is looked for in all of them (`lead`).
                 let name = messages::short_name(&request.query);
+                // Pictures from chats are no answer: they do not keep the archive from being asked.
+                let mut words = 0;
+                for row in matches.values() {
+                    words += usize::from(!inputs.hydrated.picture(tx, row)?);
+                }
                 let mut enough = false;
                 while !enough && let Some(hit) = waiting.hits.pop() {
                     if let Some((id, row)) =
                         Self::admit_waiting(&inputs, &hit, &keyword_targets, &or_only, &mut waiting.admitted, None)?
                     {
                         enough = !name && records::meaningful(db, &row)?;
+                        words += usize::from(!inputs.hydrated.picture(tx, &row)?);
                         matches.insert(id, row);
-                        enough |= !name && matches.len() + gate >= limit;
+                        enough |= !name && words + gate >= limit;
                     }
                 }
-                need_archive = !meaningful(&matches)? && matches.len() + gate < limit;
+                need_archive = !meaningful(&matches)? && words + gate < limit;
             }
         }
         clock = timings.lap(Stage::Validation, clock);
@@ -1828,7 +1839,12 @@ impl Retrieval {
         or_only: &HashSet<String>,
         mut clock: Instant,
     ) -> Result<()> {
-        let mut pending: Vec<_> = matches.into_values().collect();
+        // Words first: a picture from a chat has to be opened before it says anything, so it
+        // only gets a place that no words need. Automatic recall shows none.
+        let (mut pictures, mut pending) = (Vec::new(), Vec::new());
+        for row in matches.into_values() {
+            if inputs.hydrated.picture(inputs.tx, &row)? { &mut pictures } else { &mut pending }.push(row);
+        }
         // Best last so draining a tie doesn't shift the remaining rows.
         pending.sort_by(|a, b| primary_order(b, a));
         while emit.output.len() < inputs.limit {
@@ -1840,6 +1856,10 @@ impl Retrieval {
                     inputs, &hit, keyword_targets, or_only, &mut waiting.admitted, Some(emit),
                 )?;
                 if let Some((_, row)) = row {
+                    if inputs.hydrated.picture(inputs.tx, &row)? {
+                        pictures.push(row);
+                        continue;
+                    }
                     let at = pending.partition_point(|old| primary_order(old, &row).is_gt());
                     pending.insert(at, row);
                 }
@@ -1858,6 +1878,14 @@ impl Retrieval {
             let result = Self::emit_rows(inputs, emit, records, and_targets, or_only);
             clock = inputs.timings.lap(Stage::Rows, clock);
             result?;
+        }
+        pictures.sort_by(order);
+        for picture in pictures {
+            if emit.output.len() >= inputs.limit || (emit.media >= PICTURES && inputs.request.effort != "deep") {
+                break;
+            }
+            let records = Self::finish_rows(inputs, [picture])?;
+            Self::emit_rows(inputs, emit, records, and_targets, or_only)?;
         }
         Ok(())
     }
