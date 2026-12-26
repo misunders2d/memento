@@ -4553,3 +4553,57 @@ fn a_repair_only_batch_gets_one_correction_before_a_failed_repair_is_dropped() {
     assert_eq!(result["dropped_repairs"][0]["code"], "consolidation_absorb_type_mismatch");
     assert_eq!(f.graph.history(&other).unwrap()[0]["state"], "active");
 }
+
+#[test]
+fn while_candidates_wait_one_run_in_eight_repairs_and_new_groups_come_first() {
+    for (runs, repairs) in [(6, false), (7, true)] {
+        let f = Fixture::new();
+        let text = "The observatory opens at nine.";
+        let source = f.capture("one", "thread", text, "user", "contract", json!({}), "2026-10-18T12:00:00Z");
+        let saved = f
+            .graph
+            .remember(
+                serde_json::from_value(json!({
+                    "command_id":"one","actor":"owner","why":"Original explicit source fact","type":"knowledge",
+                    "text":text,"scope":["professional"],"evidence":[{"episode_id":source,"quote":text}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        f.extract("contract", "thread", text, "knowledge", false);
+        let group = f
+            .processing
+            .maintain(processing::Maintenance {
+                command_id: "maintain".into(),
+                actor: "owner".into(),
+                why: "Inspect this subject".into(),
+                target_ids: vec![saved["id"].as_str().unwrap().into()],
+                origin: None,
+            })
+            .unwrap()["repair_group_id"]
+            .clone();
+        f.graph
+            .store
+            .write(|tx| {
+                // An older group that has spread for long, its last run, and candidate runs since.
+                tx.sql().execute(
+                    "INSERT INTO repair_groups(id,seed_ids,frontier,reviewed_ids,state,generation,created_at,updated_at) \
+                    SELECT 'spread',seed_ids,frontier,reviewed_ids,state,77,'2026-10-01','2026-10-01' FROM repair_groups",
+                    [],
+                )?;
+                for run in 0..=runs {
+                    let payload = if run == 0 { json!({"repair_group_id":"spread"}) } else { json!({"candidate_ids":["other"]}) };
+                    let id = crate::jobs::Queue::insert(tx, &format!("run/{run}"), "consolidate", &payload)?;
+                    tx.sql().execute("UPDATE jobs SET state='done' WHERE id=?", [id])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let work = f.consolidate_work();
+        assert_eq!(work["input"]["candidates"].as_array().unwrap().is_empty(), repairs, "{runs} runs");
+        if repairs {
+            let active: String = f.stored("SELECT id FROM repair_groups WHERE active_job IS NOT NULL");
+            assert_eq!(group, active.as_str());
+        }
+    }
+}
