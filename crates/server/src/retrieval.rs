@@ -1015,6 +1015,7 @@ impl Retrieval {
                 need_archive = !meaningful(&matches)? && matches.len() + gate < limit;
             }
         }
+        need_archive |= !request.automatic && std::env::var_os("TRY_FORCE").is_some();
         clock = timings.lap(Stage::Validation, clock);
         let deep = request.effort == "deep"
             && !request.automatic
