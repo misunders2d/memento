@@ -8,7 +8,6 @@ use memento_core::{Error, ModelSignature, Result, Store, Tier};
 use memento_domain::{
     consolidation::DiscoveryProvider,
     jobs::{Handler, Worker},
-    processing::Processing,
 };
 use memento_embedding::{EmbeddingModel, ModelConfig};
 use memento_maintenance::{
@@ -339,7 +338,7 @@ impl Application {
         let deferred = Arc::new(DeferredRecall(RwLock::new(None)));
         if enabled {
             state.recall = Some(deferred.clone());
-            state.processing = Processing::new(state.graph.clone())
+            state.processing = state.processing
                 .with_discovery(Arc::new(DeferredDiscovery(services.projection.clone())));
         }
         let weak = Arc::downgrade(&services);

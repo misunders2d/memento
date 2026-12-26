@@ -105,3 +105,103 @@ fn high_backlog_holds_late_and_imports_but_mixed_chats_stay_in_order() {
     assert!(f.processing.history_admission().is_none());
     assert!(!claim(&f).is_null());
 }
+
+#[test]
+fn queued_work_survives_a_pause_and_review_and_parked_rows_do_not_count() {
+    let mut f = Fixture::new();
+    admit(&f, "facts", "fact", 5);
+    f.graph.store.write(|tx| {
+        tx.sql().execute_batch(
+            "INSERT INTO candidate_decisions SELECT 'defer',id,'fixture','defer',NULL,1e12 FROM candidates WHERE rowid=1;
+             INSERT INTO candidate_decisions SELECT 'review',id,'fixture','review',NULL,NULL FROM candidates WHERE rowid=2;
+             INSERT INTO historical_parked_candidates SELECT id,NULL FROM candidates WHERE rowid=3;
+             INSERT INTO candidate_decisions SELECT 'done',id,'fixture','reject',NULL,NULL FROM candidates WHERE rowid=4;"
+        )?;
+        Ok(())
+    }).unwrap();
+    input(&f, "queued", "already queued", 200, 1);
+    // Scheduling a different lane also discovers extraction work.
+    f.processing
+        .claim(
+            serde_json::from_value(json!({"agent":"fixture","timezone":"UTC",
+        "kinds":["consolidate"]}))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.stored::<i64>("SELECT count(*) FROM jobs WHERE kind='extract' AND state='pending'"),
+        1
+    );
+    f.processing = f.processing.with_history_limits(2, 1).unwrap();
+    input(&f, "held", "later", 200, 1);
+    let work = claim(&f);
+    assert_eq!(work["input"]["windows"][0]["text"], "already queued");
+    let status = f.processing.history_admission().unwrap();
+    assert_eq!(status["pending"], 2);
+    assert_eq!(status["paused"], true);
+    finish(&f, &work);
+    assert!(claim(&f).is_null());
+    // A fresh observation beneath the low limit must resume the held chat.
+    f.graph.store.write(|tx| {
+        tx.sql().execute_batch("INSERT INTO candidate_decisions SELECT 'close',id,'fixture','reject',NULL,NULL FROM candidates WHERE rowid=1;")?;
+        Ok(())
+    }).unwrap();
+    f.processing = Processing::new(f.graph.clone())
+        .with_history_limits(2, 1)
+        .unwrap();
+    let next = claim(&f);
+    assert_eq!(next["input"]["windows"][0]["text"], "later");
+    assert_eq!(f.processing.history_admission().unwrap()["pending"], 1);
+    finish(&f, &next);
+}
+
+#[test]
+fn a_long_old_prefix_does_not_hide_the_latest_current_message() {
+    let mut f = Fixture::new();
+    admit(&f, "facts", "fact", 2);
+    f.processing = f.processing.with_history_limits(2, 1).unwrap();
+    for _ in 0..135 {
+        input(&f, "long", "prefix", 200, 1);
+    }
+    input(&f, "long", "current", 1, 1);
+    let work = claim(&f);
+    assert_eq!(work["input"]["windows"][0]["text"], "prefix");
+    let status = f.processing.history_admission().unwrap();
+    assert_eq!(status["incomplete_conversations"], 1);
+    assert_eq!(status["mixed_exempt_conversations"], 1);
+    assert_eq!(status["current"]["messages"], 1);
+    assert_eq!(status["paused"], true);
+    finish(&f, &work);
+    let mut count = work["input"]["windows"].as_array().unwrap().len();
+    let mut last = Value::Null;
+    for _ in 0..4 {
+        let next = claim(&f);
+        if next.is_null() {
+            break;
+        }
+        let windows = next["input"]["windows"].as_array().unwrap();
+        count += windows.len();
+        last = windows.last().unwrap()["text"].clone();
+        finish(&f, &next);
+    }
+    assert_eq!(count, 136);
+    assert_eq!(last, "current");
+}
+
+#[test]
+fn only_the_required_prefix_passes_while_paused() {
+    let mut f = Fixture::new();
+    admit(&f, "facts", "fact", 2);
+    f.processing = f.processing.with_history_limits(2, 1).unwrap();
+    input(&f, "mixed", "now", 1, 1);
+    input(&f, "mixed", "old suffix", 96, 1);
+    let work = claim(&f);
+    assert_eq!(work["input"]["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(work["input"]["windows"][0]["text"], "now");
+    finish(&f, &work);
+    assert!(claim(&f).is_null());
+    assert_eq!(
+        f.processing.history_admission().unwrap()["held_conversations"],
+        1
+    );
+}

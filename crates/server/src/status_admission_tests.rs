@@ -448,3 +448,26 @@ async fn explicit_recall_timeout_keeps_permit_until_native_work_exits() {
     let permit = tokio::time::timeout(Duration::from_secs(2), admission.acquire_owned()).await;
     assert!(matches!(permit, Ok(Ok(_))));
 }
+
+#[tokio::test]
+async fn history_admission_status_uses_only_the_last_global_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memento_core::Store::open(dir.path().join("data")).unwrap();
+    let mut state = AppState::new(store).unwrap();
+    state.processing = state.processing.with_history_limits(4, 2).unwrap();
+    let (code, initial) = request(state.clone(), "/status").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(initial["extraction"]["admission"]["stale"], true);
+    state
+        .processing
+        .pool(serde_json::from_value(json!({"kind":"extract"})).unwrap())
+        .unwrap();
+    let (_, fresh) = request(state.clone(), "/status").await;
+    let admission = &fresh["extraction"]["admission"];
+    assert_eq!(admission["paused"], false);
+    assert_eq!(admission["pending"], 0);
+    assert_eq!(admission["stale"], false);
+    let (code, local) = request(state, "/status?source=fixture").await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(local["extraction"].get("admission").is_none());
+}

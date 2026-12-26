@@ -1214,10 +1214,7 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
     )?;
     if let Some(gate) = admission {
         let previous = last.as_ref().and_then(|row| row["position"].as_i64()).unwrap_or(0);
-        groups.retain(|g| gate.class(g, instant).is_some());
-        // Within each class rotate after the last admitted conversation,
-        // even across a restart or when a long import needs many batches.
-        groups.sort_by_key(|g| (gate.class(g, instant), g["position"].as_i64().unwrap() <= previous));
+        gate.order(&mut groups, instant, previous);
     }
     for group in groups {
         let source = get_str(&group, "source")?;
@@ -1237,7 +1234,10 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
         {
             continue;
         }
-        let through = admissible_through(&group, instant)?;
+        let through = match admission {
+            Some(_) => get_i64(&group, "admit_until")?,
+            None => admissible_through(&group, instant)?,
+        };
         let cursor = get_i64(&group, "cursor")?;
         if through < cursor || through == 0 {
             continue;
@@ -1340,8 +1340,8 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
             return Ok(());
         }
         payload["order"] = json!(order);
-        if let Some(gate) = admission {
-            payload["admission_class"] = json!(gate.class(&group, instant));
+        if admission.is_some() {
+            payload["admission_class"] = group["admission_class"].clone();
             payload["admission_position"] = group["position"].clone();
         }
         Queue::insert(tx, &key, "extract", &payload)?;

@@ -25,7 +25,7 @@ pub(super) struct Gate {
 
 #[derive(Default)]
 struct State {
-    count: Option<(Instant, i64)>,
+    count: Option<(Instant, Option<i64>)>,
     held: bool,
     forgotten: i64,
     chats: HashMap<i64, Chat>,
@@ -37,6 +37,7 @@ struct Chat {
     scanned: i64,
     turn: u64,
     inputs: VecDeque<Stamp>,
+    tail: Option<Stamp>,
 }
 
 struct Stamp {
@@ -46,6 +47,22 @@ struct Stamp {
 }
 
 impl Stamp {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Self>> {
+        if !row.get::<_, bool>(1)? {
+            return Ok(None);
+        }
+        let stamp = |col: usize| -> rusqlite::Result<_> {
+            Ok(row
+                .get::<_, Option<f64>>(col)?
+                .map(|v| (v * 1000.).round() as i64))
+        };
+        Ok(Some(Self {
+            seq: row.get(0)?,
+            written: stamp(2)?,
+            captured: stamp(3)?,
+        }))
+    }
+
     fn class(&self, now: i64) -> usize {
         match (self.written, self.captured) {
             (Some(w), Some(c)) if w < now - 2 * DAY && c <= now => {
@@ -77,7 +94,7 @@ impl Totals {
 #[derive(Default)]
 pub(super) struct Admission {
     // A cursor or compaction change between the read and the writer waits one turn.
-    allowed: HashMap<i64, (i64, i64, usize)>,
+    allowed: HashMap<i64, (i64, i64, usize, i64)>,
 }
 
 impl Admission {
@@ -85,10 +102,30 @@ impl Admission {
         self.allowed.len()
     }
 
-    pub(super) fn class(&self, group: &Value, instant: DateTime<Utc>) -> Option<usize> {
-        let &(cursor, through, class) = self.allowed.get(&group["position"].as_i64()?)?;
-        (group["cursor"] == cursor && admissible_through(group, instant).ok()? == through)
-            .then_some(class)
+    pub(super) fn order(&self, groups: &mut Vec<Value>, instant: DateTime<Utc>, previous: i64) {
+        groups.retain_mut(|group| {
+            let Some(position) = group["position"].as_i64() else {
+                return false;
+            };
+            let Some(&(cursor, through, class, limit)) = self.allowed.get(&position) else {
+                return false;
+            };
+            if group["cursor"] != cursor || admissible_through(group, instant).ok() != Some(through)
+            {
+                return false;
+            }
+            group["admission_class"] = json!(class);
+            group["admit_until"] = json!(limit);
+            true
+        });
+        // The input is in rowid order. Rotate within each class after the last
+        // admitted chat, even across a restart or a multi-batch import.
+        groups.sort_by_key(|g| {
+            (
+                g["admission_class"].as_u64(),
+                g["position"].as_i64().unwrap() <= previous,
+            )
+        });
     }
 }
 
@@ -117,8 +154,10 @@ impl Gate {
         let age = value["sampled_at"]
             .as_i64()
             .map(|at| Utc::now().timestamp().saturating_sub(at).max(0));
-        if age.is_none_or(|secs| secs >= REFRESH.as_secs() as i64) {
-            value["stale"] = json!(true);
+        let stale =
+            value["pending"].is_null() || age.is_none_or(|secs| secs >= REFRESH.as_secs() as i64);
+        value["stale"] = json!(stale);
+        if stale {
             value["paused"] = json!(true);
             value["reason"] = json!("waiting_for_count");
         }
@@ -147,16 +186,7 @@ impl Gate {
                     consolidation::ELIGIBLE,consolidation::UNPARKED,consolidation::AWAITING),
                     params![self.high,rusqlite::types::Null,at.timestamp() as f64], |r| r.get::<_,i64>(0))?)
             });
-            match count {
-                Ok(n) => {
-                    state.held = n >= self.high || (state.held && n > self.low);
-                    state.count = Some((now, n));
-                }
-                Err(_) => {
-                    state.held = true;
-                    state.count = None;
-                }
-            }
+            state.record(now, count.ok(), self.high, self.low);
         }
         let (allowed, report) = store.read(|tx| state.scan(tx.sql(), at, self.high))?;
         *self.report.lock().unwrap() = report;
@@ -165,6 +195,12 @@ impl Gate {
 }
 
 impl State {
+    fn record(&mut self, at: Instant, count: Option<i64>, high: i64, low: i64) {
+        self.held = count.is_none_or(|n| n >= high || (self.held && n > low));
+        // Back off on a timeout, too. Current work can keep running.
+        self.count = Some((at, count));
+    }
+
     fn scan(
         &mut self,
         db: &Connection,
@@ -226,29 +262,36 @@ impl State {
                 while let Some(row) = rows.next()? {
                     read += 1;
                     chat.scanned = row.get(0)?;
-                    if row.get::<_, bool>(1)? {
-                        let stamp = |col: usize| -> rusqlite::Result<_> {
-                            Ok(row
-                                .get::<_, Option<f64>>(col)?
-                                .map(|v| (v * 1000.).round() as i64))
-                        };
-                        chat.inputs.push_back(Stamp {
-                            seq: chat.scanned,
-                            written: stamp(2)?,
-                            captured: stamp(3)?,
-                        });
+                    if let Some(stamp) = Stamp::read(row)? {
+                        chat.inputs.push_back(stamp);
                     }
                 }
-                budget = budget.saturating_sub(read);
+                drop(rows);
                 if read < PAGE {
                     chat.scanned = latest;
                 }
+                // Notice a new message at the end of a large import immediately.
+                // Never move the extraction cursor to it. The prefix must finish first.
+                if through > chat.scanned && chat.tail.as_ref().is_none_or(|t| t.seq != through) {
+                    let mut tail = stmt.query(params![
+                        get_str(&group, "source")?,
+                        get_str(&group, "conversation_id")?,
+                        through - 1,
+                        through
+                    ])?;
+                    chat.tail = tail.next()?.map(Stamp::read).transpose()?.flatten();
+                    read += 1;
+                }
+                budget = budget.saturating_sub(read);
             }
             let mut seen = [false; 3];
             let mut first = None;
-            let mut current = false;
+            if chat.tail.as_ref().is_some_and(|t| t.seq <= chat.scanned) {
+                chat.tail = None;
+            }
+            let mut current = None;
             let mut blocked = false;
-            for stamp in &chat.inputs {
+            for stamp in chat.inputs.iter().chain(&chat.tail) {
                 let class = stamp.class(now);
                 let total = &mut totals[class];
                 total.count += 1;
@@ -260,7 +303,7 @@ impl State {
                 if stamp.seq <= through {
                     first.get_or_insert(class);
                     if class == 0 {
-                        current = true;
+                        current = Some(stamp.seq);
                         blocked |= seen[1] || seen[2];
                     }
                 }
@@ -269,13 +312,25 @@ impl State {
                 incomplete += 1;
             }
             if through > cursor {
-                let class = if current { 0 } else { first.unwrap_or(0) };
+                let class = if current.is_some() {
+                    0
+                } else {
+                    first.unwrap_or(0)
+                };
                 if blocked {
                     mixed += 1;
                 }
-                if current || chat.scanned >= through || (!self.held && first.is_some()) {
+                if current.is_some() || chat.scanned >= through || (!self.held && first.is_some()) {
                     if class == 0 || !self.held {
-                        admission.allowed.insert(position, (cursor, through, class));
+                        // A mixed prefix can pass. An old suffix must wait.
+                        let limit = if self.held {
+                            current.unwrap_or(through)
+                        } else {
+                            through
+                        };
+                        admission
+                            .allowed
+                            .insert(position, (cursor, through, class, limit));
                     } else {
                         held += 1;
                     }
@@ -283,12 +338,59 @@ impl State {
             }
             self.chats.insert(position, chat);
         }
-        let count = self.count.map(|(_, n)| n);
+        let count = self.count.and_then(|(_, n)| n);
         let report = json!({"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
             "paused":self.held,"reason":if count.is_none() {"waiting_for_count"} else if self.held {"backlog"} else {"open"},
             "pending":count,"count_capped":count==Some(high),"current":totals[0].json(),
             "late":totals[1].json(),"history":totals[2].json(),"held_conversations":held,
             "mixed_exempt_conversations":mixed,"incomplete_conversations":incomplete});
         Ok((admission, report))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_by_age_now_then_by_delay_at_capture() {
+        let now = 20 * DAY;
+        let class = |written, captured| {
+            Stamp {
+                seq: 1,
+                written,
+                captured,
+            }
+            .class(now)
+        };
+        assert_eq!(class(Some(now - 2 * DAY), Some(now)), 0);
+        assert_eq!(class(Some(now - 2 * DAY - 1), Some(now - 1)), 1);
+        assert_eq!(class(Some(now - 2 * DAY - 1), Some(now)), 2);
+        assert_eq!(class(None, Some(now - 10 * DAY)), 0);
+        assert_eq!(class(Some(0), None), 0);
+        assert_eq!(class(Some(now + 1), Some(now)), 0);
+        assert_eq!(class(Some(0), Some(now + 1)), 0);
+    }
+
+    #[test]
+    fn hold_on_stale_counts_and_keep_the_last_decision_between_limits() {
+        assert!(Gate::new(3, 0).is_err());
+        assert!(Gate::new(3, 3).is_err());
+        let gate = Gate::new(4, 2).unwrap();
+        assert_eq!(gate.status()["stale"], true);
+        let mut state = gate.state.lock().unwrap();
+        for (count, held) in [
+            (Some(3), true),
+            (Some(2), false),
+            (Some(3), false),
+            (Some(4), true),
+            (Some(3), true),
+            (Some(1), false),
+            (None, true),
+            (Some(3), true),
+        ] {
+            state.record(Instant::now(), count, gate.high, gate.low);
+            assert_eq!(state.held, held);
+        }
     }
 }
