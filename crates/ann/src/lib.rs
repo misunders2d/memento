@@ -2,6 +2,7 @@
 pub mod discovery;
 pub mod eligibility;
 pub mod speech;
+mod speech_archive;
 pub mod unsaid;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
@@ -296,6 +297,7 @@ pub struct Projection {
     signature: ModelSignature,
     hot: Shard,
     cold: Shard,
+    speech_only: bool,
     /// Held by the one archive search that runs (`search_archive`).
     archive_search: Mutex<()>,
     /// First quick looks waiting for `archive_search`; every other step lets them pass.
@@ -682,12 +684,16 @@ fn reconcile_raw_tiers(store: &Store) -> Result<()> {
 }
 impl Projection {
     pub fn open(store: Arc<Store>, signature: ModelSignature) -> Result<Arc<Self>> {
+        Self::open_with(store, signature, speech::enabled())
+    }
+    fn open_with(store: Arc<Store>, signature: ModelSignature, speech_only: bool) -> Result<Arc<Self>> {
         let root = store.data_dir().join("search");
+        let cold = if speech_only { root.join(speech::directory()) } else { root.join("cold") };
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&root)?;
-        for path in [&root, &root.join("hot"), &root.join("cold")] {
+        for path in [&root, &root.join("hot"), &cold] {
             if path.exists() && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
                 return Err(Error::Validation(
                     "Search storage cannot be a symbolic link",
@@ -732,7 +738,8 @@ impl Projection {
             store,
             signature,
             hot: shard(root.join("hot"), Tier::Hot)?,
-            cold: shard(root.join("cold"), Tier::Cold)?,
+            cold: shard(cold, Tier::Cold)?,
+            speech_only,
             archive_search: Mutex::new(()),
             archive_looks: AtomicUsize::new(0),
             archive_searches: AtomicUsize::new(0),
@@ -884,7 +891,17 @@ impl Projection {
         while let Some(chunk) = chunks.next() {
             check(deadline)?;
             let batch = chunk.iter().copied().collect::<BTreeSet<_>>();
-            let rows = rows(tx, tier, Some(&batch), None)?;
+            let mut rows = rows(tx, tier, Some(&batch), None)?;
+            if self.speech_only && tier == Tier::Cold {
+                let mut reader = speech_archive::Reader::default();
+                let mut kept = Vec::new();
+                for row in rows {
+                    if row.kind != "episode" || reader.keep(tx, &row.target)? {
+                        kept.push(row);
+                    }
+                }
+                rows = kept;
+            }
             let present = rows.iter().map(|r| r.seq).collect::<BTreeSet<_>>();
             let gone = batch.difference(&present).map(|v| PointId::NumId(*v as u64)).collect();
             let points = points(tx, &rows)?;
@@ -923,10 +940,17 @@ impl Projection {
         if !self.ready(tier) {
             return Ok(true);
         }
+        // The trial archive leaves the original archive's replay log intact.
+        // Only events past this archive's last durable save need another save.
+        let after = if self.speech_only && tier == Tier::Cold {
+            self.cold.saved.lock().map_err(|_| unavailable())?.as_ref().ok_or_else(unavailable)?.cursor.id
+        } else {
+            i64::MIN
+        };
         let waiting: usize = self.store.read(|tx| {
             Ok(tx.sql().query_row(
-                "SELECT count(*) FROM (SELECT 1 FROM projection_events WHERE tier=? LIMIT ?)",
-                params![tier.as_str(), BATCH],
+                "SELECT count(*) FROM (SELECT 1 FROM projection_events WHERE tier=? AND id>? LIMIT ?)",
+                params![tier.as_str(), after, BATCH],
                 |r| r.get(0),
             )?)
         })?;
@@ -965,7 +989,7 @@ impl Projection {
                     |r| r.get(0),
                 )?)
             })?;
-            if dirty {
+            if dirty && !(self.speech_only && tier == Tier::Cold) {
                 self.store.write(|writer| writer.acknowledge(tier, &cursor))?;
             }
             // Same-tier foreground reads/updates may use the native Arc during vendor
@@ -1014,11 +1038,19 @@ impl Projection {
             };
             persist(&staging, &checkpoint)?;
             let mut after = None;
+            let mut reader = speech_archive::Reader::default();
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
                 let next = self.store.read(|tx| {
+                    if self.speech_only && tier == Tier::Cold {
+                        let (ids, next) = reader.page(tx, after)?;
+                        if !ids.is_empty() {
+                            upsert(&shard, points(tx, &rows(tx, tier, Some(&ids), None)?)?)?;
+                        }
+                        return Ok(next);
+                    }
                     let batch = rows(tx, tier, None, after)?;
                     upsert(&shard, points(tx, &batch)?)?;
                     Ok(batch.last().map(|r| r.seq))
@@ -1076,8 +1108,9 @@ impl Projection {
             ))?));
             *saved = Some(final_checkpoint.clone());
             state.checkpoint = Some(final_checkpoint.clone());
-            self.store
-                .write(|writer| writer.acknowledge(tier, &final_checkpoint.cursor))?;
+            if !(self.speech_only && tier == Tier::Cold) {
+                self.store.write(|writer| writer.acknowledge(tier, &final_checkpoint.cursor))?;
+            }
             target.ready.store(true, Ordering::Release);
             if retired.exists() {
                 std::fs::remove_dir_all(retired)?;

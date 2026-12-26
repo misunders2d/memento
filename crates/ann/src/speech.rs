@@ -6,6 +6,21 @@ use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
 
 const INCLUDE_THINKING: bool = false;
 const INCLUDE_SUMMARIES: bool = false;
+pub(super) const STRICT: bool = true;
+
+pub fn enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("MEMENTO_SPEECH_ONLY").is_ok_and(|v| v == "1"));
+    *ENABLED
+}
+
+pub(super) fn directory() -> String {
+    // A measurement build must never reopen an archive made with a different rule.
+    format!(
+        "cold-speech-v1-{}{}{}",
+        STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
+    )
+}
 
 #[derive(Debug)]
 pub struct Span {
@@ -486,5 +501,60 @@ mod tests {
         assert_eq!(said("user", &text), ["Peer: first\nsecond"]);
         assert_eq!(speech.spans[0].peer.as_ref(), Some(&one));
         assert!(shared(&msg).is_empty());
+    }
+}
+
+impl Speech {
+    /// The earliest complete copy owns the message, even after it is forgotten.
+    /// Later appearances cannot resurrect it. No lookup for ordinary dialogue.
+    pub fn unique(
+        &mut self,
+        tx: &memento_core::ReadTxn<'_>,
+        id: &str,
+        first: &mut std::collections::HashMap<String, String>,
+    ) -> memento_core::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = 0;
+        for i in 0..self.spans.len() {
+            if let Some(peer) = &self.spans[i].peer {
+                if !seen.insert(peer.clone()) {
+                    continue;
+                }
+                if !first.contains_key(peer) {
+                    let mut q = tx.sql().prepare_cached(
+                        "SELECT e.id,e.kind FROM episodes_fts JOIN episodes e ON e.seq=episodes_fts.rowid \
+                        WHERE episodes_fts MATCH ?1 AND e.kind IN ('user','assistant') AND \
+                        coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message' AND \
+                        coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 \
+                        ORDER BY episodes_fts.rowid LIMIT 64"
+                    )?;
+                    let mut rows = q.query([format!("\"{peer}\"")])?;
+                    while let Some(row) = rows.next()? {
+                        let candidate = row.get::<_, String>(0)?;
+                        if candidate == id || {
+                            let text = tx
+                                .original_text(&candidate)?
+                                .ok_or_else(super::unavailable)?;
+                            Speech::new(&row.get::<_, String>(1)?, &text)
+                                .spans
+                                .iter()
+                                .any(|s| s.peer.as_ref() == Some(peer))
+                        } {
+                            first.insert(peer.clone(), candidate);
+                            break;
+                        }
+                    }
+                }
+                if first.get(peer).is_some_and(|source| source != id) {
+                    continue;
+                }
+            }
+            self.spans.swap(kept, i);
+            self.framed.swap(kept, i);
+            kept += 1;
+        }
+        self.spans.truncate(kept);
+        self.framed.truncate(kept);
+        Ok(())
     }
 }

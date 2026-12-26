@@ -1,6 +1,6 @@
 //! Bounded background text indexing. Model and ANN hint work never hold the writer.
 use crate::{index_cleanup::Cleanup, records, state_file};
-use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE, unsaid::Unsaid};
+use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE, speech, unsaid::Unsaid};
 use memento_core::{CharSpan, Error, F32Blob, Result, Store, Tier, VectorKind, VectorWrite, raw};
 use memento_domain::{self as domain, jobs::timestamp};
 use memento_embedding::EmbeddingModel;
@@ -84,7 +84,7 @@ const WAITS: &str = concat!(
     episode_chunks x WHERE x.episode_id=?1 AND NOT EXISTS(SELECT 1 FROM vector_items i JOIN vector_blobs b \
     INDEXED BY vector_blobs_status_current_v1 ON b.seq=i.seq AND b.current=1 WHERE i.target=x.id AND \
     i.kind='episode' AND i.version=1) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE f.target=x.id \
-    AND f.version=1 AND f.resolved=0))) AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE \
+    AND f.version=1 AND f.resolved=0) AND (?2=0 OR x.start<x.end))) AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE \
     f.source=e.source AND f.event_id=e.event_id)"
 );
 const EPISODE: &str = concat!(
@@ -95,6 +95,13 @@ const EPISODE: &str = concat!(
     " AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND \
     f.event_id=e.event_id)"
 );
+fn episode_source() -> String {
+    if speech::enabled() {
+        format!("{EPISODE} AND x.start<x.end")
+    } else {
+        EPISODE.into()
+    }
+}
 /// Excluded raw chunks whose vectors predate the message-only rule. Only embeddings
 /// are removed here; `UNUSED` then removes the vectorless chunk rows.
 const RETIRED: &str = concat!(
@@ -278,7 +285,7 @@ pub(crate) fn sources() -> [(String, &'static str); 3] {
     [
         (NODE.into(), "node_versions"),
         (candidate_source(), "candidates"),
-        (EPISODE.into(), "episode_chunks"),
+        (episode_source(), "episode_chunks"),
     ]
 }
 /// Rename when it changes which memories or candidates get vectors, so that all are checked again.
@@ -456,22 +463,36 @@ impl Indexer {
         tally.lap(Stage::PrepareHydrate, &mut at);
         let (kind, text) = source?;
         let text = text.ok_or(Error::Unavailable("Index source is unavailable"))?;
-        let unsaid = Unsaid::new(&kind, &text);
+        let speech_only = speech::enabled();
+        let unsaid = (!speech_only).then(|| Unsaid::new(&kind, &text));
+        let ranges = if speech_only {
+            let mut selected = speech::Speech::new(&kind, &text);
+            if selected.spans.iter().any(|span| span.peer.is_some()) {
+                self.store.read(|tx| selected.unique(tx, id, &mut Default::default()))?;
+            }
+            selected.spans.into_iter().map(|span| (span.start, span.end)).collect()
+        } else {
+            domain::source_text_ranges(&text)
+        };
         let mut spans = Vec::new();
-        for (left, right) in domain::source_text_ranges(&text) {
+        for (left, right) in ranges {
             let part = CharSpan {
                 start: left,
                 end: right,
             }
             .slice(&text)?;
             for (start, end) in self.model.chunks(&part)? {
-                let piece = CharSpan { start, end }.slice(&part)?;
-                if !unsaid.is(&piece, left + start) {
-                    spans.push((left + start, left + end));
+                if let Some(unsaid) = &unsaid {
+                    let piece = CharSpan { start, end }.slice(&part)?;
+                    if unsaid.is(&piece, left + start) {
+                        continue;
+                    }
                 }
+                spans.push((left + start, left + end));
             }
         }
-        // A blank piece marks a message as done when it says nothing.
+        // A blank piece marks a message as done without encoding it in speech
+        // mode. It does not prevent a future rule from adding nonempty spans.
         if spans.is_empty() {
             spans.push((0, 0));
         }
@@ -523,10 +544,10 @@ impl Indexer {
             let mut at = Instant::now();
             let chunk = self
                 .store
-                .read(|tx| records::one(tx.sql(), &format!("SELECT a.* FROM ({EPISODE}) a WHERE a.episode_id=? AND NOT EXISTS(SELECT 1 FROM \
+                .read(|tx| records::one(tx.sql(), &format!("SELECT a.* FROM ({}) a WHERE a.episode_id=? AND NOT EXISTS(SELECT 1 FROM \
                     vector_items i JOIN vector_blobs b ON b.seq=i.seq WHERE i.target=a.id AND i.kind=a.kind AND \
                     i.version=a.version) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE f.target=a.id AND \
-                    f.version=a.version AND f.resolved=0) ORDER BY a.start LIMIT 1"), [&id]));
+                    f.version=a.version AND f.resolved=0) ORDER BY a.start LIMIT 1", episode_source()), [&id]));
             tally.lap(Stage::SelectChunk, &mut at);
             if let Some(chunk) = chunk? {
                 return Ok(Pending::Unit(chunk));
@@ -624,7 +645,7 @@ impl Indexer {
         let resolved = resolve_due_failures(&self.store);
         tally.lap(Stage::ResolveFailures, &mut at);
         resolved?;
-        let retired = self.retire_excluded();
+        let retired = if speech::enabled() { Ok(false) } else { self.retire_excluded() };
         tally.lap(Stage::Retire, &mut at);
         let retired = retired?;
         tally.count(Count::RetireBatches, usize::from(retired));
@@ -914,7 +935,7 @@ impl Walk {
         self.list(db)?;
         let mut waits = db.prepare(WAITS)?;
         let mut waits = |id: &str| {
-            waits.query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).optional()
+            waits.query_row(params![id, speech::enabled()], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).optional()
         };
         while let Some((seq, id)) = self.unchecked.last() {
             let seq = *seq;
@@ -1459,6 +1480,52 @@ mod tests {
         panic!("indexer did not go idle");
     }
     #[test]
+    fn speech_only_encodes_dialogue_and_finishes_silent_messages() -> Result<()> {
+        if !speech::enabled() {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "indexing::tests::speech_only_encodes_dialogue_and_finishes_silent_messages"])
+                .env("MEMENTO_SPEECH_ONLY", "1")
+                .status()?;
+            assert!(child.success());
+            return Ok(());
+        }
+        let (_dir, store, _, _) = fixture();
+        let capture = |event: &str, text: &str, metadata: Value| {
+            store.capture(serde_json::from_value(json!({
+                "source":"synthetic","event_id":event,"conversation_id":"thread","kind":"assistant",
+                "text":text,"metadata":metadata
+            })).unwrap()).unwrap().id
+        };
+        let answer = capture("answer", r#"[{"type":"thinking","signature":"hidden"},{"type":"text","text":"Привет"}]"#, json!({}));
+        let blank = capture("blank", r#"[{"type":"thinking","signature":"hidden"}]"#, json!({}));
+        capture("skip", "hook", json!({"extraction_mode":"skip"}));
+        capture("mixed", r#"[{"type":"text","text":"extra"},{"type":"tool_use","input":"hidden"}]"#, json!({"evidence_eligible":false}));
+        let projection = Projection::open(store.clone(), memento_core::ModelSignature::pinned())?;
+        projection.rebuild(Tier::Hot, &AtomicBool::new(false))?;
+        let indexer = Indexer::with_encoder(store.clone(), projection, Encoder::Fixed(|text| {
+            assert!(matches!(text, "Привет" | "Original exact source for revision tests"), "{text}");
+            fixed(text)
+        }), Arc::new(AtomicBool::new(false)));
+        drain(&indexer);
+        store.read(|tx| {
+            let db = tx.sql();
+            let query = "SELECT count(*) FROM episode_chunks x JOIN vector_items i ON i.target=x.id WHERE x.episode_id=?";
+            assert_eq!(db.query_row(query, [&answer], |r|r.get::<_,i64>(0))?,1);
+            assert_eq!(db.query_row(query, [&blank], |r|r.get::<_,i64>(0))?,0);
+            for source in [None, Some("synthetic")] {
+                let counts = status(db, source, false, true, false)?;
+                assert_eq!(counts["total"], 2);
+                assert_eq!(counts["indexed"], 2);
+                assert_eq!(counts["unprepared_episodes"], 0);
+                assert_eq!(counts["pending"], 0);
+            }
+            let waiting = waiting_messages(db)?;
+            assert_eq!(waiting["waiting"],0);
+            assert_eq!(waiting["waiting_blocks_and_summaries"],0);
+            Ok(())
+        })
+    }
+    #[test]
     fn one_turn_indexes_the_waiting_messages_behind_memories_and_ends_with_its_share() {
         let messages = |store: &Store| -> i64 {
             store.read(|tx| Ok(tx.sql().query_row(
@@ -1898,7 +1965,7 @@ pub fn status(
             forgotten_targets f WHERE f.target=n.id) AND {nodes} UNION ALL SELECT \
             c.id,'candidate',1,c.id FROM candidates c WHERE {ACTIVE_CANDIDATE} AND {candidates} UNION \
             ALL SELECT x.id,'episode',1,x.id FROM episodes e INDEXED BY {episode_index} LEFT JOIN \
-            episode_chunks x ON x.episode_id=e.id WHERE {episode_filter} UNION ALL SELECT \
+            episode_chunks x ON x.episode_id=e.id WHERE {episode_filter}{pieces} UNION ALL SELECT \
             s.id,'segment',1,n.id FROM segments s JOIN node_versions n ON n.id=s.node_id WHERE \
             n.state='active' AND n.version=(SELECT max(x.version) FROM node_versions x WHERE x.id=n.id) \
             AND NOT EXISTS(SELECT 1 FROM forgotten_targets f WHERE f.target=n.id) AND {visible} AND \
@@ -1911,6 +1978,7 @@ pub fn status(
             LEFT JOIN index_failures f ON f.target=a.id AND f.version=a.version AND f.resolved=0",
         nodes = membership("n.id"),
         candidates = membership("c.id"),
+        pieces = if speech::enabled() { " AND (x.id IS NULL OR x.start<x.end)" } else { "" },
         visible = memento_ann::eligibility::visible_sql("n.id")
     );
     let mut result = records::one(db, &sql, [source])?
@@ -1937,10 +2005,11 @@ pub fn waiting_messages(db: &Connection) -> Result<Value> {
         " AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id) \
         AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN vector_items i ON i.target=x.id AND i.kind='episode' \
         AND i.version=1 JOIN vector_blobs b INDEXED BY vector_blobs_status_current_v1 ON b.seq=i.seq \
-        AND b.current=1 WHERE x.episode_id=e.id) AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN \
+        AND b.current=1 WHERE x.episode_id=e.id) AND (?2=0 OR NOT EXISTS(SELECT 1 FROM episode_chunks x \
+        WHERE x.episode_id=e.id AND x.start=x.end)) AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN \
         index_failures f ON f.target=x.id AND f.version=1 AND f.resolved=0 WHERE x.episode_id=e.id)"
     );
-    records::one(db, sql, [RECENT])?.ok_or(Error::Unavailable("Index counts are unavailable"))
+    records::one(db, sql, params![RECENT, speech::enabled()])?.ok_or(Error::Unavailable("Index counts are unavailable"))
 }
 /// Live worker/search readiness, independent of the unit counts.
 pub fn live_fields(error: bool, hot_ready: bool, cold_ready: bool) -> Value {
