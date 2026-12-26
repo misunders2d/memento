@@ -667,21 +667,17 @@ impl Retrieval {
                     Self::hot_preview(view, request, vector, archive, period?, timings)
                 },
                 |tx, hot| {
-                    // The archive is searched beside the work on Hot rows, at most for two
-                    // thirds of the time left: the rest is for reading and scoring what it
-                    // found. Only a deep question may take all of that.
+                    // The archive is searched beside the work on Hot rows. The rest of its part
+                    // is for reading and scoring what it found, for a deep question more of it.
                     // Whatever keeps it from finishing costs its rows, never this result.
                     let now = Instant::now();
                     let left = deadline.saturating_duration_since(now);
                     let search = if archive {
                         let (n, pool) = Self::archive_ask(request);
-                        let most = left * 2 / 3;
-                        let (wait, share) = if deep {
-                            (most, most)
-                        } else {
-                            (messages::ARCHIVE_WAIT.min(most), messages::ARCHIVE_SHARE)
-                        };
-                        Some(projection.search_archive(vector, n, pool, now + wait, share))
+                        let part = left.min(messages::archive_part(request));
+                        let most = if deep { part * 2 / 3 } else { part * 4 / 5 };
+                        let share = if deep { most } else { messages::ARCHIVE_SHARE };
+                        Some(projection.search_archive(vector, n, pool, now + most, share))
                     } else {
                         Self::asks_messages(request, hot.period.is_some()).then(|| {
                             let until = now + messages::GLANCE.min(left / 3);
@@ -919,6 +915,7 @@ impl Retrieval {
         // Nested SQL-family clocks of this thread belong to this cut from here on.
         timings.absorb_notes(true);
         let mut clock = Instant::now();
+        let archive_end = clock + messages::archive_part(request);
         // Each stage's time is recorded before its error propagates.
         // Main's name selection, unchanged; whole-prompt names are offered only afterwards.
         let named = if period.is_some() {
@@ -1007,23 +1004,17 @@ impl Retrieval {
                 // without it. Those not read then are read below if the result gets to them. A
                 // short name is looked for in all of them (`lead`).
                 let name = messages::short_name(&request.query);
-                // Pictures from chats are no answer: they do not keep the archive from being asked.
-                let mut words = 0;
-                for row in matches.values() {
-                    words += usize::from(!Self::set_aside(&inputs, row, &and_targets)?);
-                }
                 let mut enough = false;
                 while !enough && let Some(hit) = waiting.hits.pop() {
                     if let Some((id, row)) =
                         Self::admit_waiting(&inputs, &hit, &keyword_targets, &or_only, &mut waiting.admitted, None)?
                     {
                         enough = !name && records::meaningful(db, &row)?;
-                        words += usize::from(!Self::set_aside(&inputs, &row, &and_targets)?);
                         matches.insert(id, row);
-                        enough |= !name && words + gate >= limit;
+                        enough |= !name && matches.len() + gate >= limit;
                     }
                 }
-                need_archive = !meaningful(&matches)? && words + gate < limit;
+                need_archive = !meaningful(&matches)? && matches.len() + gate < limit;
             }
         }
         clock = timings.lap(Stage::Validation, clock);
@@ -1042,22 +1033,13 @@ impl Retrieval {
             // Raw passages only add to the rows above. Their own earlier time limit keeps
             // enough to deliver those when reading or scoring passages takes too long.
             let left = deadline.saturating_duration_since(Instant::now());
-            let soft = deadline.checked_sub(left / 8).unwrap_or(deadline);
-            let raw = bounded(db, soft, deadline, || {
-                let inputs = PassInputs { deadline: soft, ..inputs };
-                if deep {
-                    Self::add_deep_raw(&inputs, archived, deep_raw, &mut clock, &mut matches)
-                } else {
-                    Self::add_archive_fallback(&inputs, archived, parked_preview, &mut clock, &mut matches)
-                }
-            });
+            let soft = deadline.checked_sub(left / 8).unwrap_or(deadline).min(archive_end);
+            if deep {
+                Self::add_deep_raw(&inputs, soft, archived, deep_raw, &mut clock, &mut matches)
+            } else {
+                Self::add_archive_fallback(&inputs, soft, archived, parked_preview, &mut clock, &mut matches)
+            }?;
             clock = timings.lap(Stage::Fallback, clock);
-            match raw {
-                Err(error) if soft_bound(&error) && Instant::now() < deadline => {
-                    timings.archive_incomplete("deadline");
-                }
-                raw => raw?,
-            }
         } else if !archive && !need_archive && Self::asks_messages(request, period.is_some()) {
             archived()?;
             clock = timings.lap(Stage::SearchCold, clock);
@@ -1662,6 +1644,7 @@ impl Retrieval {
     // Deep recall: Hot and Cold raw passages plus episode FTS, validated before joining `matches`.
     fn add_deep_raw(
         inputs: &PassInputs<'_, '_, '_>,
+        soft: Instant,
         archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         deep_raw: Vec<SearchHit>,
         clock: &mut Instant,
@@ -1671,23 +1654,48 @@ impl Retrieval {
         if READ_EVERY_HIT.with(std::cell::Cell::get) {
             return tests::deep_raw_reading_every_hit(inputs, archived, deep_raw, matches);
         }
-        let PassInputs {
-            tx,
-            db,
-            request,
-            limit,
-            deadline,
-            score,
-            timings,
-            ..
-        } = *inputs;
+        let rows = Self::raw_passages(inputs, soft, archived, deep_raw, inputs.limit, clock, |_| Ok(Some(false)))?;
+        for (id, row) in rows {
+            matches.entry(id).or_insert(row);
+        }
+        Ok(())
+    }
+    // Raw passages by words and by meaning that the scorer accepts. `historical` says whether a
+    // message may be shown, and whether as an old one. Reading and scoring end at `soft`: what
+    // was read by then is scored, what was scored by then is returned.
+    fn raw_passages(
+        inputs: &PassInputs<'_, '_, '_>,
+        soft: Instant,
+        archived: impl FnOnce() -> Result<Vec<SearchHit>>,
+        mut hits: Vec<SearchHit>,
+        limit: usize,
+        clock: &mut Instant,
+        historical: impl Fn(&str) -> Result<Option<bool>>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let PassInputs { tx, db, request, deadline, score, timings, .. } = *inputs;
+        // The last part of the time left stays for the step after.
+        let until = |keep: u32| {
+            let now = Instant::now();
+            (now + soft.saturating_duration_since(now) * (keep - 1) / keep).min(soft)
+        };
+        let in_time = |end: Instant, read: &mut dyn FnMut() -> Result<()>| match bounded(db, end, deadline, read) {
+            Err(error) if soft_bound(&error) && Instant::now() < deadline => {
+                timings.archive_incomplete("deadline");
+                Ok(())
+            }
+            read => read,
+        };
         // Read while the archive is still being searched.
         let mut passages = Vec::new();
-        for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
-            passages.extend(records::matched_passage(tx, &id, &request.query, false)?);
-        }
+        in_time(until(4), &mut || {
+            for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
+                if let Some(historical) = historical(&id)? {
+                    passages.extend(records::matched_passage(tx, &id, &request.query, historical)?);
+                }
+            }
+            Ok(())
+        })?;
         *clock = timings.lap(Stage::Fallback, *clock);
-        let mut hits = deep_raw;
         let cold = archived()?;
         timings.count(Count::ColdHits, cold.len());
         *clock = timings.lap(Stage::SearchCold, *clock);
@@ -1697,7 +1705,7 @@ impl Retrieval {
         for hit in &hits {
             cosines.entry(hit.target.clone()).or_insert_with(|| json!(hit.cosine));
         }
-        let mut raw_matches = BTreeMap::new();
+        let mut found = BTreeMap::new();
         for mut row in passages {
             // The value a semantic row shows, so that equal distances keep their order.
             let cosine = cosines.remove(key(&row)).and_then(|v| v.as_f64());
@@ -1709,44 +1717,58 @@ impl Retrieval {
                     "match":if cosine.is_some(){"hybrid"}else{"keyword"}
                 }),
             );
-            raw_matches.insert(key(&row).to_owned(), row);
+            found.insert(key(&row).to_owned(), row);
         }
         // Passages without the words, nearest first. The scorer takes only so many of them
         // and the rest is dropped, so the rest is not read.
         hits.retain(|hit| cosines.remove(&hit.target).is_some());
         hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.target.cmp(&b.target)));
         let wanted = if score.is_some() { shortlist(limit) } else { usize::MAX };
-        let mut read = 0;
-        for hit in &hits {
-            if read == wanted {
-                break;
+        in_time(until(2), &mut || {
+            let mut read = 0;
+            for hit in &hits {
+                if read == wanted {
+                    break;
+                }
+                let episode: Option<String> = db
+                    .query_row("SELECT episode_id FROM episode_chunks WHERE id=?", [&hit.target], |r| r.get(0))
+                    .optional()?;
+                let Some(historical) = episode.map_or(Ok(None), |id| historical(&id))? else { continue };
+                let Some(mut row) = hydrate(tx, hit, historical)? else { continue };
+                records::merge(
+                    &mut row,
+                    json!({"cosine":hit.cosine,"score":hit.cosine,"match":"semantic"}),
+                );
+                // The scorer passes over a blank passage.
+                read += usize::from(row["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
+                found.insert(key(&row).to_owned(), row);
             }
-            let Some(mut row) = hydrate(tx, hit, false)? else { continue };
-            records::merge(
-                &mut row,
-                json!({"cosine":hit.cosine,"score":hit.cosine,"match":"semantic"}),
-            );
-            // The scorer passes over a blank passage.
-            read += usize::from(row["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
-            raw_matches.insert(key(&row).to_owned(), row);
-        }
-        validate_text_passages(
-            db,
-            &mut raw_matches,
-            limit,
-            deadline,
-            score,
-            &HashSet::new(),
-            request.explain,
-        )?;
-        for (id, row) in raw_matches {
-            matches.entry(id).or_insert(row);
-        }
-        Ok(())
+            Ok(())
+        })?;
+        // The scorer stops a little after its time; that must not cost what it scored before.
+        let over = std::cell::Cell::new(false);
+        let scored = |documents: &[&str], _: Instant| {
+            let logits = match score {
+                Some(score) if !over.get() => score(documents, soft),
+                _ => return Ok(vec![f32::MIN; documents.len()]),
+            };
+            match logits {
+                Err(error) if soft_bound(&error) => {
+                    timings.archive_incomplete("deadline");
+                    over.set(true);
+                    Ok(vec![f32::MIN; documents.len()])
+                }
+                logits => logits,
+            }
+        };
+        let scored: Option<&TextScore<'_>> = if score.is_some() { Some(&scored) } else { None };
+        validate_text_passages(db, &mut found, limit, deadline, scored, &HashSet::new(), request.explain)?;
+        Ok(found)
     }
     // Archive cut: raw fallback passages and, for automatic recall, at most one parked candidate.
     fn add_archive_fallback(
         inputs: &PassInputs<'_, '_, '_>,
+        soft: Instant,
         archived: impl FnOnce() -> Result<Vec<SearchHit>>,
         parked_preview: Option<Result<Vec<SearchHit>>>,
         clock: &mut Instant,
@@ -1764,20 +1786,37 @@ impl Retrieval {
             ..
         } = *inputs;
         let fallback_limit = Self::fallback_limit(request);
-        let fallback_hits = archived()?;
-        timings.count(Count::ColdHits, fallback_hits.len());
-        *clock = timings.lap(Stage::SearchCold, *clock);
-        let mut fallback = Self::raw_fallback_scored(
-            tx,
-            fallback_hits,
-            &request.query,
-            fallback_limit,
-            !request.automatic,
-            at,
-            deadline,
-            score,
-            request.explain,
-        )?;
+        #[cfg(not(test))]
+        let every_hit = request.automatic;
+        #[cfg(test)]
+        let every_hit = request.automatic || READ_EVERY_HIT.with(std::cell::Cell::get);
+        let mut fallback = if every_hit {
+            let fallback_hits = archived()?;
+            timings.count(Count::ColdHits, fallback_hits.len());
+            *clock = timings.lap(Stage::SearchCold, *clock);
+            Self::raw_fallback_scored(
+                tx,
+                fallback_hits,
+                &request.query,
+                fallback_limit,
+                !request.automatic,
+                at,
+                deadline,
+                score,
+                request.explain,
+            )?
+        } else {
+            let state = |episode: &str| Self::raw_fallback_state(tx, episode);
+            let rows = Self::raw_passages(inputs, soft, archived, Vec::new(), fallback_limit, clock, state)?;
+            let mut rows: Vec<Value> = rows.into_values().collect();
+            for row in &mut rows {
+                ranked(db, row, at)?;
+                row["related"] = json!([]);
+            }
+            rows.sort_by(order);
+            rows.truncate(fallback_limit);
+            rows
+        };
         if request.automatic {
             let mut parked = Vec::new();
             for hit in parked_preview.ok_or(Error::Unavailable(
