@@ -17,7 +17,7 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v2-{}{}{}",
+        "cold-speech-v3-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
@@ -236,6 +236,31 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     let at = text.trim_start();
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| at.starts_with(p));
     let words = |body: &str| {
+        // Sender lines can also be inside the client's request envelope.
+        let body = if kind == "user" {
+            let plain = body.trim_start();
+            let content = plain
+                .split_once('\n')
+                .filter(|(line, _)| {
+                    line.starts_with("[T3 Code: the agent in T3 thread ")
+                        && line
+                            .trim_end()
+                            .ends_with(" sent this message, not the user.]")
+                })
+                .map_or(body, |(_, rest)| rest.trim_start());
+            if content
+                .trim_start()
+                .starts_with("Read the message with t3_thread_read {")
+                || content
+                    .trim_start()
+                    .starts_with("Delegated task finished. Read the result with task_status {")
+            {
+                return vec![];
+            }
+            content
+        } else {
+            body
+        };
         if body.trim().is_empty() {
             return Vec::new();
         }
@@ -328,8 +353,11 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         "<buzz-event",
     ]) {
         if starts(&["[Context]", "[New message", "[Buzz event:"]) {
-            static EVENT: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new(r"(?m)^\[Buzz event: [^\n]*\]\r?$").unwrap());
+            // A client can append the event directly to the preceding context.
+            // Require the next field in that case to avoid matching a mention.
+            static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?m)(?:^\[Buzz event: [^\]\r\n]+\]\r?$|\[Buzz event: [^\]\r\n]+\]\r?\nEvent ID: )").unwrap()
+            });
             if let Some(event) = EVENT.find_iter(at).last() {
                 let rest = &at[event.end()..];
                 if let Some((_, body)) = rest.split_once("\nContent: ")
@@ -464,6 +492,32 @@ mod tests {
         let wrapped = "[Context]\nContent: a quote\n[Buzz event: synthetic]\nContent: Чай\nsecond line\nTags: [[topic]]";
         assert_eq!(said("user", wrapped), ["Чай\nsecond line"]);
         assert!(ranges("user", wrapped.split_once("\nTags:").unwrap().0).is_empty());
+        let glued = "[New message]\nEnd.[Buzz event: synthetic]\nEvent ID: 1\nContent: Привет\nTags: [[topic]]";
+        assert_eq!(said("user", glued), ["Привет"]);
+        assert!(ranges("user", &glued.replace("Event ID: ", "Other: ")).is_empty());
+    }
+
+    #[test]
+    fn sender_lines_and_generated_lookups_are_not_dialogue() {
+        let header =
+            "[T3 Code: the agent in T3 thread \"fixture\" sent this message, not the user.]\n\n";
+        let lookup = "Read the message with t3_thread_read {}";
+        assert_eq!(said("user", &format!("{header}Hello")), ["Hello"]);
+        assert!(
+            ranges(
+                "user",
+                &format!("<USER_REQUEST>{header}{lookup}</USER_REQUEST>")
+            )
+            .is_empty()
+        );
+        assert!(
+            ranges(
+                "user",
+                "Delegated task finished. Read the result with task_status {}"
+            )
+            .is_empty()
+        );
+        assert_eq!(said("assistant", lookup), [lookup]);
     }
 
     #[test]
