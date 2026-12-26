@@ -6,7 +6,9 @@ use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
 
 const INCLUDE_THINKING: bool = false;
 const INCLUDE_SUMMARIES: bool = false;
-pub(super) const STRICT: bool = true;
+// Existing vectors cannot be trimmed. Keep a piece with at least half
+// dialogue. New chunks use the selected spans directly, never this threshold.
+pub(super) const STRICT: bool = false;
 
 pub fn enabled() -> bool {
     static ENABLED: LazyLock<bool> =
