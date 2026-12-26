@@ -3,6 +3,75 @@
 use super::{BATCH, ReadTxn, Result, speech::Speech};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub(super) fn rest_ratio() -> u32 {
+    std::env::var("MEMENTO_SPEECH_BUILD_REST_RATIO")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+        .min(60)
+}
+
+/// Give the disk back between pages, including after a slow native merge.
+/// Never sleep with the source snapshot open or slow down the final catch-up.
+pub(super) fn rest(work: Duration, ratio: u32, stop: &AtomicBool) {
+    let until = Instant::now() + work.saturating_mul(ratio).min(Duration::from_secs(30));
+    while !stop.load(Ordering::Acquire) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+fn allocated(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = 0u64;
+    let mut dirs = vec![path.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Called once before the archive worker starts. Never open an abandoned
+/// staging directory as a shard, follow links, or decide to remove it.
+pub(super) fn report_leftovers(root: &std::path::Path, mut log: impl std::io::Write) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let suffix = name
+            .strip_prefix("cold.building-")
+            .or_else(|| name.strip_prefix("cold.retired-"));
+        if suffix.is_some_and(|s| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let bytes =
+                allocated(&entry.path()).map_or_else(|_| "unknown".into(), |n| n.to_string());
+            let _ = writeln!(
+                log,
+                "archive_leftover folder={name} allocated_bytes={bytes}"
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -82,6 +151,48 @@ mod tests {
     use crate::{F32Blob, ModelSignature, Pool, Projection, Store, Tier};
     use memento_core::{VectorKind, VectorWrite};
     use std::{sync::atomic::AtomicBool, time::Duration};
+
+    #[test]
+    fn interrupted_build_reports_only_abandoned_archive_folders_without_following_links()
+    -> Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{MetadataExt, symlink},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let suffix = "a".repeat(32);
+        let folder = format!("cold.building-{suffix}");
+        let staged = root.join(&folder);
+        fs::create_dir_all(staged.join("edge"))?;
+        let file = staged.join("edge/part");
+        fs::write(&file, [1u8; 4096])?;
+        let bytes = file.metadata()?.blocks() * 512;
+        fs::create_dir(root.join("cold"))?;
+        fs::create_dir(root.join("cold.building-other"))?;
+        symlink(root, staged.join("link"))?;
+        symlink(&staged, root.join(format!("cold.retired-{suffix}")))?;
+        let mut output = Vec::new();
+        report_leftovers(root, &mut output);
+        assert_eq!(
+            output,
+            format!("archive_leftover folder={folder} allocated_bytes={bytes}\n").as_bytes()
+        );
+        assert!(file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn paced_build_rests_between_pages_and_observes_stop() {
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        rest(Duration::from_millis(5), 3, &stop);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+        stop.store(true, Ordering::Release);
+        let start = Instant::now();
+        rest(Duration::from_secs(10), 3, &stop);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     fn insert(store: &Store, seq: i64, text: &str, part: &str) -> Result<()> {
         store.write(|tx| {
@@ -178,6 +289,11 @@ mod tests {
         assert_eq!(ids(&old)?, [1, 2, 3, 4]);
         drop(old);
         let trial = open(true)?;
+        assert!(trial.rebuild(Tier::Cold, &AtomicBool::new(true)).is_err());
+        assert!(!trial.ready(Tier::Cold));
+        let mut output = Vec::new();
+        report_leftovers(&dir.path().join("data/search"), &mut output);
+        assert!(output.is_empty());
         trial.rebuild(Tier::Cold, &stop)?;
         assert_eq!(ids(&trial)?, [1, 4]);
         insert(&store, 5, &complete, peer)?;

@@ -733,6 +733,9 @@ impl Projection {
             }
             Ok(())
         })?;
+        if speech_only {
+            speech_archive::report_leftovers(&root, std::io::stderr());
+        }
         let start = Instant::now();
         let projection = Arc::new(Self {
             store,
@@ -1039,12 +1042,15 @@ impl Projection {
             persist(&staging, &checkpoint)?;
             let mut after = None;
             let mut reader = speech_archive::Reader::default();
+            let speech = self.speech_only && tier == Tier::Cold;
+            let ratio = if speech { speech_archive::rest_ratio() } else { 0 };
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
+                let started = (ratio > 0).then(Instant::now);
                 let (next, changed) = self.store.read(|tx| {
-                    if self.speech_only && tier == Tier::Cold {
+                    if speech {
                         let (ids, next) = reader.page(tx, after)?;
                         if ids.is_empty() {
                             return Ok((next, false));
@@ -1066,6 +1072,9 @@ impl Projection {
                         }
                         if changed && optimize(&shard)? {
                             edge(shard.flush())?;
+                        }
+                        if let Some(started) = started {
+                            speech_archive::rest(started.elapsed(), ratio, stop);
                         }
                     }
                 }
