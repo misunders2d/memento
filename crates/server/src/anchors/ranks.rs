@@ -28,7 +28,7 @@ impl Snapshot {
     fn load(db: &Connection) -> Result<Option<Self>> {
         // A large forget or a date backlog must not turn a lookup into a full scan.
         let mut gone = db.prepare_cached(
-            "WITH gone AS MATERIALIZED (SELECT e.id FROM forgotten_sources f CROSS JOIN episodes e \
+            "WITH gone AS MATERIALIZED (SELECT DISTINCT e.id FROM forgotten_sources f CROSS JOIN episodes e \
              ON e.source=f.source AND e.event_id=f.event_id LIMIT 513) \
              SELECT 0,id FROM gone UNION ALL \
              SELECT 1,r.id FROM gone CROSS JOIN extraction_runs r ON r.episode_id=gone.id UNION ALL \
@@ -37,18 +37,18 @@ impl Snapshot {
         let mut forgotten = gone.query([])?;
         let mut runs = Vec::new();
         let mut original = HashSet::new();
+        let mut episodes = 0;
         let mut n = 0;
         while let Some(row) = forgotten.next()? {
             n += 1;
             match row.get::<_, i64>(0)? {
-                0 if n > 512 => return Ok(None),
-                0 => continue,
+                0 => episodes += 1,
                 1 => runs.push(row.get::<_, String>(1)?),
                 _ => {
                     original.insert(row.get::<_, String>(1)?);
                 }
             }
-            if n > 5000 {
+            if episodes > 512 || n > 5000 {
                 return Ok(None);
             }
         }
@@ -58,7 +58,8 @@ impl Snapshot {
         )?;
         let mark = if have_dates {
             db.query_row(
-                "SELECT mark FROM memory_dates_marks_v1 WHERE feed='evidence'",
+                "SELECT mark FROM memory_dates_marks_v1 WHERE feed='evidence' \
+                 AND mark <= (SELECT coalesce(max(rowid),0) FROM graph_evidence)",
                 [],
                 |r| r.get::<_, i64>(0),
             )
