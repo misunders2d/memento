@@ -13,8 +13,9 @@ pub(super) const GLANCE: Duration = Duration::from_secs(3);
 pub(super) const ARCHIVE_WAIT: Duration = Duration::from_millis(6500);
 /// Its share while other such questions are under way.
 pub(super) const ARCHIVE_SHARE: Duration = Duration::from_millis(2500);
-/// The longest search for messages holding every word.
-const WORDS: Duration = Duration::from_millis(1000);
+/// The longest search for messages holding every word. It reads the disk one page after the other:
+/// half a second to one and a half on a server disk.
+const WORDS: Duration = Duration::from_secs(3);
 /// Newest messages holding every word that are looked at.
 const READ: usize = 1000;
 /// Passages of one chat this close are about the same thing: the first one said it.
@@ -105,9 +106,12 @@ impl Retrieval {
         let now = Instant::now();
         let soft = now + (deadline.saturating_duration_since(now) / 3).min(WORDS);
         let mut said = Vec::new();
-        match bounded(db, soft, deadline, || Self::messages_with_words(inputs, &query, soft, limit, &mut said)) {
-            Err(error) if soft_bound(&error) && Instant::now() < deadline => timings.archive_incomplete("deadline"),
+        let whole = match bounded(db, soft, deadline, || Self::messages_with_words(db, &query, soft, limit, &mut said)) {
+            Err(error) if soft_bound(&error) && Instant::now() < deadline => false,
             searched => searched?,
+        };
+        if !whole {
+            timings.archive_incomplete("deadline");
         }
         let mut exact = Vec::new();
         let mut exact_aside = HashSet::new();
@@ -188,15 +192,14 @@ impl Retrieval {
     }
     /// Chats with a message holding every word in one place, newest first, and of each chat the
     /// message that said it first: a long chat repeats it in replies, thinking and summaries. Tool calls
-    /// are no messages.
-    fn messages_with_words(
-        inputs: &PassInputs<'_, '_, '_>,
+    /// are no messages. False: the time ran out first.
+    pub(super) fn messages_with_words(
+        db: &rusqlite::Connection,
         query: &[String],
         until: Instant,
         limit: usize,
         found: &mut Vec<(String, usize, bool)>,
-    ) -> Result<()> {
-        let db = inputs.db;
+    ) -> Result<bool> {
         let asked: HashSet<&str> = query.iter().map(String::as_str).collect();
         let width = query.len() * 2 + SLACK;
         // The index checks that the words stand together. Reading the text of every message
@@ -243,14 +246,21 @@ impl Retrieval {
                 chats.push((source, conversation, seq));
             }
         }
+        let late = || Instant::now() >= until;
+        if late() {
+            return Ok(false);
+        }
         if all {
             let mut first = vec![false; found.len()];
             for (chat, seq, id) in older.into_iter().rev() {
+                if late() {
+                    return Ok(false);
+                }
                 if !first[chat] && let Some((at, false)) = at(seq)? {
                     (found[chat], first[chat]) = ((id, at, false), true);
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
         // Words so common that the search above stopped early are soon found from the start of
         // a chat as well. Rare ones are not, but then it did not stop early.
@@ -262,13 +272,16 @@ impl Retrieval {
         for ((source, conversation, seq), found) in chats.into_iter().zip(found) {
             let mut rows = first.query(params![words, source, conversation, seq])?;
             while let Some(row) = rows.next()? {
+                if late() {
+                    return Ok(false);
+                }
                 if let Some((at, false)) = at(row.get(0)?)? {
                     *found = (row.get(1)?, at, false);
                     break;
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
     /// How many of the last places a full result keeps for messages: a memory answers a
     /// question better than the words around it, so the first ones stay.
