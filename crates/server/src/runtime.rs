@@ -467,7 +467,9 @@ impl Application {
                         let status = Arc::downgrade(&background_services);
                         // One pass per process; completion now clears new contexts.
                         let contexts = Mutex::new(Some(i64::MIN));
+                        let recut = std::sync::Once::new();
                         let maintain = Arc::new(move || {
+                            recut.call_once(|| indexer.recut());
                             let step = active("raw_compression");
                             let raw = maintain_store.compress_raw_step();
                             drop(step);

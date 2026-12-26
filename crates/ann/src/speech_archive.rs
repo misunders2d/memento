@@ -2,7 +2,7 @@
 //! must still advance the rebuild cursor. No new authoritative rows.
 use super::{
     BATCH, ReadTxn, Result,
-    speech::{Sources, Speech},
+    speech::{STRICT, Sources, Speech},
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
@@ -79,8 +79,33 @@ pub(super) fn report_leftovers(root: &std::path::Path, mut log: impl std::io::Wr
 #[derive(Default)]
 pub(super) struct Reader {
     last: Option<(String, Option<Speech>)>,
+    fallback: Option<(usize, usize)>,
     sources: Sources,
 }
+
+// Decide from chunk boundaries, including pieces still waiting for a vector.
+// The first range in index order wins a tie. A single ordinary hit cancels
+// the exception for the whole message.
+fn fallback(tx: &ReadTxn<'_>, id: &str, speech: &Speech) -> Result<Option<(usize, usize)>> {
+    let mut pieces = tx.sql().prepare_cached(
+        "SELECT start,end FROM episode_chunks WHERE episode_id=? AND start<end ORDER BY start,end",
+    )?;
+    let mut rows = pieces.query([id])?;
+    let (mut best, mut most) = (None, 0);
+    while let Some(row) = rows.next()? {
+        let (start, end) = (row.get(0)?, row.get(1)?);
+        let (keep, owned) = speech.piece(start, end, STRICT);
+        if keep {
+            return Ok(None);
+        }
+        if owned > most {
+            most = owned;
+            best = Some((start, end));
+        }
+    }
+    Ok(best)
+}
+
 impl Reader {
     pub(super) fn page(
         &mut self,
@@ -131,6 +156,7 @@ impl Reader {
                 )?
                 .query_row([&id], |r| r.get::<_, String>(0))
                 .optional()?;
+            let mut extra = None;
             let speech = match kind {
                 None => Some(Speech::default()),
                 Some(kind) => match self.sources.read(tx, &id)? {
@@ -138,17 +164,27 @@ impl Reader {
                     Some(text) => {
                         let mut speech = Speech::new(&kind, &text);
                         speech.unique(tx, &id, &mut self.sources)?;
+                        if !STRICT
+                            && kind == "user"
+                            && !speech.spans.is_empty()
+                            // Shared copies use only the ordinary ownership rule.
+                            && speech.spans.iter().all(|s| s.peer.is_none())
+                            && !speech.keep(start, end, STRICT)
+                        {
+                            extra = fallback(tx, &id, &speech)?;
+                        }
                         Some(speech)
                     }
                 },
             };
             self.last = Some((id, speech));
+            self.fallback = extra;
         }
         let Some(speech) = &self.last.as_ref().unwrap().1 else {
             self.sources.skipped_pieces += 1;
             return Ok(false);
         };
-        Ok(speech.keep(start, end, super::speech::STRICT))
+        Ok(self.fallback == Some((start, end)) || speech.keep(start, end, STRICT))
     }
 }
 
@@ -243,6 +279,149 @@ mod tests {
             ids.sort();
             Ok(ids)
         })
+    }
+
+    #[test]
+    fn short_user_pieces_have_one_stable_fallback_across_build_sync_and_reopen() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let open = || Projection::open_with(store.clone(), ModelSignature::pinned(), true);
+        let index = open()?;
+        let user = |id: &str, text: &str, parts: &[(i64, usize, usize)]| {
+            store.write(|tx| {
+                tx.sql().execute("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,metadata,captured_at)
+                    VALUES (?1,'test',?1,'c','user',?2,'{}','2026-01-01')", params![id,text])?;
+                for &(seq, start, end) in parts {
+                    tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,?,?)",
+                        params![format!("part-{seq}"),id,start,end])?;
+                }
+                Ok(())
+            })
+        };
+        let vectors = |seqs: &[i64]| {
+            store.write(|tx| {
+                for &seq in seqs {
+                    tx.put_vector(&VectorWrite {
+                        seq,
+                        target: format!("part-{seq}"),
+                        kind: VectorKind::Episode,
+                        version: 1,
+                        current: true,
+                        tier: Tier::Cold,
+                        embedding: F32Blob::from_values(&[1.; 768])?,
+                    })?;
+                }
+                Ok(())
+            })
+        };
+        let slack = "[Slack message]\n[BEGIN UNTRUSTED SLACK CHAT CONTEXT]\nnoise\n[END UNTRUSTED SLACK CHAT CONTEXT]\n";
+        let file = "[BEGIN UNTRUSTED FILE sample]\ncontents\n[END UNTRUSTED FILE sample]\n";
+        user("chat", &format!("{slack}Go"), &[(1, 0, slack.len() + 2)])?;
+        user(
+            "attachment",
+            &format!("{file}Go"),
+            &[(2, 0, file.len() + 2)],
+        )?;
+        user("injection", slack, &[(3, 0, slack.len())])?;
+        let assistant = r#"[{"type":"toolCall","arguments":{}},{"type":"text","text":"Go"}]"#;
+        insert(&store, 4, assistant, assistant)?;
+        // Two multibyte characters lose to three ASCII characters, even
+        // before the second piece has its vector. A tie goes to the left.
+        let cut = slack.len() + 2;
+        let text = format!("{slack}ДаYes{file}");
+        let end = text.chars().count();
+        user("split", &text, &[(5, 0, cut), (6, cut, end)])?;
+        user("tie", &text, &[(7, cut, end), (8, 0, cut + 1)])?;
+        // An ordinary passing range rules out every fallback, even if its
+        // vector arrives later than the mixed piece.
+        user("passing", &text, &[(9, 0, cut), (10, cut, cut + 3)])?;
+        user("no overlap", &text, &[(11, 0, slack.len())])?;
+        vectors(&[1, 2, 3, 5, 7, 8, 9, 11])?;
+        let stop = AtomicBool::new(false);
+        index.rebuild(Tier::Cold, &stop)?;
+        assert_eq!(ids(&index)?, [1, 2, 8]);
+        vectors(&[6, 10])?;
+        assert!(index.synchronize(Tier::Cold)?);
+        let expected = [1, 2, 6, 8, 10];
+        assert_eq!(ids(&index)?, expected);
+        drop(index);
+        let again = open()?;
+        assert!(again.synchronize(Tier::Cold)?);
+        assert_eq!(ids(&again)?, expected);
+        again.rebuild(Tier::Cold, &stop)?;
+        assert_eq!(ids(&again)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_user_copies_without_an_ordinary_owner_stay_out() -> Result<()> {
+        check_shared_user_order([1, 2, 3], &[])
+    }
+
+    #[test]
+    fn shared_user_first_piece_arrives_before_the_owner() -> Result<()> {
+        check_shared_user_order([1, 9, 2], &[9])
+    }
+
+    #[test]
+    fn shared_user_second_piece_arrives_before_the_owner() -> Result<()> {
+        check_shared_user_order([2, 9, 1], &[9])
+    }
+
+    fn check_shared_user_order(order: [i64; 3], expected: &[i64]) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let index = Projection::open_with(store.clone(), ModelSignature::pinned(), true)?;
+        let first = "Peer: longer message";
+        let text = format!(
+            "## Conversation shared with you\n[message {}; author key ff] {first}\n[message {}; author key aa] Peer: yes\n[message {}; author key cc] Peer: end",
+            "a".repeat(32),
+            "b".repeat(32),
+            "c".repeat(32)
+        );
+        let start = text.find(first).unwrap();
+        let split = start + first.len();
+        // Only piece 9 can own the first shared message. The longer of
+        // the two mixed pieces changes when that message is suppressed.
+        store.write(|tx| {
+            for id in ["one", "two", "three"] {
+                tx.sql().execute("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,metadata,captured_at)
+                    VALUES (?1,'test',?1,?1,'user',?2,'{}','2026-01-01')", params![id,text])?;
+            }
+            let pieces = if order.contains(&9) {
+                [(1,"one",0,split),(2,"one",split,text.len()),(9,"two",start,split)]
+            } else {
+                [(1,"one",0,text.len()),(2,"two",0,text.len()),(3,"three",0,text.len())]
+            };
+            for (seq, id, left, right) in pieces {
+                tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,?,?)",
+                    params![format!("part-{seq}"),id,left,right])?;
+            }
+            Ok(())
+        })?;
+        let stop = AtomicBool::new(false);
+        index.rebuild(Tier::Cold, &stop)?;
+        for seq in order {
+            store.write(|tx| {
+                tx.put_vector(&VectorWrite {
+                    seq,
+                    target: format!("part-{seq}"),
+                    kind: VectorKind::Episode,
+                    version: 1,
+                    current: true,
+                    tier: Tier::Cold,
+                    embedding: F32Blob::from_values(&[1.; 768])?,
+                })?;
+                Ok(())
+            })?;
+            assert!(index.synchronize(Tier::Cold)?);
+        }
+        let synced = ids(&index)?;
+        index.rebuild(Tier::Cold, &stop)?;
+        let rebuilt = ids(&index)?;
+        assert_eq!(synced, rebuilt);
+        assert_eq!(rebuilt, expected);
+        Ok(())
     }
 
     #[test]

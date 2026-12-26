@@ -688,6 +688,12 @@ impl ReadTxn<'_> {
     }
 }
 impl<'tx, 'conn> WriteTxn<'tx, 'conn> {
+    /// Use read-side checks against the writer's own snapshot.
+    pub fn read_view(&self) -> Result<ReadTxn<'_>> {
+        let source = self.sql.query_row("SELECT db_uuid,generation FROM runtime_state WHERE singleton=1",
+            [], |r| Ok(SourceCut { db_uuid: r.get(0)?, generation: r.get(1)? }))?;
+        Ok(ReadTxn { sql: self.sql, directory: self.directory, source })
+    }
     pub fn sql(&self) -> &Transaction<'conn> {
         self.sql
     }

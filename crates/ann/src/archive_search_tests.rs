@@ -54,6 +54,55 @@ fn deadline<T: std::fmt::Debug>(result: &Result<T>) -> bool {
 }
 
 #[test]
+fn glance_effort_changes_one_look_without_rebuilding_v8() {
+    const SETTING: &str = "MEMENTO_ARCHIVE_GLANCE_EFFORT";
+    const FIXTURE: &str = "MEMENTO_TEST_GLANCE_DIR";
+    let Some(path) = std::env::var_os(FIXTURE) else {
+        // Each process opens the same archive with fresh startup settings.
+        let dir = tempfile::tempdir().unwrap();
+        for setting in [None, Some("128"), Some(""), Some("8"), Some("900")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "archive_search_tests::glance_effort_changes_one_look_without_rebuilding_v8"])
+                .env(FIXTURE, dir.path().join("data"))
+                .env("MEMENTO_SPEECH_ONLY", "1")
+                .env_remove(SETTING);
+            if let Some(value) = setting {
+                child.env(SETTING, value);
+            }
+            assert!(child.status().unwrap().success(), "setting {setting:?}");
+        }
+        assert!(dir.path().join("data/search/cold-speech-v8-000/edge").is_dir());
+        return;
+    };
+    let store = Store::open(path).unwrap();
+    let index = Projection::open(store.clone(), ModelSignature::pinned()).unwrap();
+    let expected = match std::env::var(SETTING).as_deref() {
+        Err(_) => {
+            messages(&store, (1..=160).map(|seq| (seq, 1. - seq as f32 / 1000.)));
+            index.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
+            16
+        }
+        Ok("128") => 128,
+        Ok("900") => 512,
+        _ => 16,
+    };
+    assert_eq!(index.glance_effort, expected);
+    assert!(index.cold.state.read().unwrap().shard.is_some());
+    assert!(index.synchronize(Tier::Cold).unwrap());
+    for limit in [10, 150] {
+        let (found, steps) = mpsc::channel();
+        let until = Instant::now() + 10 * SECOND;
+        index.archive_steps(&axis(1.), limit, Pool::Ordinary, until, until, SECOND, true, &found).unwrap();
+        drop(found);
+        let sizes: Vec<_> = steps.iter().map(|step| {
+            let (hits, last) = step.unwrap();
+            (hits.len(), last)
+        }).collect();
+        assert_eq!(sizes, [(0, false), (limit.min(expected), true)]);
+    }
+}
+
+#[test]
 fn an_archive_search_answers_like_one_full_search() {
     let (_dir, store, index) = archive(120);
     let query = axis(1.);

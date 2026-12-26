@@ -1,4 +1,5 @@
 //! Bounded background text indexing. Model and ANN hint work never hold the writer.
+mod recut;
 use crate::{index_cleanup::Cleanup, records, state_file};
 use memento_ann::{Pool, Projection, eligibility::ACTIVE_CANDIDATE, speech, unsaid::Unsaid};
 use memento_core::{CharSpan, Error, F32Blob, Result, Store, Tier, VectorKind, VectorWrite, raw};
@@ -1101,7 +1102,12 @@ fn retire_chunks(store: &Store, from: i64) -> Result<(i64, Option<i64>)> {
     Ok((scanned, next))
 }
 fn commit_index(store: &Store, row: &Value, vector: &[f32; 768], hints: &[Value]) -> Result<()> {
-    store.write(|tx| {
+    store.write(|tx| Indexer::commit_index_tx(tx, row, vector, hints))
+}
+impl Indexer {
+    fn commit_index_tx(
+        tx: &memento_core::WriteTxn<'_, '_>, row: &Value, vector: &[f32; 768], hints: &[Value],
+    ) -> Result<()> {
         if !still_indexable(tx.sql(), row)? {
             return Ok(());
         }
@@ -1200,7 +1206,7 @@ fn commit_index(store: &Store, row: &Value, vector: &[f32; 768], hints: &[Value]
             params![row["id"].as_str(), row["version"].as_i64()],
         )?;
         Ok(())
-    })
+    }
 }
 fn still_indexable(db: &Connection, row: &Value) -> Result<bool> {
     for (source, _) in sources() {
