@@ -8,9 +8,12 @@ use crate::indexing::ASIDE;
 
 /// The longest wait for the nearest messages; they are searched for beside the work on memories.
 pub(super) const GLANCE: Duration = Duration::from_secs(3);
-/// The longest archive search for a question no memory answers, with the wait for its turn. What
-/// a slow disk has not given by then is reported as `archive_incomplete`.
-pub(super) const ARCHIVE_WAIT: Duration = Duration::from_millis(6500);
+/// The archive's whole part in a question no memory answers: waiting for its turn, searching,
+/// reading and scoring. What a slow disk has not given by then is reported as
+/// `archive_incomplete`. A deep question has all the time that is left.
+pub(super) fn archive_part(request: &RecallRequest) -> Duration {
+    if request.effort == "deep" { Duration::from_secs(60) } else { Duration::from_secs(8) }
+}
 /// Its share while other such questions are under way.
 pub(super) const ARCHIVE_SHARE: Duration = Duration::from_millis(2500);
 /// The longest search for messages holding every word. It reads the disk one page after the other:

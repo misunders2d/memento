@@ -152,3 +152,102 @@ fn a_tool_reply_says_when_the_archive_part_is_missing() {
         assert_eq!(shown, [&expected[0], &expected[1]], "{value}");
     }
 }
+
+// Rows of an ordinary question no memory answers, both ways of reading the archive's passages.
+#[test]
+fn an_ordinary_question_reads_only_the_passages_the_scorer_takes() {
+    let f = Fixture::new();
+    for n in 0..60 {
+        // Every fourth holds the words asked for; the others are only near.
+        let text = if n % 4 == 0 { format!("zeppelin mooring mast {n}") } else { format!("Airship note {n}") };
+        let tier = if n % 5 == 0 { Tier::Hot } else { Tier::Cold };
+        let text = if n % 9 == 7 { " ".to_owned() } else { text };
+        // Two at each distance; some conversations are parked, one message is forgotten.
+        let point = raw_point_at(&f, &format!("ship-{n}"), ("synthetic", "user", &text), json!({}), &ap_vector(0.95 - (n / 2) as f32 / 100.), tier, 91_000 + n);
+        f.store.write(|tx| {
+            if n % 7 == 3 {
+                tx.sql().execute("INSERT INTO historical_parking(source,conversation_id,parked_through,live_seq,live_offset) \
+                    SELECT source,conversation_id,seq,seq,0 FROM episodes WHERE id=?", [&point.episode])?;
+                tx.touch_conversation("synthetic", &format!("ship-{n}"))?;
+            } else if n == 5 {
+                tx.sql().execute("INSERT INTO forgotten_sources VALUES('synthetic','ship-5','tree','fixture')", [])?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    gf_rebuild(&f, true);
+    for (limit, strict) in [(1, 12.), (3, 16.), (10, 12.), (10, 16.), (15, 19.)] {
+        let run = |every: bool| {
+            let request = RecallRequest { query: "zeppelin mooring".into(), effort: "normal".into(), limit, explain: limit == 10, ..Default::default() };
+            READ_EVERY_HIT.with(|on| on.set(every));
+            HYDRATE_CALLS.with(|n| n.set(0));
+            let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), Instant::now() + 20 * SECOND, &wr_score(strict), &RecallTimings::default());
+            READ_EVERY_HIT.with(|on| on.set(false));
+            (rows.unwrap().iter().map(wr_stable).collect::<Vec<_>>(), HYDRATE_CALLS.with(std::cell::Cell::get))
+        };
+        let ((old, all), (new, read)) = (run(true), run(false));
+        assert_eq!(new, old, "limit {limit}");
+        assert!(!new.is_empty() && read <= all, "limit {limit}: {read} of {all}");
+        assert!(limit != 10 || read * 2 < all, "{read} of {all}");
+    }
+}
+
+#[test]
+fn an_ordinary_question_gives_the_archive_only_its_part_and_keeps_what_was_scored() {
+    let f = Fixture::new();
+    let near: Vec<String> = (0..25)
+        .map(|n| raw_point_at(&f, &format!("ship-{n}"), ("synthetic", "user", &format!("Airship note {n}")), json!({}), &ap_vector(0.9 - n as f32 / 100.), Tier::Cold, 92_000 + n).chunk)
+        .collect();
+    gf_rebuild(&f, true);
+    let request = RecallRequest { query: "zeppelin mooring".into(), effort: "normal".into(), limit: 25, ..Default::default() };
+    // The first ten are scored. Then the time is over, and the scorer notices it late.
+    let (started, calls, latest) = (Instant::now(), std::cell::Cell::new(0), std::cell::Cell::new(Duration::ZERO));
+    let score = |documents: &[&str], until: Instant| {
+        latest.set(latest.get().max(until - started));
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            return ap_pass(documents, until);
+        }
+        std::thread::sleep(until.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+        Err(Error::Unavailable("Text passage scoring deadline expired"))
+    };
+    let timings = RecallTimings::default();
+    let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), started + 15 * SECOND, &score, &timings).unwrap();
+    let told = timings.json_outcome(&request, started.elapsed(), None);
+    assert_eq!(ap_label(&told), ["archive_incomplete", "deadline", "cold"], "{told}");
+    // Three batches were read, the third is not sent to the scorer any more.
+    let (rows, mut scored) = (ids(&rows), near[..10].to_vec());
+    scored.sort();
+    assert_eq!({ let mut rows = rows.clone(); rows.sort(); rows }, scored);
+    assert_eq!(calls.get(), 2);
+    // The whole request had 15 seconds, the archive's part 8.
+    assert!(latest.get() < 9 * SECOND, "{:?}", latest.get());
+}
+
+#[test]
+fn a_slow_disk_ends_reading_raw_passages_in_time_and_what_was_read_is_scored() {
+    let f = Fixture::new();
+    // Forty that hold the words asked for and forty that are only near.
+    for n in 0..80 {
+        let text = if n % 2 == 0 { format!("zeppelin mooring mast {n}") } else { format!("Airship note {n}") };
+        raw_point_at(&f, &format!("ship-{n}"), ("synthetic", "user", &text), json!({}), &ap_vector(0.95 - n as f32 / 400.), Tier::Cold, 93_000 + n);
+    }
+    gf_rebuild(&f, true);
+    for effort in ["normal", "deep"] {
+        let request = RecallRequest { query: "zeppelin mooring".into(), effort: effort.into(), limit: 40, ..Default::default() };
+        let (timings, near) = (RecallTimings::default(), std::cell::Cell::new(0));
+        let score = |documents: &[&str], until: Instant| {
+            near.set(near.get() + documents.iter().filter(|d| d.contains("Airship")).count());
+            ap_pass(documents, until)
+        };
+        READ_PAUSE.with(|pause| pause.set(Duration::from_millis(150)));
+        let started = Instant::now();
+        let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), started + 4 * SECOND, &score, &timings);
+        READ_PAUSE.with(|pause| pause.set(Duration::ZERO));
+        let took = started.elapsed();
+        let told = timings.json_outcome(&request, took, rows.as_ref().err());
+        assert_eq!(ap_label(&told), ["archive_incomplete", "deadline", "cold"], "{effort}: {told}");
+        assert!(!rows.unwrap().is_empty() && near.get() > 0, "{effort}: {told}");
+        assert!(took < 4 * SECOND, "{effort}: {took:?}");
+    }
+}
