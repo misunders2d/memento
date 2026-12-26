@@ -1,9 +1,10 @@
 """Keep the small tables that every Memento recall reads in the system's file cache.
 
 Names, aliases, candidates and their word indexes are less than one hundredth of the database,
-and a recall reads them in thousands of places. Whatever reads much of the rest once, such as a
-backup or an import, pushes them out, and then each question waits for the disk. Reading them
-once a minute tells the system that they are in use; from memory that takes under a second.
+and a recall reads them in thousands of places. Reading more of the rest than the service has
+memory for, such as with a backup or deep questions to the archive, pushes many of them out, and
+then each question waits for the disk. Reading them once a minute tells the system that they are
+in use; from memory that takes about a second.
 
 Run it on the server, as the user that owns the data directory. It reads only, prints no
 contents, and Memento does not depend on it: stopping it only ends the protection. Stop it
