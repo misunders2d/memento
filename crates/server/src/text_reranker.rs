@@ -168,15 +168,15 @@ fn scoring_slices<'a>(
 /// next slice. A timed-out waiter must leave without blocking its successor.
 #[derive(Default)]
 struct Turns {
-    line: Mutex<VecDeque<ThreadId>>,
+    line: Mutex<(VecDeque<ThreadId>, Vec<usize>)>,
     wake: Condvar,
 }
 
-struct Turn<'a>(&'a Turns);
+struct Turn<'a>(&'a Turns, usize);
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Ok(mut line) = self.0.line.lock() {
-            line.pop_front();
+            line.1.push(self.1);
             self.0.wake.notify_all();
         }
     }
@@ -186,15 +186,18 @@ impl Turns {
     fn enter(&self, deadline: Instant) -> Result<Turn<'_>> {
         let id = thread::current().id();
         let mut line = self.line.lock().map_err(|_| unavailable())?;
-        line.push_back(id);
+        line.0.push_back(id);
         loop {
             if let Err(expired) = check(deadline) {
-                line.retain(|&waiting| waiting != id);
+                line.0.retain(|&waiting| waiting != id);
                 self.wake.notify_all();
                 return Err(expired);
             }
-            if line.front() == Some(&id) {
-                return Ok(Turn(self));
+            if line.0.front() == Some(&id) && !line.1.is_empty() {
+                let lane = line.1.pop().unwrap();
+                line.0.pop_front();
+                self.wake.notify_all();
+                return Ok(Turn(self, lane));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             line = self
@@ -211,7 +214,7 @@ impl Turns {
 pub struct TextReranker {
     tokenizer: Tokenizer,
     pad_token_id: i64,
-    session: Mutex<Session>,
+    sessions: Vec<Mutex<Session>>,
     turns: Turns,
 }
 impl TextReranker {
@@ -247,19 +250,24 @@ impl TextReranker {
         // XLM-RoBERTa / mmarco-mMiniLMv2 pad token is `<pad>` (id 1); attention_mask=0 masks pad positions.
         let pad_token_id = i64::from(tokenizer.token_to_id("<pad>").unwrap_or(1));
         let prepack = std::env::var("MEMENTO_ORT_PREPACK").as_deref() == Ok("1");
+        let lanes: usize = std::env::var("TRY_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let mut sessions = Vec::new();
+        for _ in 0..lanes {
         let session = Session::builder()
             .map_err(|_| unavailable())?
             .with_intra_threads(threads)
             .map_err(|_| unavailable())?
             .with_inter_threads(1)
             .map_err(|_| unavailable())?
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(std::env::var_os("TRY_ARENA").is_some()).build()])
             .map_err(|_| unavailable())?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|_| unavailable())?
             .with_memory_pattern(false)
             .map_err(|_| unavailable())?
             .with_prepacking(prepack)
+            .map_err(|_| unavailable())?
+            .with_intra_op_spinning(std::env::var_os("TRY_NOSPIN").is_none())
             .map_err(|_| unavailable())?
             .commit_from_file(root.join("onnx/model.onnx"))
             .map_err(|_| unavailable())?;
@@ -271,11 +279,13 @@ impl TextReranker {
         {
             return Err(unavailable());
         }
+        sessions.push(Mutex::new(session));
+        }
         Ok(Self {
             tokenizer,
             pad_token_id,
-            session: Mutex::new(session),
-            turns: Turns::default(),
+            sessions,
+            turns: Turns { line: Mutex::new((VecDeque::new(), (0..lanes).collect())), wake: Condvar::new() },
         })
     }
 
@@ -347,21 +357,31 @@ impl TextReranker {
         let lengths: Vec<usize> = encoded.iter().map(|e| e.len()).collect();
         let batches = partition_batches(&lengths);
 
-        let slices = scoring_slices(&batches, &lengths);
+        let rows: Vec<usize> = (0..lengths.len()).collect();
+        let slices = if std::env::var_os("TRY_ROWS").is_some() {
+            rows.chunks(1).map(|r| (r, lengths[r[0]])).collect()
+        } else {
+            scoring_slices(&batches, &lengths)
+        };
+        if std::env::var_os("TRY_LOG").is_some() {
+            let padded: usize = slices.iter().map(|(b, w)| b.len() * w).sum();
+            let q = self.tokenizer.encode(query, false).map(|e| e.len()).unwrap_or(0); eprintln!("LEN {{\"q\":{q},\"padded\":{padded},\"len\":{lengths:?}}}");
+        }
         *lock_wait = Duration::ZERO;
         let result = memento_embedding::run_until(Some(deadline), |options| {
             let mut scores = vec![0.0f32; documents.len()];
+            let slice = if std::env::var_os("TRY_FIFO").is_some() { usize::MAX } else { SLICE_TOKENS };
             let mut remaining = slices.as_slice();
             while !remaining.is_empty() {
                 let waiting = Instant::now();
                 let turn = self.turns.enter(deadline);
                 *lock_wait += waiting.elapsed();
-                let _turn = turn?;
-                let mut session = self.session.lock().map_err(|_| unavailable())?;
+                let turn = turn?;
+                let mut session = self.sessions[turn.1].lock().map_err(|_| unavailable())?;
                 let mut used = 0;
                 while let Some(&(batch, max_len)) = remaining.first() {
                     let b = batch.len();
-                    if used > 0 && used + b * max_len > SLICE_TOKENS {
+                    if used > 0 && used + b * max_len > slice {
                         break;
                     }
                     used += b * max_len;
@@ -436,7 +456,7 @@ mod tests {
 
     #[test]
     fn scorer_yields_to_waiters_and_removes_timed_out_requests() {
-        let turns = Turns::default();
+        let turns = Turns { line: Mutex::new((VecDeque::new(), vec![0])), wake: Condvar::new() };
         let until = Instant::now() + Duration::from_secs(5);
         let first = turns.enter(until).unwrap();
         let done = AtomicBool::new(false);
@@ -444,12 +464,12 @@ mod tests {
             scope.spawn(|| {
                 assert!(turns.enter(Instant::now() + Duration::from_millis(10)).is_err());
             }).join().unwrap();
-            assert_eq!(turns.line.lock().unwrap().len(), 1);
+            assert_eq!(turns.line.lock().unwrap().0.len(), 0);
             scope.spawn(|| {
                 let _turn = turns.enter(until).unwrap();
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
-            while turns.line.lock().unwrap().len() != 2 {
+            while turns.line.lock().unwrap().0.len() != 1 {
                 assert!(Instant::now() < until);
                 thread::yield_now();
             }
@@ -457,7 +477,7 @@ mod tests {
             let _second = turns.enter(until).unwrap();
             assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         });
-        assert!(turns.line.lock().unwrap().is_empty());
+        assert!(turns.line.lock().unwrap().0.is_empty());
     }
     #[test]
     fn incomplete_explicit_cache_fails_without_preparing_or_writing_assets() {
@@ -492,7 +512,7 @@ mod tests {
             let mut original = vec![0.; count];
             for batch in &batches {
                 let logits = scorer.run_batch(
-                    &mut scorer.session.lock().unwrap(),
+                    &mut scorer.sessions[0].lock().unwrap(),
                     &RunOptions::new().unwrap(),
                     &encoded,
                     batch,
@@ -546,7 +566,7 @@ mod tests {
         // The shared deadline helper (also used by the query encoder) terminates a real
         // ORT run whose deadline has passed: it fails instead of running to completion.
         {
-            let mut session = scorer.session.lock().unwrap();
+            let mut session = scorer.sessions[0].lock().unwrap();
             let terminated = memento_embedding::run_until(Some(Instant::now()), |options| {
                 session
                     .run_with_options(
@@ -649,5 +669,43 @@ mod tests {
                 assert_eq!(order(&a), order(&b));
             }
         }
+    }
+}
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn burst_bench() {
+        let root = std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").unwrap();
+        let runtime = std::env::var_os("MEMENTO_ORT_LIBRARY").unwrap();
+        let threads = std::env::var("ST").unwrap().parse().unwrap();
+        let scorer = TextReranker::load(Path::new(&root), Path::new(&runtime), threads).unwrap();
+        let words = "Berlin population by district registry open loop evidence notes and the owner decided to keep it ";
+        let query = |i: usize| format!("Request {i}: {}", words.repeat(8));
+        let docs = |i: usize| -> Vec<String> { (0..10).map(|k| format!("Passage {i} {k}. {}", words.repeat([4, 7, 9, 11, 13, 14, 16, 18, 20, 22][k]))).collect() };
+        for burst in std::env::var("BU").unwrap_or("1 1 3 4 6".into()).split(' ').map(|b| b.parse::<usize>().unwrap()) {
+            let mut all = Vec::new();
+            let rounds = if burst == 1 { 3 } else { 2 };
+            let cpu = cpu();
+            for r in 0..rounds {
+                let at = Instant::now();
+                let mut took: Vec<f64> = std::thread::scope(|s| {
+                    let hs: Vec<_> = (0..burst).map(|i| { let (q, d, scorer) = (query(i + r * 10), docs(i + r * 10), &scorer); s.spawn(move || {
+                        let d: Vec<&str> = d.iter().map(String::as_str).collect();
+                        scorer.score(&q, &d, Instant::now() + Duration::from_secs(60), &mut Duration::ZERO).unwrap(); at.elapsed().as_secs_f64() }) }).collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                took.sort_by(f64::total_cmp);
+                all.push(took);
+            }
+            let mean: Vec<String> = (0..burst).map(|k| format!("{:.2}", all.iter().map(|t| t[k]).sum::<f64>() / rounds as f64)).collect();
+            println!("B lanes {} threads {threads} fifo {} burst {burst}: {} | cpu s each {:.2}", scorer.sessions.len(), std::env::var_os("TRY_FIFO").is_some(), mean.join(" "), (self::cpu() - cpu) / (rounds * burst) as f64);
+        }
+    }
+    fn cpu() -> f64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let f: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+        (f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) / 100.
     }
 }

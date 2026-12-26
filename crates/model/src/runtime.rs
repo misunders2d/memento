@@ -257,11 +257,12 @@ impl SessionSet {
             .with_inter_threads(1)?
             // Variable-length inputs should not pin peak scratch space in every session.
             .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(false)
+                .with_arena_allocator(std::env::var_os("TRY_EARENA").is_some())
                 .build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_memory_pattern(false)?
             .with_prepacking(prepack)?
+            .with_intra_op_spinning(std::env::var_os("TRY_NOSPIN").is_none())?
             .with_config_entry(
                 "session.use_external_initializer_file_buffers_directly",
                 "1",
