@@ -14,6 +14,8 @@ const SHARED_BYTES: u64 = 100_000;
 const FLOAT: u64 = 1;
 
 type Input = BufReader<File>;
+/// Name, shape and values.
+type Weight = (String, Vec<usize>, Vec<f32>);
 
 fn invalid() -> std::io::Error {
     std::io::ErrorKind::InvalidData.into()
@@ -58,7 +60,7 @@ fn fields(
     }
     Ok(())
 }
-fn tensor(input: &mut Input, end: u64) -> std::io::Result<Option<(String, Arc<DynValue>)>> {
+fn tensor(input: &mut Input, end: u64) -> std::io::Result<Option<Weight>> {
     let (mut shape, mut kind, mut name, mut raw) = (Vec::new(), 0, String::new(), None);
     fields(input, end, |input, number, value| {
         match number {
@@ -87,11 +89,17 @@ fn tensor(input: &mut Input, end: u64) -> std::io::Result<Option<(String, Arc<Dy
         }
     }
     input.seek(std::io::SeekFrom::Start(back))?;
-    let value = Tensor::from_array((shape, values)).map_err(|_| invalid())?;
-    Ok(Some((name, Arc::new(value.into_dyn()))))
+    Ok(Some((name, shape, values)))
 }
 /// Name and value of every large float weight in `path`.
 pub fn read(path: &Path) -> std::io::Result<Vec<(String, Arc<DynValue>)>> {
+    let shared = |(name, shape, values): Weight| {
+        let value = Tensor::from_array((shape, values)).map_err(|_| invalid())?;
+        Ok((name, Arc::new(value.into_dyn())))
+    };
+    large(path)?.into_iter().map(shared).collect()
+}
+fn large(path: &Path) -> std::io::Result<Vec<Weight>> {
     const GRAPH: (u64, u64) = (7, 2);
     const INITIALIZER: (u64, u64) = (5, 2);
     let file = File::open(path)?;
@@ -111,4 +119,73 @@ pub fn read(path: &Path) -> std::io::Result<Vec<(String, Arc<DynValue>)>> {
         })
     })?;
     Ok(weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BIG: usize = SHARED_BYTES as usize / 4;
+
+    fn number(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while value > 0x7f {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    }
+    fn value(field: u64, value: u64) -> Vec<u8> {
+        [number(field << 3), number(value)].concat()
+    }
+    fn bytes(field: u64, content: &[u8]) -> Vec<u8> {
+        [number(field << 3 | 2), number(content.len() as u64), content.to_vec()].concat()
+    }
+    fn weight(name: &str, kind: u64, shape: [u64; 2], values: &[f32]) -> Vec<u8> {
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // The name comes after the values, as some writers put it.
+        let shape = shape.map(|n| value(1, n)).concat();
+        let tensor = [shape, value(2, kind), bytes(9, &raw), bytes(8, name.as_bytes())].concat();
+        bytes(5, &tensor)
+    }
+    fn read_back(content: &[u8]) -> std::io::Result<Vec<Weight>> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        large(file.path())
+    }
+    #[test]
+    fn finds_the_large_float_weights_and_skips_everything_else() {
+        let values: Vec<f32> = (0..BIG).map(|n| n as f32 - 0.5).collect();
+        let graph = [
+            bytes(1, b"a node"),
+            // One value short of the limit, and large but of another type.
+            weight("small", FLOAT, [1, BIG as u64 - 1], &values[1..]),
+            weight("other", 7, [1, BIG as u64], &values),
+            weight("first", FLOAT, [2, BIG as u64 / 2], &values),
+            // Fields of a fixed eight and four bytes.
+            [number(20 << 3 | 1), vec![0xff; 8], number(21 << 3 | 5), vec![0xff; 4]].concat(),
+            weight("second", FLOAT, [BIG as u64, 1], &values),
+        ]
+        .concat();
+        let file = [value(1, 8), bytes(2, b"producer"), bytes(7, &graph), value(5, 300)].concat();
+        let found = read_back(&file).unwrap();
+        assert_eq!(found.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!((&found[0].1, &found[1].1), (&vec![2, BIG / 2], &vec![BIG, 1]));
+        assert!(found.iter().all(|w| w.2 == values));
+        assert!(read_back(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn a_cut_off_or_foreign_file_is_an_error() {
+        let whole = bytes(7, &weight("w", FLOAT, [1, BIG as u64], &vec![1.; BIG]));
+        assert_eq!(read_back(&whole).unwrap().len(), 1);
+        for length in [1, 3, 8, whole.len() / 2, whole.len() - 1] {
+            assert!(read_back(&whole[..length]).is_err(), "{length} bytes");
+        }
+        // A field that is longer than the message it is in.
+        assert!(read_back(&bytes(7, &[number(5 << 3 | 2), number(9)].concat())).is_err());
+        // A wire type that does not exist, a length without end, and a number without end.
+        assert!(read_back(&number(1 << 3 | 3)).is_err());
+        assert!(read_back(&[number(7 << 3 | 2), number(u64::MAX)].concat()).is_err());
+        assert!(read_back(&[0xff; 11]).is_err());
+    }
 }

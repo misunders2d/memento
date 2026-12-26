@@ -368,8 +368,9 @@ impl Application {
                                 &background_services.stop,
                             )?;
                         }
-                        // Leave capacity for the indexing encoder and passage scorer
+                        // Leave capacity for the indexing encoder and for scoring one passage
                         // before running two query sessions side by side, unless explicitly set.
+                        // More scorer lanes do not count: they are there to fill the processors.
                         model_config.parallel_query_encoding =
                             match std::env::var("MEMENTO_PARALLEL_QUERY_ENCODING").as_deref() {
                                 Ok("1") => true,
@@ -377,7 +378,7 @@ impl Application {
                                 _ => std::thread::available_parallelism().is_ok_and(|cpus| {
                                     cpus.get()
                                         >= model_config.background_text_threads
-                                            + config.text_scorer_lanes * config.text_scorer_threads
+                                            + config.text_scorer_threads
                                             + 2
                                 }),
                             };

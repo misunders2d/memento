@@ -309,7 +309,7 @@ impl TextReranker {
         *lock_wait = Duration::ZERO;
         let request = self.lanes.requests.fetch_add(1, Ordering::Relaxed);
         let (at, waited) = (Instant::now(), OnceLock::new());
-        let next = AtomicUsize::new(0);
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let result = memento_embedding::run_until(Some(deadline), |options| {
             let part = || {
                 let mut scored = Vec::new();
@@ -318,10 +318,14 @@ impl TextReranker {
                 {
                     let score = self.lanes.with((request, i), deadline, |session| {
                         waited.get_or_init(|| at.elapsed());
+                        if failed.load(Ordering::Relaxed) {
+                            return Err(unavailable());
+                        }
                         Self::run(session, options, pair)
                     });
                     if score.is_err() {
-                        // No score is of use without the others.
+                        // No score is of use without the others, also of those still in line.
+                        failed.store(true, Ordering::Relaxed);
                         next.store(encoded.len(), Ordering::Relaxed);
                     }
                     scored.push((i, score?));
