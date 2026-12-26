@@ -14,6 +14,9 @@ Nice=10
 LimitMEMLOCK=800M
 # What it reads itself counts here and not in Memento's container.
 MemoryMax=1300M
+# Memory that runs out ends this helper, not Memento.
+OOMScoreAdjust=500
+UMask=0077
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes

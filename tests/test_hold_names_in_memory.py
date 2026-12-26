@@ -77,6 +77,48 @@ def test_never_holds_more_than_the_limit(database):
     assert locked() == before
 
 
+def test_pages_no_longer_in_use_make_room_for_new_ones(database):
+    now = len(pages(database, *NAMES))
+    held = hold.Held(database, 4096, (now + 20) * 4096)
+    before = locked()
+    assert hold.round_(database, held)[1] == []
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        # The same rows in other places: old and new together are more than the limit.
+        db.execute("CREATE TABLE copy AS SELECT * FROM node_versions")
+        db.execute("INSERT INTO candidates SELECT id, name FROM copy WHERE id<=2000")
+        db.execute("DELETE FROM node_versions WHERE id<=2500")
+    new = pages(database, *NAMES)
+    assert len(new) <= now + 20 < len(new | held.pages)
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert hold.round_(database, held)[1] == []
+    assert held.pages == new and locked() - before == len(new) * 4096
+    held.close()
+
+
+def test_pages_only_in_the_write_ahead_log_wait(database, held):
+    with contextlib.closing(sqlite3.connect(database)) as writer:
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        end = database.stat().st_size // 4096
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.executemany("INSERT INTO candidates VALUES(?,?)", [(str(n), "text" * 100) for n in range(2000)])
+        writer.commit()
+        before = locked()
+        assert hold.round_(database, held)[1] == []
+        assert max(pages(database, *NAMES)) > end >= max(held.pages)
+        assert locked() - before == len(held.pages) * 4096
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        hold.round_(database, held)
+        assert held.pages == pages(database, *NAMES)
+
+
+def test_a_lock_that_failed_does_not_count(database, held):
+    before, end = locked(), database.stat().st_size // 4096
+    with pytest.raises(OSError, match="mlock"):
+        held.each("mlock", [end, end + 1])
+    assert held.pages == set() and locked() == before
+
+
 def test_an_unfinished_table_goes_on_and_keeps_what_it_has(database, held, monkeypatch):
     whole, reach = hold.part, {}
 

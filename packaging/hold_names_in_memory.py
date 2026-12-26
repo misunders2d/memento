@@ -25,19 +25,23 @@ ONE = 0.5  # longest read transaction in seconds: a longer one holds back the wr
 PART = 256  # pages locked before looking at the clock
 DISK = 0.02  # if they took longer they came from the disk: recalls get it as long again
 MOST = 768  # MB; more is never locked
+LONGEST = 600  # seconds for one round; what is missing then waits for the next one
 ROOM = 64 << 30  # the database may grow by this much before a new start is needed
 # The large tables that a recall also reads, evidence and messages, are not among them.
 TABLES = """node_versions node_stats node_fts_data node_fts_idx node_fts_content node_fts_docsize
 node_fts_documents alias_fts_data alias_fts_idx alias_fts_content alias_fts_docsize candidates
 candidate_decisions candidate_entity_matches candidate_fts_data candidate_fts_idx
 candidate_fts_content candidate_fts_docsize edge_versions entity_merges forgotten_targets
-memory_types memory_dates_v1 recall_population_v1 historical_parked_candidates""".split()
+forgotten_sources memory_types recall_population_v1 historical_parked_candidates media_files
+captured_media query_feedback""".split()
 
 
 class Held:
     """The locked pages of one file."""
 
     def __init__(self, path, size, most):
+        if size % os.sysconf("SC_PAGE_SIZE"):
+            sys.exit("the database's pages are smaller than the system's: nothing can be held")
         self.size, self.most, self.pages = size, most, set()
         self.c = ctypes.CDLL(None, use_errno=True)
         word, address = ctypes.c_size_t, ctypes.c_void_p
@@ -48,6 +52,7 @@ class Held:
         file = os.open(path, os.O_RDONLY)
         try:
             now = os.fstat(file)
+            self.path = path
             self.file = (now.st_dev, now.st_ino)
             self.length = now.st_size + ROOM
             self.start = self.c.mmap(None, self.length, 1, 1, file, 0)  # read only, shared
@@ -73,7 +78,13 @@ class Held:
             run = [page for _, page in run]
             for at in range(0, len(run), PART):
                 some = run[at : at + PART]
-                self.call(name, self.start + (some[0] - 1) * self.size, len(some) * self.size)
+                where = self.start + (some[0] - 1) * self.size, len(some) * self.size
+                try:
+                    self.call(name, *where)
+                except OSError:
+                    self.c.munlock(*where)  # a lock that failed counts all the same
+                    self.pages.difference_update(some)
+                    raise
                 (self.pages.update if name == "mlock" else self.pages.difference_update)(some)
                 done += len(some)
                 if done >= PART:
@@ -83,7 +94,9 @@ class Held:
 
     def add(self, pages):
         """Locks those of the pages that fit under the limit; False if some did not."""
-        new = sorted(set(pages) - self.pages)
+        # The newest pages may still be in the write-ahead log only; the file has no place for them.
+        there = os.stat(self.path).st_size // self.size
+        new = sorted(page for page in set(pages) - self.pages if page <= there)
         fit = max(0, self.most // self.size - len(self.pages))
         self.each("mlock", new[:fit])
         return len(new) <= fit
@@ -114,14 +127,15 @@ def part(db, name, one):
 
 def round_(path, held, one=ONE):
     """Finds the pages of the small tables and locks them: (longest transaction in seconds, what
-    is not complete). Pages no longer in use are let go only after a complete round."""
+    is not complete). Pages no longer in use are let go after a complete round, or when their place
+    is needed."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1, isolation_level=None)
     try:
         db.execute("PRAGMA cache_size=-1024")
         db.execute("PRAGMA mmap_size=0")
         marks = ",".join("?" * len(TABLES))
         names = db.execute(f"SELECT name FROM sqlite_master WHERE rootpage>0 AND tbl_name IN ({marks})", TABLES).fetchall()
-        everything, longest, missing = set(), 0.0, []
+        everything, longest, missing, end = set(), 0.0, [], time.monotonic() + LONGEST
         for (name,) in names:
             before = 0
             while True:
@@ -131,7 +145,10 @@ def round_(path, held, one=ONE):
                 # What was reached stays in memory now, so the next try gets further. If it does
                 # not, the rest of the table waits for the next round.
                 fits = held.add(found)
-                if finished or not fits or len(found) <= before:
+                if not fits:
+                    held.keep(everything.union(found))
+                    fits = held.add(found)
+                if finished or not fits or len(found) <= before or time.monotonic() > end:
                     break
                 before = len(found)
             everything.update(found)
