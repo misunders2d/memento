@@ -582,3 +582,20 @@ fn an_original_statement_wins_over_what_repeats_it_later_in_its_chat() {
     searchable(&f);
     assert_eq!(ask(&f, "Pi Roam", "normal", 10)[0]["episode_id"], alone);
 }
+
+#[test]
+fn a_word_search_that_runs_out_of_time_says_so() {
+    let f = Fixture::new();
+    say(&f, "kept", "one chat", "user", "the walnut shelf goes in the hallway");
+    let asked = ["walnut".to_owned(), "shelf".to_owned()];
+    let search = |time: Duration| {
+        let mut found = Vec::new();
+        let whole = f.store.read(|tx| {
+            Retrieval::messages_with_words(tx.sql(), &asked, Instant::now() + time, 10, &mut found)
+        });
+        (whole.unwrap(), found.len())
+    };
+    assert_eq!(search(Duration::from_secs(5)), (true, 1));
+    // No error stops it between two rows; without this answer the recall looked complete.
+    assert_eq!(search(Duration::ZERO), (false, 0));
+}
