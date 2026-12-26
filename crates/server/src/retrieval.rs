@@ -1010,7 +1010,7 @@ impl Retrieval {
                 // Pictures from chats are no answer: they do not keep the archive from being asked.
                 let mut words = 0;
                 for row in matches.values() {
-                    words += usize::from(!inputs.hydrated.picture(tx, row)?);
+                    words += usize::from(!Self::set_aside(&inputs, row, &and_targets)?);
                 }
                 let mut enough = false;
                 while !enough && let Some(hit) = waiting.hits.pop() {
@@ -1018,7 +1018,7 @@ impl Retrieval {
                         Self::admit_waiting(&inputs, &hit, &keyword_targets, &or_only, &mut waiting.admitted, None)?
                     {
                         enough = !name && records::meaningful(db, &row)?;
-                        words += usize::from(!inputs.hydrated.picture(tx, &row)?);
+                        words += usize::from(!Self::set_aside(&inputs, &row, &and_targets)?);
                         matches.insert(id, row);
                         enough |= !name && words + gate >= limit;
                     }
@@ -1165,7 +1165,7 @@ impl Retrieval {
         if request.automatic {
             cap_parked(db, &mut emit.output, held, limit)?;
         }
-        let mut output = emit.output;
+        let (mut output, mut pictures) = (emit.output, emit.pictures);
         if !said.is_empty() {
             output.truncate(limit);
             let mut messages = Emitter::new(Vec::new());
@@ -1181,8 +1181,20 @@ impl Retrieval {
             }
             output = Self::beside_messages(output, first, rest, older, limit, limit - kept);
         }
-        // Words first: a picture from a chat has to be opened before it says anything.
+        // Words first, also among the rows that kept their rank.
         output.sort_by_key(captured_image);
+        if !request.automatic && !pictures.is_empty() && output.len() < limit {
+            pictures.sort_by(primary_order);
+            let mut last = Emitter::new(output);
+            for picture in pictures {
+                if last.output.len() >= limit || last.media >= PICTURES {
+                    break;
+                }
+                let records = Self::finish_rows(&inputs, [picture])?;
+                Self::emit_rows(&inputs, &mut last, records, &and_targets, &or_only)?;
+            }
+            output = last.output;
+        }
         if request.explain {
             Self::explain_positional(&mut output, archive);
         }
@@ -1826,6 +1838,12 @@ impl Retrieval {
         }
         Ok(())
     }
+    /// Whether this row waits until all words have their places: a picture from a chat has to be
+    /// opened before it says anything. One whose name was asked for keeps its rank, and so do
+    /// all with `effort=deep`, where passages would leave them no place.
+    fn set_aside(inputs: &PassInputs<'_, '_, '_>, row: &Value, and_targets: &HashSet<String>) -> Result<bool> {
+        Ok(inputs.request.effort != "deep" && !and_targets.contains(key(row)) && inputs.hydrated.picture(inputs.tx, row)?)
+    }
     // The emitter stops at limit. Complete all rows tied on the two primary
     // keys, including the last tie, before ordering by decay and feedback.
     // A hidden row, duplicate or full category never consumes an output slot.
@@ -1839,11 +1857,9 @@ impl Retrieval {
         or_only: &HashSet<String>,
         mut clock: Instant,
     ) -> Result<()> {
-        // Words first: a picture from a chat has to be opened before it says anything, so it
-        // only gets a place that no words need. Automatic recall shows none.
-        let (mut pictures, mut pending) = (Vec::new(), Vec::new());
+        let mut pending = Vec::new();
         for row in matches.into_values() {
-            if inputs.hydrated.picture(inputs.tx, &row)? { &mut pictures } else { &mut pending }.push(row);
+            if Self::set_aside(inputs, &row, and_targets)? { &mut emit.pictures } else { &mut pending }.push(row);
         }
         // Best last so draining a tie doesn't shift the remaining rows.
         pending.sort_by(|a, b| primary_order(b, a));
@@ -1856,8 +1872,8 @@ impl Retrieval {
                     inputs, &hit, keyword_targets, or_only, &mut waiting.admitted, Some(emit),
                 )?;
                 if let Some((_, row)) = row {
-                    if inputs.hydrated.picture(inputs.tx, &row)? {
-                        pictures.push(row);
+                    if Self::set_aside(inputs, &row, and_targets)? {
+                        emit.pictures.push(row);
                         continue;
                     }
                     let at = pending.partition_point(|old| primary_order(old, &row).is_gt());
@@ -1878,14 +1894,6 @@ impl Retrieval {
             let result = Self::emit_rows(inputs, emit, records, and_targets, or_only);
             clock = inputs.timings.lap(Stage::Rows, clock);
             result?;
-        }
-        pictures.sort_by(order);
-        for picture in pictures {
-            if emit.output.len() >= inputs.limit || (emit.media >= PICTURES && inputs.request.effort != "deep") {
-                break;
-            }
-            let records = Self::finish_rows(inputs, [picture])?;
-            Self::emit_rows(inputs, emit, records, and_targets, or_only)?;
         }
         Ok(())
     }
@@ -1971,6 +1979,7 @@ impl Retrieval {
             media,
             additive,
             connection_aliases,
+            ..
         } = emit;
         for mut row in records {
             if output.len() >= limit {
@@ -2767,6 +2776,8 @@ struct Emitter {
     grouped: BTreeMap<String, String>,
     suggestions: i32,
     media: i32,
+    // Pictures from chats, set aside for places that stay empty (`set_aside`).
+    pictures: Vec<Value>,
     // Set for the additive phase: rows only fill, never fold into or change an emitted row.
     additive: bool,
     // Recorded-connection targets with matching aliases, resolved once per cut on first need.
@@ -2783,6 +2794,7 @@ impl Emitter {
             grouped: BTreeMap::new(),
             suggestions: 0,
             media: 0,
+            pictures: Vec::new(),
             additive: false,
             connection_aliases: None,
         }
