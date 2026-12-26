@@ -232,11 +232,22 @@ def check_cli(command, preset):
     return [str(Path(executable).absolute())]
 
 
-def parse_result(raw, preset):
+def numeric_counters(counters, source, names):
+    if counters is None or not isinstance(source, dict):
+        return
+    with contextlib.suppress(Exception):
+        for name, field in names.items():
+            value = source.get(field)
+            if type(value) is int and 0 <= value < 2**63:
+                counters[name] = value
+
+
+def parse_result(raw, preset, counters=None):
     """Read authoritative native envelopes, never eval or recover arbitrary prose."""
     try:
         if preset == 'claude':
             envelope = decode(raw)
+            numeric_counters(counters, envelope, {'api_ms': 'duration_api_ms', 'turns': 'num_turns'})
             if not isinstance(envelope, dict) or envelope.get('is_error') or envelope.get('subtype') != 'success':
                 raise ValueError('unsuccessful result')
             value = envelope.get('structured_output')
@@ -909,11 +920,10 @@ def log_attempt(clock, counters, item, output, usage, error):
                                              for w in windows):
             counters['candidates'] = sum(len(w['candidates']) for w in windows)
     # Unsupported usage should never hide the rest of the timing.
-    with contextlib.suppress(Exception):
-        for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
-            value = usage.get(key) if usage else None
-            if type(value) is int and 0 <= value < 2**63:
-                counters[key] = value
+    aliases = {'input_tokens': 'input', 'output_tokens': 'output',
+               'cache_read_input_tokens': 'cacheRead', 'cache_creation_input_tokens': 'cacheWrite'}
+    numeric_counters(counters, usage, aliases)
+    numeric_counters(counters, usage, {key: key for key in aliases})
     sys.stderr.write(encode({'runner_timing': counters}).decode('ascii') + '\n')
     sys.stderr.flush()
 
@@ -940,7 +950,7 @@ def process_lane(config, service, items, command, leases, cancel, outcomes, cloc
                         raw = run_process(command + preset_flags(preset, directory, schema), payload,
                                           timeout=config['deadline_seconds'], cwd=directory,
                                           cancelled=lambda: cancel.is_set() or leases.is_lost(ident))
-                output, model, usage = parse_result(raw, preset)
+                output, model, usage = parse_result(raw, preset, counters)
                 if leases.is_lost(ident):
                     raise RunnerError('cli_failed')
                 if counters is not None:

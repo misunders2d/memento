@@ -2013,7 +2013,7 @@ def test_runner_timing_shared_claim_retries_and_numeric_usage_only(monkeypatch, 
     server.post = post
     usage = {'input_tokens': 11, 'output_tokens': 0, 'cache_read_input_tokens': 3,
              'cache_creation_input_tokens': True, 'private': 999}
-    raw = runner.encode({'subtype': 'success', 'usage': usage,
+    raw = runner.encode({'subtype': 'success', 'usage': usage, 'duration_api_ms': 85, 'num_turns': 1,
                          'structured_output': {'windows': [{'candidates': []}]}})
     monkeypatch.setattr(runner, 'run_process', lambda *a, **k: raw)
     assert runner.legacy_tick(dict(OVERLAP_CONFIG, preset='claude')) == 0
@@ -2025,8 +2025,31 @@ def test_runner_timing_shared_claim_retries_and_numeric_usage_only(monkeypatch, 
         assert row['claim_jobs'] == 2
         assert row['status_checks'] == row['failed'] == row['output_tokens'] == 0
         assert row['input_tokens'] == 11 and row['cache_read_input_tokens'] == 3
+        assert row['api_ms'] == 85 and row['turns'] == 1
         assert 'cache_creation_input_tokens' not in row and 'private' not in str(row)
         assert row['total_ms'] >= row['claim_ms'] + row['model_ms'] + row['submit_ms']
+
+
+def test_runner_timing_omp_preserves_native_usage(monkeypatch, capsys):
+    monkeypatch.setenv('MEMENTO_RUNNER_TIMING', '1')
+    server = lane_server(monkeypatch, {'job': 'extract'})
+    usage = {'input': 12, 'output': 3, 'cacheRead': 0, 'cacheWrite': 8, 'totalTokens': 23}
+    saved = []
+    original = server.post
+
+    def post(path, value):
+        if path == '/work/complete':
+            saved.append(value['usage'])
+        return original(path, value)
+
+    server.post = post
+    monkeypatch.setattr(runner, 'run_process', lambda *a, **k: assistant_events(usage=usage))
+    assert runner.legacy_tick(dict(OVERLAP_CONFIG, preset='omp')) == 0
+    row, = timings(capsys)
+    assert saved == [usage]
+    assert (row['input_tokens'], row['output_tokens']) == (12, 3)
+    assert (row['cache_read_input_tokens'], row['cache_creation_input_tokens']) == (0, 8)
+    assert 'api_ms' not in row and 'turns' not in row and 'totalTokens' not in row
 
 
 @pytest.mark.parametrize('failure', [0, 1, 2, 3])

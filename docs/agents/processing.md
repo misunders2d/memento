@@ -37,6 +37,7 @@ Set `MEMENTO_RUNNER_TIMING=1` in the processing runner environment to write one 
 
 - `claim_ms` includes time spent on `claim_retries` after timeouts. For `shared_claim=1`, each job reports the full claim duration. Divide by `claim_jobs` before adding claim times. Concurrent jobs overlap, so their total times cannot be added to get elapsed time.
 - `model_ms` includes CLI startup. `submit_ms` includes any status probe after an unanswered save (`status_checks`). `total_ms` starts with the first claim attempt and includes setup, parsing and failure cleanup. Missing stages are omitted.
+- Claude can report `api_ms` and `turns`. Subtract `api_ms` from `model_ms` to estimate startup plus other CLI overhead. Clients without API timing cannot separate those costs.
 - `candidates` counts inputs for consolidation (`consolidation=1`) or output drafts for extraction (`0`) when available. CLI usage contributes only numeric input, output, cache creation and cache read token counts when supplied.
 - `failed` is 0 for a confirmed save, 1 for CLI failure or lost lease, 2 for invalid output and 3 for service rejection or an unconfirmed submit. Use the separate failure receipt for the cause. Prior leases across runs are unknown.
 
