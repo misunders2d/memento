@@ -1345,13 +1345,13 @@ impl Projection {
         let mut best = Vec::new();
         for effort in QUICK_EFFORTS.into_iter().filter(|e| *e < full).chain([full]) {
             let first = turn.is_some();
+            let end = if best.is_empty() { until } else { enough };
             let _turn = match turn.take() {
                 Some(turn) => turn,
-                None => self.archive_turn(until, false)?,
+                None => self.archive_turn(end, false)?,
             };
             let at = Instant::now();
             let others = self.archive_searches.load(Ordering::Acquire) > 1;
-            let end = if best.is_empty() { until } else { enough };
             if !first && (at + took >= end || others && begun.elapsed() >= share) {
                 break;
             }
@@ -1363,7 +1363,7 @@ impl Projection {
             let state = if first && !glance {
                 self.current_archive(until)?
             } else {
-                self.cold.read_until(until, true)?
+                self.cold.read_until(end, true)?
             };
             let view = SearchView {
                 hot: None,
