@@ -244,6 +244,15 @@ pub async fn status(
                         &mut stages,
                     )
                 });
+                let result = result.map(|mut status| {
+                    if query.source.is_none() {
+                        if let Some(hours) = state.processing.consolidator.progress.as_ref()
+                            .and_then(|p| p.waiting_hours(started)).filter(|hours| *hours >= 1) {
+                            status["consolidation"]["stalled_hours"] = serde_json::json!(hours);
+                        }
+                    }
+                    status
+                });
                 crate::status_counts::log(
                     "status_timing",
                     result.is_ok(),

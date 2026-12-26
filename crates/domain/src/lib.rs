@@ -2,6 +2,7 @@
 //! Agent APIs cannot approve protected changes; owner transports call explicit
 //! review/merge/forget methods after their independent OS admission boundary.
 pub mod authority;
+pub mod batch_progress;
 pub mod consolidation;
 pub mod curation;
 pub mod demand;

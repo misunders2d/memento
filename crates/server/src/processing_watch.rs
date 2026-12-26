@@ -81,6 +81,18 @@ impl Watch {
             state.polled = Some(now);
         }
     }
+    pub(crate) fn notice(&self, now: Instant, progress: Option<&memento_domain::batch_progress::Progress>) -> Option<u64> {
+        let Some(progress) = progress else { return self.stalled_hours(now) };
+        let waiting = progress.waiting_hours(now);
+        let open = progress.window_open();
+        let state = self.0.lock().ok()?;
+        let hours = |since: Instant| now.saturating_duration_since(since).as_secs() / 3600;
+        // A retry delays the batch notice, but cannot hide a stopped runner.
+        state.waiting[0].map(hours)
+            .max(waiting)
+            .max(state.polled.filter(|_| open).map(hours))
+            .filter(|hours| *hours >= 3)
+    }
     /// Whole hours since processing last worked, once that is long enough to be a fault.
     pub(crate) fn stalled_hours(&self, now: Instant) -> Option<u64> {
         let state = self.0.lock().ok()?;
@@ -99,6 +111,38 @@ impl Watch {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn opt_in_notice_respects_schedule_and_independent_extraction() {
+        let watch = Watch::default();
+        let progress = memento_domain::batch_progress::Progress::default();
+        let start = Instant::now();
+        let later = start + SILENT;
+        watch.polled(&json!({"ready_candidates":3}), start);
+        assert_eq!(watch.notice(later, Some(&progress)), Some(3));
+        let hour = chrono::Timelike::hour(&chrono::Utc::now());
+        progress.schedule(&format!("UTC {:02}:00 {:02}:00", (hour+2)%24, (hour+4)%24));
+        assert_eq!(watch.notice(later, Some(&progress)), None);
+        watch.polled(&json!({"eligible_extract_conversations":1}), start);
+        assert_eq!(watch.notice(later, Some(&progress)), Some(3));
+    }
+    #[test]
+    fn stopped_runner_is_visible_while_only_a_future_repair_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = memento_core::store::Store::open(dir.path().join("data")).unwrap();
+        store.write(|tx| {
+            tx.sql().execute("INSERT INTO repair_groups(id,seed_ids,frontier,reviewed_ids,state,available_at,created_at,updated_at)
+                VALUES('r','[]','[]','[]','pending',unixepoch()+86400,'','')", [])?;
+            Ok(())
+        }).unwrap();
+        let mut state = crate::AppState::new(store).unwrap();
+        let progress = std::sync::Arc::new(memento_domain::batch_progress::Progress::default());
+        state.processing.consolidator.progress = Some(progress.clone());
+        let pool = state.processing.pool(serde_json::from_value(json!({"kind":"extract"})).unwrap()).unwrap();
+        let start = Instant::now();
+        state.processing_watch.polled(&pool, start);
+        assert_eq!(progress.waiting_hours(start + SILENT), None);
+        assert_eq!(state.processing_watch.notice(start + SILENT, Some(&progress)), Some(3));
+    }
     #[test]
     fn only_unfinished_due_work_or_a_silent_runner_counts_as_stalled() {
         let start = Instant::now();

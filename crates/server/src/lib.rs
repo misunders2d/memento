@@ -956,9 +956,14 @@ async fn pool(
     State(state): State<AppState>,
     request: Request,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    let window = request.headers().get("x-memento-consolidation-window")
+        .and_then(|value| value.to_str().ok()).map(str::to_owned);
     let command: processing::Pool = json_body(request).await?;
     Ok(Json(
         blocking(move || {
+            if let (Some(progress), Some(window)) = (&state.processing.consolidator.progress, window) {
+                progress.schedule(&window);
+            }
             let result = state.processing.pool(command)?;
             state.processing_watch.polled(&result, Instant::now());
             Ok(result)
@@ -1076,7 +1081,7 @@ async fn recall(
     let Query(query) = query.map_err(|_| ApiError(Error::Validation("Invalid recall query")))?;
     let revision = state.assets.revision.clone();
     let started = Instant::now();
-    let stalled = state.processing_watch.stalled_hours(started);
+    let stalled = state.processing_watch.notice(started, state.processing.consolidator.progress.as_deref());
     let late = state.late_messages.count();
     let deadline = started + std::time::Duration::from_secs(if query.automatic { 15 } else { 30 });
     let admission = (!query.automatic).then(|| state.explicit_recall.clone());

@@ -272,6 +272,8 @@ def parse_result(raw, preset):
 
 
 class Service:
+    consolidation_window = None
+
     def __init__(self, base_url, timeout=15):
         parsed = urllib.parse.urlsplit(base_url)
         if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username
@@ -301,6 +303,8 @@ class Service:
             raise RunnerError('service_rejected')
         request = urllib.request.Request(self.base_url + path, data=body,
                                          headers={'Content-Type': 'application/json'}, method='POST')
+        if path == '/work/pool' and self.consolidation_window:
+            request.add_header('X-Memento-Consolidation-Window', self.consolidation_window)
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
                 raw = response.read(MAX_OUTPUT + 1)

@@ -390,6 +390,21 @@ impl Processing {
             result["ready_jobs"] = json!(rows(db,"SELECT kind,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 ((state='pending' AND available_at<=?1) OR (state='leased' AND lease_until<=?1)) GROUP BY \
                 kind",[timestamp()])?);
+            if let Some(progress) = &self.consolidator.progress {
+                // A queued job reserves its candidates and blocks new scheduling until
+                // its retry. A live lease is waiting for a finish, not a delayed retry.
+                let pending = db.query_row("SELECT min(CASE WHEN state='leased' THEN 0 ELSE available_at END)
+                    FROM jobs WHERE kind='consolidate' AND state IN ('pending','leased')",
+                    [], |row| row.get::<_, Option<f64>>(0))?;
+                let next = if pending.is_none() && ready == 0 {
+                    let repair = db.query_row("SELECT min(available_at) FROM repair_groups WHERE state='pending'",
+                        [], |row| row.get::<_, Option<f64>>(0))?;
+                    repair.filter(|at| *at <= timestamp())
+                } else {
+                    pending
+                };
+                progress.poll(ready as u64, next);
+            }
             Ok(result)
         })
     }
@@ -880,6 +895,10 @@ impl Processing {
                 }
             })))
             .inspect_err(|_| withhold(&held))?;
+        if let Some(progress) = &self.consolidator.progress {
+            progress.claimed(&work, backlog["claimable"]["consolidate"].as_i64().unwrap_or(0) > 0,
+                (!command.consolidate_now && command.consolidation_start.is_some()).then_some((zone, window.0, window.1)));
+        }
         crate::work_timing::lap("claim_backlog", &mut lap);
         Ok(json!({"lease_seconds":self.queue.lease_seconds,"work":work,"backlog":backlog}))
     }
@@ -1011,20 +1030,27 @@ impl Processing {
         if !["cli_failed", "invalid_output", "service_rejected"].contains(&command.error.as_str()) {
             return Err(Error::Validation("Invalid work release category"));
         }
-        self.graph.store.write(|tx| {
+        let (result, retry) = self.graph.store.write(|tx| {
+            let retry = timestamp() + 30.0;
             let changed = tx.sql().execute(
                 "UPDATE jobs SET state='pending',available_at=?,error=?,owner=NULL,lease_until=NULL WHERE \
                     id=? AND owner=? AND state='leased' AND lease_until>? AND kind IN ('extract','consolidate')",
                 params![
-                    timestamp() + 30.0,
+                    retry,
                     command.error,
                     command.id,
                     command.owner,
                     timestamp()
                 ],
             )?;
-            Ok(json!({"released":changed!=0}))
-        })
+            Ok((json!({"released":changed!=0}), retry))
+        })?;
+        if result["released"] == true {
+            if let Some(progress) = &self.consolidator.progress {
+                progress.released(&command.owner, retry);
+            }
+        }
+        Ok(result)
     }
 }
 
