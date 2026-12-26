@@ -104,6 +104,13 @@ fn hnsw_ef() -> usize {
         .map(|n| n.clamp(64, 2048))
         .unwrap_or(128)
 }
+fn glance_effort() -> usize {
+    std::env::var("MEMENTO_ARCHIVE_GLANCE_EFFORT")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|n| n.clamp(16, 512) as usize)
+        .unwrap_or(QUICK_EFFORTS[0])
+}
 fn config_for(tier: Tier) -> EdgeConfig {
     let mem = memory_for(tier);
     let indexing_threshold = match tier {
@@ -298,6 +305,7 @@ pub struct Projection {
     hot: Shard,
     cold: Shard,
     speech_only: bool,
+    glance_effort: usize,
     /// Held by the one archive search that runs (`search_archive`).
     archive_search: Mutex<()>,
     /// First quick looks waiting for `archive_search`; every other step lets them pass.
@@ -743,6 +751,7 @@ impl Projection {
             hot: shard(root.join("hot"), Tier::Hot)?,
             cold: shard(cold, Tier::Cold)?,
             speech_only,
+            glance_effort: glance_effort(),
             archive_search: Mutex::new(()),
             archive_looks: AtomicUsize::new(0),
             archive_searches: AtomicUsize::new(0),
@@ -1388,10 +1397,10 @@ impl Projection {
         let _under_way = (!glance).then(|| Counted::one(&self.archive_searches));
         let mut turn = Some(self.archive_turn(until, true)?);
         let begun = Instant::now();
-        let full = hnsw_ef();
+        let full = if glance { self.glance_effort } else { hnsw_ef() };
         let mut took = Duration::ZERO;
         let mut best = Vec::new();
-        for effort in QUICK_EFFORTS.into_iter().filter(|e| *e < full).chain([full]) {
+        for effort in QUICK_EFFORTS.into_iter().filter(|e| !glance && *e < full).chain([full]) {
             let first = turn.is_some();
             let end = if best.is_empty() { until } else { enough };
             let _turn = match turn.take() {
@@ -1418,8 +1427,8 @@ impl Projection {
                 cold: state.shard.as_deref(),
                 deadline: until,
             };
-            let last = glance || effort == full;
-            let limit = if effort == full { limit } else { limit.min(effort) };
+            let last = effort == full;
+            let limit = if last && !glance { limit } else { limit.min(effort) };
             let hits = view.search_effort(Tier::Cold, vector, limit, effort, "episode", pool, None, None, None);
             took = at.elapsed();
             drop(state);
