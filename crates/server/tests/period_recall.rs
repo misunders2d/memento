@@ -346,6 +346,13 @@ async fn mcp_period_schema_omission_dates_and_errors() {
         .iter()
         .find(|t| t["name"] == "recall")
         .unwrap();
+    assert_eq!(
+        recall["description"]
+            .as_str()
+            .unwrap()
+            .contains(r#"tools:"exact phrase""#),
+        std::env::var("MEMENTO_RAW_TOOL_SEARCH").as_deref() == Ok("1")
+    );
     let properties = &recall["inputSchema"]["properties"];
     assert_eq!(properties["memory_since"], properties["since"]);
     assert_eq!(properties["memory_until"], properties["since"]);
@@ -502,4 +509,127 @@ async fn http_explain_labels_period_rows_without_changing_them() {
         assert!(explain["sort_key"].is_null());
     }
     assert_eq!(explained, rows(&plain));
+}
+
+#[tokio::test]
+async fn raw_tool_phrases_are_explicit_and_match_only_the_call_or_output() {
+    if std::env::var("MEMENTO_RAW_TOOL_SEARCH").as_deref() != Ok("1") {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "raw_tool_phrases_are_explicit_and_match_only_the_call_or_output",
+            ])
+            .env("MEMENTO_RAW_TOOL_SEARCH", "1")
+            .status()
+            .unwrap();
+        assert!(child.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(Store::open(dir.path().join("data")).unwrap()).unwrap();
+    let command = json!({"evidence_eligible":false});
+    let phrase = r#"build -m "map""#;
+    let arguments = json!({"command":format!("echo start\n{phrase}\n\tmake test")}).to_string();
+    for (event, kind, text, metadata) in [
+        (
+            "call",
+            "assistant",
+            json!({"type":"function_call","arguments":arguments}).to_string(),
+            command.clone(),
+        ),
+        (
+            "result",
+            "tool",
+            format!("{} {phrase} done", "я".repeat(800)),
+            json!({"extraction_mode":"tool_output"}),
+        ),
+        (
+            "prose",
+            "assistant",
+            json!([{"type":"text","text":phrase},{"type":"toolCall","input":"paint stripe"}])
+                .to_string(),
+            command,
+        ),
+        ("punctuation", "tool", "build m map".into(), json!({})),
+        ("other", "tool", "nmake test".into(), json!({})),
+        ("user", "user", phrase.into(), json!({})),
+        (
+            "hook",
+            "tool",
+            phrase.into(),
+            json!({"extraction_mode":"skip"}),
+        ),
+    ] {
+        let (status, _) = request(
+            &state,
+            "POST",
+            "/episodes",
+            Some(json!({
+                "source":"synthetic","conversation_id":"log","event_id":event,"kind":kind,
+                "text":text,"metadata":metadata,"occurred_at":"2026-01-01T00:00:00Z"
+            })),
+        )
+        .await;
+        assert!(status.is_success());
+    }
+    let query = format!("tools:\"{phrase}\"");
+    let result = tool(&state, json!({"query":query})).await;
+    let hits = &result["structuredContent"]["memories"];
+    assert_eq!(hits.as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(hits[0]["event_id"], "result");
+    assert!(hits[0]["text"].as_str().unwrap().contains(phrase));
+    assert_eq!(hits[1]["event_id"], "call");
+    assert_eq!(hits[1]["match"], "exact");
+    let tab = tool(&state, json!({"query":"tools:\"make test\""})).await;
+    let hits = tab["structuredContent"]["memories"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["event_id"], "call");
+    let words = tool(
+        &state,
+        json!({"query":"\"build\" \"map\"","source":"synthetic"}),
+    )
+    .await;
+    assert_eq!(
+        words["structuredContent"]["memories"][0]["event_id"],
+        "user"
+    );
+    let mixed = tool(
+        &state,
+        json!({"query":"tools:\"paint stripe\"","source":"synthetic","limit":1}),
+    )
+    .await;
+    let first = &mixed["structuredContent"]["memories"][0];
+    assert_eq!(first["event_id"], "prose");
+    assert!(!first["text"].as_str().unwrap().contains("build"));
+    for args in [
+        json!({"query":query,"scope":"personal"}),
+        json!({"query":query,"memory_since":"2026-01-01T00:00:00Z"}),
+        json!({"query":"tools:\"=>\""}),
+        json!({"query":"tools:unquoted"}),
+    ] {
+        assert_eq!(tool(&state, args).await["isError"], true);
+    }
+    let (status, response) = request(
+        &state,
+        "GET",
+        "/recall?q=tools%3A%22paint%20stripe%22&since=2027-01-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ids(&response["memories"]).is_empty());
+    let (status, _) = request(
+        &state,
+        "GET",
+        "/recall?q=tools%3A%22paint%20stripe%22&automatic=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let raw = tool(
+        &state,
+        json!({"query":"build map","source":"synthetic","limit":1}),
+    )
+    .await;
+    assert_eq!(raw["structuredContent"]["memories"][0]["event_id"], "user");
 }
