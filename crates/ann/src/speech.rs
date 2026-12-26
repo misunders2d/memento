@@ -19,7 +19,7 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v6-{}{}{}",
+        "cold-speech-v7-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
@@ -90,8 +90,14 @@ impl Speech {
     /// An old vector cannot be trimmed. Count spoken characters separately
     /// from the inert framing of a complete message.
     pub fn keep(&self, start: usize, end: usize, strict: bool) -> bool {
+        self.piece(start, end, strict).0
+    }
+
+    // Return the ordinary decision and the number of characters owned here.
+    // Suppressed copies can help the former but never count toward the latter.
+    pub(super) fn piece(&self, start: usize, end: usize, strict: bool) -> (bool, usize) {
         if start >= end {
-            return false;
+            return (false, 0);
         }
         let from = self.spans.partition_point(|s| s.end <= start);
         let mut words = 0;
@@ -106,20 +112,21 @@ impl Speech {
             words += end.min(s.end) - start.max(s.start);
         }
         if words == 0 {
-            return false; // Every retained vector must cover words owned here.
+            return (false, 0); // Every retained vector must cover words owned here.
         }
         if strict {
-            return covered >= end;
+            return (covered >= end, words);
         }
         // Short replies can be smaller than their inert envelope. Do not
         // extend this exception across a tool block or a partial answer.
         if covered >= end && start <= self.spans[0].start && self.spans.last().unwrap().end <= end {
-            return true;
+            return (true, words);
         }
+        let owned = words;
         for copy in &self.suppressed {
             words += end.min(copy.end).saturating_sub(start.max(copy.start));
         }
-        words >= (end - start).div_ceil(2)
+        (words >= (end - start).div_ceil(2), owned)
     }
 
     fn blocks(&mut self, kind: &str, text: &str) -> bool {
