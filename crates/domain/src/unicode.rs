@@ -306,6 +306,10 @@ pub fn casefold(value: &str) -> String {
     out
 }
 pub fn is_word(letter: char) -> bool {
+    // Nearly every letter; the ranges below take many times as long.
+    if letter.is_ascii() {
+        return letter.is_ascii_alphanumeric() || letter == '_';
+    }
     matches!(letter as u32,
         0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a | 0xaa | 0xb2..=0xb3 |
         0xb5 | 0xb9..=0xba | 0xbc..=0xbe | 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0x2c1 |
@@ -451,6 +455,12 @@ pub fn name_tokens(text: &str) -> Vec<String> {
     }
     result
 }
+/// Whether [`name_tokens`] of the text has this one of its tokens, without collecting them.
+pub fn has_name_token(text: &str, token: &str) -> bool {
+    text.split(|c| c == '_' || !is_word(c)).filter(|word| !word.is_empty()).any(|word| {
+        if word.is_ascii() { word.eq_ignore_ascii_case(token) } else { word.to_lowercase() == token }
+    })
+}
 /// Name tokens for ambiguity checks, which must not miss a confusable spelling. The text is
 /// case-folded ([`casefold`]: `Straße`/`STRASSE`, final `ς`/`σ`), decomposed, and every combining
 /// mark dropped *before* the split: a mark with no precomposed letter (`Ива\u{301}н`) is not a word
@@ -467,4 +477,23 @@ pub fn collision_tokens(text: &str) -> Vec<String> {
 pub fn name_contained(name: &str, text: &[String]) -> bool {
     let name = name_tokens(name);
     !name.is_empty() && text.windows(name.len()).any(|part| part == name)
+}
+
+#[cfg(test)]
+#[test]
+fn a_name_token_is_found_exactly_where_the_token_list_has_it() {
+    let texts = [
+        "", "_", "Memento keeps notes; memento_core too.", "MEMENTOS, a memento-like thing", "x=Codex/2,codex",
+        "\u{212a}elvin and kelvin", "\u{3a3}\u{391}\u{3a3} \u{3c3}\u{3b1}\u{3c2}", "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}, Memento!", "caf\u{e9} CAF\u{c9} cafe", "\u{130}stanbul", "a\u{301}b ab",
+    ];
+    let tokens: std::collections::BTreeSet<String> = texts.iter().flat_map(|text| name_tokens(text)).chain(["core".into(), "ment".into(), "é".into()]).collect();
+    for text in texts {
+        let list = name_tokens(text);
+        for token in &tokens {
+            assert_eq!(has_name_token(text, token), list.contains(token), "{text:?} {token:?}");
+        }
+    }
+    // The short way for plain letters says what the ranges say.
+    let word = |c: char| matches!(c as u32, 0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a);
+    assert!((0..128u8).map(char::from).all(|c| is_word(c) == word(c)));
 }
