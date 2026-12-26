@@ -27,6 +27,7 @@ pub mod runtime;
 mod status_count_tests;
 pub mod text_reranker;
 pub mod viewer;
+mod warm;
 #[cfg(test)]
 mod viewer_tests;
 use assets::ClientAssets;

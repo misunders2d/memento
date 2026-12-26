@@ -556,6 +556,17 @@ impl Application {
                             .lock()
                             .map_err(|_| Error::Unavailable("Search lifecycle is unavailable"))?
                             .push(cold_thread);
+                        if crate::warm::wanted() {
+                            let (names, stop) = (store.clone(), background_services.stop.clone());
+                            let names = thread::Builder::new()
+                                .name("memento-names".into())
+                                .spawn(move || crate::warm::run(&names, &stop))?;
+                            background_services
+                                .threads
+                                .lock()
+                                .map_err(|_| Error::Unavailable("Search lifecycle is unavailable"))?
+                                .push(names);
+                        }
                         let mut saved = Instant::now();
                         while !background_services.stop.load(Ordering::Acquire) {
                             let step = active("hot_index_sync");

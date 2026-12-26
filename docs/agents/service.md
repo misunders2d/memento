@@ -4,6 +4,8 @@ Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is 
 
 For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–16) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
 
+A background thread (`memento-names`, `crates/server/src/warm.rs`) reads name, alias, candidate and word-index tables once a minute, so they stay in the system's file cache: about 540 MB for a 78 GB database. Without it anything that reads much of the database once makes recalls slow until their names are read from disk again. A round of more than 10 s (it read from disk) logs `keep_names_in_memory`; `too_much: true` means it stopped at 1 GiB. `MEMENTO_KEEP_NAMES_IN_MEMORY=0` switches it off. Read the whole history on a copy, never on a live server.
+
 ## Service (local Linux storage only)
 
 Writes taking at least 250 ms emit `write_timing` after the writer is released. `wait_us` measures the local mutex wait, `apply_us` includes SQLite admission and the transaction body, and `commit_us` is null when commit was never attempted. File and line identify the source call site. These events contain no SQL or request data.
