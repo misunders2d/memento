@@ -118,6 +118,40 @@ mod tests {
     }
 
     #[test]
+    fn a_page_with_no_dialogue_advances_to_the_first_complete_peer_copy() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let peer = "Peer: part one";
+        let first = format!(
+            "## Conversation shared with you\n[message {}; author key ff] {peer}",
+            "a".repeat(32)
+        );
+        let complete = format!(
+            "{first}\n[message {}; author key aa] Peer: end",
+            "b".repeat(32)
+        );
+        store.write(|tx| {
+            tx.sql().execute("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+                INSERT INTO episodes(seq,id,source,event_id,conversation_id,kind,text,metadata,captured_at)
+                SELECT n,n,'test',n,'c','assistant',?2,'{}','2026-01-01' FROM ids",params![BATCH,first])?;
+            tx.sql().execute("INSERT INTO episode_chunks SELECT 'x'||id,id,0,1 FROM episodes", [])?;
+            tx.sql().execute("INSERT INTO vector_items SELECT rowid,id,'episode',1 FROM episode_chunks", [])?;
+            Ok(())
+        })?;
+        insert(&store, BATCH as i64 + 1, &complete, peer)?;
+        insert(&store, BATCH as i64 + 2, &complete, peer)?;
+        store.read(|tx| {
+            let mut reader = Reader::default();
+            let (ids, at) = reader.page(tx, None)?;
+            assert!(ids.is_empty());
+            assert_eq!(at, Some(BATCH as i64));
+            let (ids, _) = reader.page(tx, at)?;
+            assert_eq!(ids, BTreeSet::from([BATCH as i64 + 1]));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn filtered_rebuild_follow_restart_and_rollback_use_the_same_stored_vectors() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data"))?;

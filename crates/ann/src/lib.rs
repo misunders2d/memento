@@ -1043,17 +1043,19 @@ impl Projection {
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
-                let next = self.store.read(|tx| {
+                let (next, changed) = self.store.read(|tx| {
                     if self.speech_only && tier == Tier::Cold {
                         let (ids, next) = reader.page(tx, after)?;
-                        if !ids.is_empty() {
-                            upsert(&shard, points(tx, &rows(tx, tier, Some(&ids), None)?)?)?;
+                        if ids.is_empty() {
+                            return Ok((next, false));
                         }
-                        return Ok(next);
+                        let batch = rows(tx, tier, Some(&ids), None)?;
+                        upsert(&shard, points(tx, &batch)?)?;
+                        return Ok((next, !batch.is_empty()));
                     }
                     let batch = rows(tx, tier, None, after)?;
                     upsert(&shard, points(tx, &batch)?)?;
-                    Ok(batch.last().map(|r| r.seq))
+                    Ok((batch.last().map(|r| r.seq), true))
                 })?;
                 match next {
                     None => break,
@@ -1062,7 +1064,7 @@ impl Projection {
                         if stop.load(Ordering::Acquire) {
                             return Err(unavailable());
                         }
-                        if optimize(&shard)? {
+                        if changed && optimize(&shard)? {
                             edge(shard.flush())?;
                         }
                     }
@@ -1104,7 +1106,7 @@ impl Projection {
             File::open(target.path.parent().unwrap())?.sync_all()?;
             state.shard = Some(Arc::new(edge(EdgeShard::load(
                 &target.path.join("edge"),
-                None,
+                if self.speech_only && tier == Tier::Cold { pool_override(cold_threads(tier)) } else { None },
             ))?));
             *saved = Some(final_checkpoint.clone());
             state.checkpoint = Some(final_checkpoint.clone());

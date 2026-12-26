@@ -457,7 +457,11 @@ impl Indexer {
         // Full original hydration and tokenization happen outside the writer transaction.
         let mut at = Instant::now();
         let source = self.store.read(|tx| {
-            let kind: String = tx.sql().query_row("SELECT kind FROM episodes WHERE id=?", [id], |r| r.get(0))?;
+            let kind: String = tx.sql().query_row(
+                "SELECT CASE WHEN ?2 AND coalesce(json_extract(metadata,'$.extraction_mode'),'message')<>'message' \
+                 THEN '' ELSE kind END FROM episodes WHERE id=?1",
+                params![id, speech::enabled()], |r| r.get(0)
+            )?;
             Ok((kind, tx.original_text(id)?))
         });
         tally.lap(Stage::PrepareHydrate, &mut at);
@@ -865,6 +869,11 @@ const SLICE: Duration = Duration::from_millis(500);
 const SLICE: Duration = Duration::ZERO;
 /// Rename when it changes which messages get vectors, so that all are checked once more.
 const WALK_FILE: &str = "index-messages-v1.json";
+// The original walk must revisit messages that were completed with a
+// vectorless marker during the trial, even when rolling back the binary.
+fn walk_file() -> &'static str {
+    if speech::enabled() { "index-dialogue-v1.json" } else { WALK_FILE }
+}
 /// Checked messages between saves; a restart checks at most so many again.
 const WALK_SAVE: usize = 5_000;
 /// The messages not known to have all their vectors, newest first: what was said before
@@ -892,7 +901,8 @@ impl Walk {
         Self::saved(store).unwrap_or_default()
     }
     fn saved(store: &Store) -> Option<Self> {
-        let saved = state_file::read(store, WALK_FILE)?;
+        let saved = state_file::read(store, walk_file())
+            .or_else(|| speech::enabled().then(|| state_file::read(store, WALK_FILE)).flatten())?;
         let (top, finished) = (saved["top"].as_i64()?, saved["finished"].as_i64()?);
         let resumed = saved["unchecked_to"].as_i64()?;
         let aside = saved["aside"].as_array()?.iter().map(Value::as_i64).collect::<Option<_>>()?;
@@ -989,7 +999,7 @@ impl Walk {
         self.complete |= ended;
         let unchecked_to = self.unchecked.last().map_or(self.finished, |(seq, _)| *seq);
         let position = json!({"top":self.top, "finished":self.finished, "unchecked_to":unchecked_to, "aside":self.aside});
-        if state_file::write(store, WALK_FILE, position).is_err() {
+        if state_file::write(store, walk_file(), position).is_err() {
             eprintln!("Position in the message index was not saved; a restart repeats it");
         }
     }
@@ -1490,6 +1500,8 @@ mod tests {
             return Ok(());
         }
         let (_dir, store, _, _) = fixture();
+        let baseline = json!({"top":0,"finished":0,"unchecked_to":0,"aside":[]});
+        state_file::write(&store, WALK_FILE, baseline)?;
         let capture = |event: &str, text: &str, metadata: Value| {
             store.capture(serde_json::from_value(json!({
                 "source":"synthetic","event_id":event,"conversation_id":"thread","kind":"assistant",
@@ -1507,6 +1519,8 @@ mod tests {
             fixed(text)
         }), Arc::new(AtomicBool::new(false)));
         drain(&indexer);
+        assert_eq!(state_file::read(&store, WALK_FILE).unwrap()["finished"], 0);
+        assert_eq!(state_file::read(&store, walk_file()).unwrap()["finished"], 5);
         store.read(|tx| {
             let db = tx.sql();
             let query = "SELECT count(*) FROM episode_chunks x JOIN vector_items i ON i.target=x.id WHERE x.episode_id=?";

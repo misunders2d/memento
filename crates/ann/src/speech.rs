@@ -526,7 +526,7 @@ impl Speech {
                         WHERE episodes_fts MATCH ?1 AND e.kind IN ('user','assistant') AND \
                         coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message' AND \
                         coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 \
-                        ORDER BY episodes_fts.rowid LIMIT 64"
+                        ORDER BY episodes_fts.rowid"
                     )?;
                     let mut rows = q.query([format!("\"{peer}\"")])?;
                     while let Some(row) = rows.next()? {
