@@ -24,8 +24,9 @@ pub fn sha256(data: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+pub const UNREADABLE: &str = "Original raw source artifact is unavailable or corrupt";
 fn unavailable() -> Error {
-    Error::Unavailable("Original raw source artifact is unavailable or corrupt")
+    Error::Unavailable(UNREADABLE)
 }
 fn blob(data_dir: &Path, sha: &str, length: usize) -> Result<Vec<u8>> {
     if sha.len() != 64

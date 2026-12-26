@@ -8,6 +8,8 @@ Choose a quiet window. Automatic recall stays on Hot. Explicit questions can ret
 
 If interrupted, the next trial start builds afresh in a unique directory. It logs abandoned `cold.building-*` and `cold.retired-*` directories as `archive_leftover` with their allocated file bytes for manual inspection. Never remove the original archive or a running build.
 
+If the original raw artifact is unavailable or corrupt, the dialogue archive skips its pieces. Look for `archive_unreadable` with the first affected episode ID, skipped piece count and number of failed reads including peer lookups. The archive can finish with those gaps. Restoring the source alone does not replay a completed batch.
+
 Unset the switches to use `search/cold` again. It replays changes made during the trial. This restores the original search path without regenerating historical vectors. It does not re-chunk messages captured during the trial. The original indexer can encode outstanding blank markers, which neither archive searches. Once the original archive acknowledges new changes, a later trial may need to rebuild again.
 
 For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–16) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.

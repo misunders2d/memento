@@ -615,14 +615,56 @@ mod tests {
     }
 }
 
+/// One archive scan, update batch, or new message. A bad frame is local
+/// to that source. Other failures must leave the checkpoint unadvanced.
+#[derive(Default)]
+pub struct Sources {
+    first: std::collections::HashMap<String, String>,
+    unreadable_reads: usize,
+    first_unreadable: Option<String>,
+    pub(super) skipped_pieces: usize,
+}
+
+impl Sources {
+    pub(super) fn read(
+        &mut self,
+        tx: &memento_core::ReadTxn<'_>,
+        id: &str,
+    ) -> memento_core::Result<Option<String>> {
+        match tx.original_text(id) {
+            Err(memento_core::Error::Unavailable(memento_core::raw::UNREADABLE)) => {
+                self.unreadable_reads += 1;
+                self.first_unreadable.get_or_insert_with(|| id.to_owned());
+                Ok(None)
+            }
+            Ok(None) => Err(super::unavailable()),
+            other => other,
+        }
+    }
+}
+
+impl Drop for Sources {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(id) = &self.first_unreadable {
+            let _ = writeln!(
+                std::io::stderr(),
+                "archive_unreadable first_episode={id:?} skipped_pieces={} unreadable_reads={}",
+                self.skipped_pieces,
+                self.unreadable_reads
+            );
+        }
+    }
+}
+
 impl Speech {
-    /// The earliest complete copy owns the message, even after it is forgotten.
+    /// The earliest readable complete copy owns the message, even after it is forgotten.
     /// Later appearances cannot resurrect it. No lookup for ordinary dialogue.
     pub fn unique(
         &mut self,
         tx: &memento_core::ReadTxn<'_>,
         id: &str,
-        first: &mut std::collections::HashMap<String, String>,
+        sources: &mut Sources,
     ) -> memento_core::Result<()> {
         let mut seen = std::collections::HashSet::new();
         let mut kept = 0;
@@ -631,7 +673,7 @@ impl Speech {
                 if !seen.insert(peer.clone()) {
                     continue;
                 }
-                if !first.contains_key(peer) {
+                if !sources.first.contains_key(peer) {
                     let mut q = tx.sql().prepare_cached(
                         "SELECT e.id,e.kind FROM episodes_fts JOIN episodes e ON e.seq=episodes_fts.rowid \
                         WHERE episodes_fts MATCH ?1 AND e.kind IN ('user','assistant') AND \
@@ -643,20 +685,20 @@ impl Speech {
                     while let Some(row) = rows.next()? {
                         let candidate = row.get::<_, String>(0)?;
                         if candidate == id || {
-                            let text = tx
-                                .original_text(&candidate)?
-                                .ok_or_else(super::unavailable)?;
+                            let Some(text) = sources.read(tx, &candidate)? else {
+                                continue;
+                            };
                             Speech::new(&row.get::<_, String>(1)?, &text)
                                 .spans
                                 .iter()
                                 .any(|s| s.peer.as_ref() == Some(peer))
                         } {
-                            first.insert(peer.clone(), candidate);
+                            sources.first.insert(peer.clone(), candidate);
                             break;
                         }
                     }
                 }
-                if first.get(peer).is_some_and(|source| source != id) {
+                if sources.first.get(peer).is_some_and(|source| source != id) {
                     continue;
                 }
             }

@@ -1,8 +1,11 @@
 //! Read piece metadata before any vector bytes. Dropping an entire page
 //! must still advance the rebuild cursor. No new authoritative rows.
-use super::{BATCH, ReadTxn, Result, speech::Speech};
+use super::{
+    BATCH, ReadTxn, Result,
+    speech::{Sources, Speech},
+};
 use rusqlite::{OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -75,8 +78,8 @@ pub(super) fn report_leftovers(root: &std::path::Path, mut log: impl std::io::Wr
 
 #[derive(Default)]
 pub(super) struct Reader {
-    last: Option<(String, Speech)>,
-    first: HashMap<String, String>,
+    last: Option<(String, Option<Speech>)>,
+    sources: Sources,
 }
 impl Reader {
     pub(super) fn page(
@@ -128,20 +131,24 @@ impl Reader {
                 )?
                 .query_row([&id], |r| r.get::<_, String>(0))
                 .optional()?;
-            let mut speech = Speech::default();
-            if let Some(kind) = kind {
-                let text = tx.original_text(&id)?.ok_or_else(super::unavailable)?;
-                speech = Speech::new(&kind, &text);
-                speech.unique(tx, &id, &mut self.first)?;
-            }
+            let speech = match kind {
+                None => Some(Speech::default()),
+                Some(kind) => match self.sources.read(tx, &id)? {
+                    None => None,
+                    Some(text) => {
+                        let mut speech = Speech::new(&kind, &text);
+                        speech.unique(tx, &id, &mut self.sources)?;
+                        Some(speech)
+                    }
+                },
+            };
             self.last = Some((id, speech));
         }
-        Ok(self
-            .last
-            .as_ref()
-            .unwrap()
-            .1
-            .keep(start, end, super::speech::STRICT))
+        let Some(speech) = &self.last.as_ref().unwrap().1 else {
+            self.sources.skipped_pieces += 1;
+            return Ok(false);
+        };
+        Ok(speech.keep(start, end, super::speech::STRICT))
     }
 }
 
@@ -195,12 +202,22 @@ mod tests {
     }
 
     fn insert(store: &Store, seq: i64, text: &str, part: &str) -> Result<()> {
+        insert_with_frame(store, seq, text, part, None)
+    }
+
+    fn insert_with_frame(
+        store: &Store,
+        seq: i64,
+        text: &str,
+        part: &str,
+        frame: Option<&str>,
+    ) -> Result<()> {
         store.write(|tx| {
             let id = seq.to_string();
             let chunk = format!("part-{seq}");
             let start = text[..text.find(part).unwrap()].chars().count();
-            tx.sql().execute("INSERT INTO episodes(seq,id,source,event_id,conversation_id,kind,text,metadata,captured_at)
-                VALUES (?1,?2,'test',?2,'c','assistant',?3,'{}','2026-01-01')", params![seq,id,text])?;
+            tx.sql().execute("INSERT INTO episodes(seq,id,source,event_id,conversation_id,kind,text,metadata,captured_at,raw_frame)
+                VALUES (?1,?2,'test',?2,'c','assistant',?3,'{}','2026-01-01',?4)", params![seq,id,text,frame])?;
             tx.sql().execute("INSERT INTO episode_chunks VALUES(?,?,?,?)", params![chunk,id,start,start+part.chars().count()])?;
             tx.put_vector(&VectorWrite{seq, target:chunk,kind:VectorKind::Episode,version:1,current:true,tier:Tier::Cold,
                 embedding:F32Blob::from_values(&[1.;768])?})?;
@@ -226,6 +243,57 @@ mod tests {
             ids.sort();
             Ok(ids)
         })
+    }
+
+    #[test]
+    fn interrupted_sql_is_not_an_unreadable_message() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        insert(&store, 1, "ready", "ready")?;
+        store.read(|tx| {
+            let mut sources = Sources::default();
+            tx.sql().progress_handler(1, Some(|| true));
+            let result = sources.read(tx, "1");
+            tx.sql().progress_handler(0, None::<fn() -> bool>);
+            assert!(matches!(result, Err(memento_core::Error::Storage(_))));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unreadable_frame_skips_only_its_pieces_in_rebuild_and_sync() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let index = Projection::open_with(store.clone(), ModelSignature::pinned(), true)?;
+        let missing = Some("[[999,0,3]]");
+        let peer = "Peer: ready";
+        let shared = format!(
+            "## Conversation shared with you\n[message {}; author key ff] {peer}\n[message {}; author key aa] Peer: end",
+            "a".repeat(32),
+            "b".repeat(32)
+        );
+        insert(&store, 1, "before", "before")?;
+        insert_with_frame(&store, 2, &shared, peer, missing)?;
+        // The earlier occurrence still matches in FTS but cannot own the copy.
+        insert(&store, 3, &shared, peer)?;
+        store.read(|tx| {
+            let mut reader = Reader::default();
+            for count in 1..=2 {
+                assert!(!reader.keep(tx, "part-2")?);
+                assert_eq!(reader.sources.skipped_pieces, count);
+            }
+            assert!(reader.keep(tx, "part-3")?);
+            Ok(())
+        })?;
+        index.rebuild(Tier::Cold, &AtomicBool::new(false))?;
+        assert_eq!(ids(&index)?, [1, 3]);
+        insert(&store, 4, "left", "left")?;
+        insert_with_frame(&store, 5, "bad", "bad", missing)?;
+        insert(&store, 6, "right", "right")?;
+        assert!(index.synchronize(Tier::Cold)?);
+        assert_eq!(ids(&index)?, [1, 3, 4, 6]);
+        assert!(!index.due(Tier::Cold, Duration::from_secs(3600))?);
+        Ok(())
     }
 
     #[test]

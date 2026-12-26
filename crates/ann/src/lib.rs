@@ -891,12 +891,12 @@ impl Projection {
         let ids = events.iter().map(|v| v.1).collect::<BTreeSet<_>>();
         let ids = ids.into_iter().collect::<Vec<_>>();
         let mut chunks = ids.chunks(BATCH).peekable();
+        let mut reader = speech_archive::Reader::default();
         while let Some(chunk) = chunks.next() {
             check(deadline)?;
             let batch = chunk.iter().copied().collect::<BTreeSet<_>>();
             let mut rows = rows(tx, tier, Some(&batch), None)?;
             if self.speech_only && tier == Tier::Cold {
-                let mut reader = speech_archive::Reader::default();
                 let mut kept = Vec::new();
                 for row in rows {
                     if row.kind != "episode" || reader.keep(tx, &row.target)? {
