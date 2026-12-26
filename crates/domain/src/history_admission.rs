@@ -7,7 +7,7 @@ use memento_core::{Error, Result, Store};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Write,
     sync::Mutex,
     time::{Duration, Instant},
@@ -42,6 +42,9 @@ struct Chat {
     observed: i64,
     probed: i64,
     turn: u64,
+    // One fixed-size stamp per unfinished input, no text. A hard cutoff could
+    // hide a current message behind a long import. Reclassify in memory as
+    // time passes and drop each stamp as soon as the cursor advances.
     inputs: VecDeque<Stamp>,
     tail: Option<Stamp>,
 }
@@ -211,10 +214,20 @@ impl Gate {
                 warning = Some(state.failures);
             }
         }
-        let result = store.read(|tx| state.scan(tx.sql(), at, self.high));
-        if let Ok((_, report)) = &result {
-            *self.report.lock().unwrap() = report.clone();
-        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result =
+            match store.read_until(deadline, |tx| state.scan(tx.sql(), at, self.high, deadline)) {
+                Ok((allowed, report)) => {
+                    *self.report.lock().unwrap() = report;
+                    Ok(allowed)
+                }
+                Err(Error::Unavailable(memento_core::store::READ_DEADLINE)) => {
+                    // Never block an existing job on an incomplete observation.
+                    self.report.lock().unwrap()["scan_timed_out"] = json!(true);
+                    Ok(Admission::default())
+                }
+                Err(error) => Err(error),
+            };
         drop(state);
         if let Some(failures) = warning {
             let _ = writeln!(
@@ -223,7 +236,7 @@ impl Gate {
                 json!({"event":"history_count_unavailable","consecutive_failures":failures})
             );
         }
-        result.map(|(allowed, _)| allowed)
+        result
     }
 }
 
@@ -260,6 +273,7 @@ impl State {
         db: &Connection,
         at: DateTime<Utc>,
         high: i64,
+        deadline: Instant,
     ) -> Result<(Admission, Value)> {
         let forgotten = db.query_row(
             "SELECT coalesce(max(rowid),0) FROM forgotten_sources",
@@ -282,7 +296,13 @@ impl State {
             let unchanged = chat.is_some_and(|c| g["latest_seq"] == c.observed);
             (unchanged, if unchanged { chat.unwrap().turn } else { 0 })
         });
-        let mut previous = std::mem::take(&mut self.chats);
+        // Update in place. An interrupted SELECT must not discard earlier
+        // rows of this page or previously scanned conversations.
+        let active: HashSet<_> = groups
+            .iter()
+            .filter_map(|g| g["position"].as_i64())
+            .collect();
+        self.chats.retain(|pos, _| active.contains(pos));
         let select = format!(
             "SELECT e.seq,({EXTRACTION_INPUT}),
             unixepoch(e.occurred_at,'subsec'),unixepoch(e.captured_at,'subsec') FROM episodes e
@@ -296,13 +316,12 @@ impl State {
         let (mut held, mut mixed, mut incomplete) = (0, 0, 0);
         let now = at.timestamp_millis();
         let mut budget: usize = 1024;
-        let deadline = Instant::now() + Duration::from_secs(1);
         for group in groups {
             let position = get_i64(&group, "position")?;
             let cursor = get_i64(&group, "cursor")?;
             let latest = get_i64(&group, "latest_seq")?;
             let through = admissible_through(&group, at)?;
-            let mut chat = previous.remove(&position).unwrap_or_default();
+            let chat = self.chats.entry(position).or_default();
             chat.scanned = chat.scanned.max(cursor);
             while chat.inputs.front().is_some_and(|stamp| stamp.seq <= cursor) {
                 chat.inputs.pop_front();
@@ -317,10 +336,10 @@ impl State {
                 while budget > 0 && Instant::now() < deadline {
                     let Some(row) = rows.next()? else { break };
                     budget -= 1;
-                    chat.scanned = row.get(0)?;
                     if let Some(stamp) = Stamp::read(row)? {
                         chat.inputs.push_back(stamp);
                     }
+                    chat.scanned = row.get(0)?;
                 }
                 // The newest eligible message may be followed by hooks. Only
                 // look at a bounded suffix. The forward scan covers the gap.
@@ -395,10 +414,9 @@ impl State {
                     }
                 }
             }
-            self.chats.insert(position, chat);
         }
         let count = self.count.and_then(|(_, n)| n);
-        let report = json!({"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
+        let report = json!({"scan_timed_out":false,"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
             "paused":self.held,"consecutive_failures":self.failures,
             "reason":if self.failures>0 {"count_failed"} else if count.is_none() {"waiting_for_count"} else if self.held {"backlog"} else {"open"},
             "pending":count,"count_capped":count==Some(high),"current":totals[0].json(),
@@ -470,6 +488,37 @@ mod tests {
         assert!(!state.held);
         assert!(state.record(start + Duration::from_secs(2220), None, 10, 5));
         assert_eq!(state.failures, 1);
+    }
+    #[test]
+    fn interrupted_page_resumes_without_skipping_or_double_counting() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        store.write(|tx| {
+            tx.sql().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<120)
+                INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+                SELECT 'm'||i,'fixture','m'||i,'chat','user','text','2001-01-01T00:00:00Z','{}','2001-02-01T00:00:00Z' FROM n;
+                INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+                VALUES('fixture','chat',120,'2001-02-01T00:00:00Z',120);")?;
+            Ok(())
+        })?;
+        let mut state = State::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let at = Utc::now();
+        let first = store.read_until(deadline, |tx| {
+            tx.sql().progress_handler(1000, Some(|| true));
+            state.scan(tx.sql(), at, 10, deadline)
+        });
+        assert!(matches!(
+            first,
+            Err(Error::Unavailable(memento_core::store::READ_DEADLINE))
+        ));
+        let scanned = state.chats.values().next().unwrap().scanned;
+        assert!((1..120).contains(&scanned));
+        let (_, report) =
+            store.read_until(deadline, |tx| state.scan(tx.sql(), at, 10, deadline))?;
+        assert_eq!(report["history"]["messages"], 120);
+        assert_eq!(report["incomplete_conversations"], 0);
+        Ok(())
     }
     #[test]
     fn ordinary_poll_interval_is_not_a_failure() {
