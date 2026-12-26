@@ -321,7 +321,8 @@ impl TextReranker {
                         if failed.load(Ordering::Relaxed) {
                             return Err(unavailable());
                         }
-                        Self::run(session, options, pair)
+                        // Known before the next in line gets this session.
+                        Self::run(session, options, pair).inspect_err(|_| failed.store(true, Ordering::Relaxed))
                     });
                     if score.is_err() {
                         // No score is of use without the others, also of those still in line.
