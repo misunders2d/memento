@@ -1,10 +1,13 @@
 //! Explicit raw recall only. SQLite streams the existing word index in capture
 //! order. Verify a literal in the original text before it can consume a slot.
-use super::RecallRequest;
+use super::{RecallRequest, RecallTimings};
 use memento_core::{Error, Result, Store, store::READ_DEADLINE, utc_time};
 use rusqlite::params;
 use serde_json::{Value, json, value::RawValue};
-use std::{sync::LazyLock, time::Instant};
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 pub(super) fn enabled() -> bool {
     static ENABLED: LazyLock<bool> =
@@ -13,7 +16,8 @@ pub(super) fn enabled() -> bool {
 }
 
 const SQL: &str = "SELECT e.id,e.source,e.event_id,e.conversation_id,e.kind,e.occurred_at,e.captured_at, \
-    CASE WHEN ?5 THEN NULL ELSE substr(snippet(episodes_fts,0,'','','…',32),1,512) END \
+    CASE WHEN NOT ?5 THEN substr(snippet(episodes_fts,0,'','','…',32),1,512) \
+         WHEN e.raw_frame IS NULL AND e.text_runs IS NULL THEN e.text END \
     FROM episodes_fts CROSS JOIN episodes e ON e.seq=episodes_fts.rowid \
     WHERE episodes_fts MATCH ?1 AND (?2 IS NULL OR e.source=?2) \
     AND (?3 IS NULL OR julianday(coalesce(e.occurred_at,e.captured_at))>=julianday(?3)) \
@@ -41,8 +45,35 @@ fn spellings(phrase: &str) -> Vec<String> {
     forms
 }
 
+fn phrase_query(forms: &[String]) -> String {
+    let mut terms = Vec::new();
+    // The second JSON layer only doubles separators for the word index.
+    for form in forms.iter().take(2) {
+        terms.push(quoted(form));
+        // The tokenizer joins the n or t of an escaped newline or tab to
+        // the following word. These extra hits still need a literal check.
+        if form.starts_with(char::is_alphanumeric) {
+            terms.push(quoted(&format!("n{form}")));
+            terms.push(quoted(&format!("t{form}")));
+        }
+    }
+    terms.join(" OR ")
+}
+
 fn excerpt(text: &str, forms: &[String]) -> Option<String> {
-    let pos = forms.iter().find_map(|needle| text.find(needle))?;
+    let pos = forms.iter().find_map(|needle| {
+        text.match_indices(needle).find_map(|(at, _)| {
+            let prefix = &text[..at];
+            let suffix = &text[at + needle.len()..];
+            let start = !needle.starts_with(char::is_alphanumeric)
+                || !prefix.ends_with(char::is_alphanumeric)
+                || prefix.ends_with("\\n")
+                || prefix.ends_with("\\t");
+            let end = !needle.ends_with(char::is_alphanumeric)
+                || !suffix.starts_with(char::is_alphanumeric);
+            (start && end).then_some(at)
+        })
+    })?;
     let from = text[..pos].char_indices().rev().nth(63).map_or(0, |p| p.0);
     Some(text[from..].chars().take(512).collect())
 }
@@ -80,11 +111,15 @@ pub(super) fn search(
     store: &Store,
     request: &RecallRequest,
     deadline: Instant,
+    timings: &RecallTimings,
 ) -> Result<Vec<Value>> {
     let query = request.query.trim();
     let tools = query.strip_prefix("tools:").map(str::trim);
     let raw = tools.unwrap_or(query);
-    let phrase = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    let phrase = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| tools.is_some() || !s.contains('"'));
     if tools.is_some() && phrase.is_none() {
         return Err(Error::Validation(
             "Use tools:\"exact phrase\" with whole words",
@@ -95,34 +130,34 @@ pub(super) fn search(
     }
     let forms = phrase.map(spellings);
     let matched = match &forms {
-        Some(forms) => forms
-            .iter()
-            .map(|s| quoted(s))
-            .collect::<Vec<_>>()
-            .join(" OR "),
+        Some(forms) => phrase_query(forms),
         None => raw
             .split_whitespace()
+            .filter(|s| s.chars().any(char::is_alphanumeric))
             .map(quoted)
             .collect::<Vec<_>>()
             .join(" "),
     };
     let since = request.since.as_deref().map(utc_time).transpose()?;
-    let hits = store.read_until(deadline, |tx| {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let mut result = Vec::new();
+    let scan = store.read_until(deadline, |tx| {
         let mut q = tx.sql().prepare_cached(SQL)?;
         let mut rows = q.query(params![
             matched, request.source, since, tools.is_some(), forms.is_some()
         ])?;
-        let mut result = Vec::new();
         while result.len() < request.limit {
             if Instant::now() >= deadline {
-                return Err(Error::Unavailable(TIMEOUT));
+                return Err(Error::Unavailable(READ_DEADLINE));
             }
             let Some(r) = rows.next()? else { break };
             let id: String = r.get(0)?;
             let kind: String = r.get(4)?;
             let (snippet, how) = if let Some(forms) = &forms {
-                let text = tx.original_text(&id)?
-                    .ok_or(Error::Unavailable("Original episode missing"))?;
+                let text = match r.get::<_, Option<String>>(7)? {
+                    Some(text) => text,
+                    None => tx.original_text(&id)?.ok_or(Error::Unavailable("Original episode missing"))?,
+                };
                 let hit = if tools.is_some() && kind == "assistant" {
                     command(&text, forms)
                 } else {
@@ -140,12 +175,22 @@ pub(super) fn search(
                 "excerpt": snippet, "match": how
             }));
         }
-        Ok(result)
+        Ok(())
     });
-    hits.map_err(|e| match e {
-        Error::Unavailable(READ_DEADLINE) => Error::Unavailable(TIMEOUT),
-        other => other,
-    })
+    finish(scan, result, timings)
+}
+
+fn finish(scan: Result<()>, result: Vec<Value>, timings: &RecallTimings) -> Result<Vec<Value>> {
+    match scan {
+        Err(Error::Unavailable(READ_DEADLINE)) => {
+            if result.is_empty() {
+                return Err(Error::Unavailable(TIMEOUT));
+            }
+            timings.incomplete("raw_incomplete", "deadline");
+        }
+        other => other?,
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -160,7 +205,7 @@ mod tests {
             .read(|tx| {
                 let mut q = tx.sql().prepare(&format!("EXPLAIN QUERY PLAN {SQL}"))?;
                 let mut rows = q.query(params![
-                    "lookup",
+                    phrase_query(&spellings("lookup")),
                     None::<String>,
                     None::<String>,
                     true,
@@ -175,8 +220,14 @@ mod tests {
             .unwrap();
         let request = serde_json::from_value(json!({"q":"tools:\"lookup\""})).unwrap();
         assert!(matches!(
-            search(&store, &request, Instant::now()),
+            search(&store, &request, Instant::now(), &RecallTimings::default()),
             Err(Error::Unavailable(TIMEOUT))
         ));
+        let timings = RecallTimings::default();
+        let found = vec![json!({"id":"verified"})];
+        let scan = Err(Error::Unavailable(READ_DEADLINE));
+        assert_eq!(finish(scan, found.clone(), &timings).unwrap(), found);
+        assert_eq!(timings.status(), "raw_incomplete");
+        assert_eq!(timings.incomplete_class(), Some("deadline"));
     }
 }

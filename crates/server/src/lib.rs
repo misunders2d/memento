@@ -520,7 +520,7 @@ impl AppState {
             return Ok(Vec::new());
         }
         let rows = if newest {
-            raw_search::search(&self.store, request, deadline)?
+            raw_search::search(&self.store, request, deadline, timings)?
         } else {
             self.store.search_episodes(
                 Some(&request.query),

@@ -392,12 +392,16 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
             if let Some(class) = timings.incomplete_class() {
                 value["recall_status"] = json!(timings.status());
                 value["recall_failure"] = json!(class);
-                text.push_str(
-                    "\nPartial result: the archive of older conversations was not searched in \
-                     full, so something may be missing.",
-                );
-                if request.effort != "deep" {
-                    text.push_str(" Ask with effort=deep for the full search.");
+                if timings.status() == "raw_incomplete" {
+                    text.push_str("\nPartial result: raw search timed out. Try a longer phrase or a later since.");
+                } else {
+                    text.push_str(
+                        "\nPartial result: the archive of older conversations was not searched in \
+                         full, so something may be missing.",
+                    );
+                    if request.effort != "deep" {
+                        text.push_str(" Ask with effort=deep for the full search.");
+                    }
                 }
             }
             if let Some(count) = state.late_messages.count() {

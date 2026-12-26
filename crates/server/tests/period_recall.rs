@@ -529,7 +529,7 @@ async fn raw_tool_phrases_are_explicit_and_match_only_the_call_or_output() {
     let state = AppState::new(Store::open(dir.path().join("data")).unwrap()).unwrap();
     let command = json!({"evidence_eligible":false});
     let phrase = r#"build -m "map""#;
-    let arguments = json!({"command":phrase}).to_string();
+    let arguments = json!({"command":format!("echo start\n{phrase}\n\tmake test")}).to_string();
     for (event, kind, text, metadata) in [
         (
             "call",
@@ -551,6 +551,7 @@ async fn raw_tool_phrases_are_explicit_and_match_only_the_call_or_output() {
             command,
         ),
         ("punctuation", "tool", "build m map".into(), json!({})),
+        ("other", "tool", "nmake test".into(), json!({})),
         ("user", "user", phrase.into(), json!({})),
         (
             "hook",
@@ -579,6 +580,19 @@ async fn raw_tool_phrases_are_explicit_and_match_only_the_call_or_output() {
     assert!(hits[0]["text"].as_str().unwrap().contains(phrase));
     assert_eq!(hits[1]["event_id"], "call");
     assert_eq!(hits[1]["match"], "exact");
+    let tab = tool(&state, json!({"query":"tools:\"make test\""})).await;
+    let hits = tab["structuredContent"]["memories"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["event_id"], "call");
+    let words = tool(
+        &state,
+        json!({"query":"\"build\" \"map\"","source":"synthetic"}),
+    )
+    .await;
+    assert_eq!(
+        words["structuredContent"]["memories"][0]["event_id"],
+        "user"
+    );
     let mixed = tool(
         &state,
         json!({"query":"tools:\"paint stripe\"","source":"synthetic","limit":1}),
