@@ -17,7 +17,7 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v1-{}{}{}",
+        "cold-speech-v2-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
@@ -246,6 +246,19 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
             peer: None,
         }]
     };
+    if at.starts_with('[') {
+        // Long reviews can arrive in several records. Only the first
+        // carries the preamble, the rest begin with a transcript entry.
+        static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\[[0-9]+\] (?:tool [^:\n]{1,80}|assistant|user): ").unwrap()
+        });
+        static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\[Image: original [0-9]+x[0-9]+, displayed at [^\]\n]+\]$").unwrap()
+        });
+        if kind == "user" && ENTRY.is_match(at) || IMAGE.is_match(at.trim_end()) {
+            return vec![];
+        }
+    }
     if starts(&[
         "The following is the Codex agent history",
         "Review this change for security",
@@ -314,6 +327,19 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         "[Buzz",
         "<buzz-event",
     ]) {
+        if starts(&["[Context]", "[New message", "[Buzz event:"]) {
+            static EVENT: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"(?m)^\[Buzz event: [^\n]*\]\r?$").unwrap());
+            if let Some(event) = EVENT.find_iter(at).last() {
+                let rest = &at[event.end()..];
+                if let Some((_, body)) = rest.split_once("\nContent: ")
+                    && let Some((content, _)) = body.split_once("\nTags: [[")
+                {
+                    return words(content.trim());
+                }
+                return vec![];
+            }
+        }
         for (open, close) in [
             ("<user_request>", "</user_request>"),
             ("<USER_REQUEST>", "</USER_REQUEST>"),
@@ -409,6 +435,35 @@ mod tests {
             .into_iter()
             .map(|(start, end)| text.chars().skip(start).take(end - start).collect())
             .collect()
+    }
+
+    #[test]
+    fn continued_reviews_and_image_notices_are_not_dialogue() {
+        for line in [
+            "[16] tool exec call: sample",
+            "[18] assistant: sample",
+            "[25] user: sample",
+            "[Image: original 200x400, displayed at 100x200]",
+        ] {
+            assert!(ranges("user", line).is_empty());
+        }
+        for line in [
+            "Please read [18] assistant: sample",
+            "[Image: original 200x400, displayed at 100x200] Why?",
+        ] {
+            assert_eq!(said("user", line), [line]);
+        }
+        assert_eq!(
+            said("assistant", "[18] user: sample"),
+            ["[18] user: sample"]
+        );
+    }
+
+    #[test]
+    fn only_the_marked_event_body_survives() {
+        let wrapped = "[Context]\nContent: a quote\n[Buzz event: synthetic]\nContent: Чай\nsecond line\nTags: [[topic]]";
+        assert_eq!(said("user", wrapped), ["Чай\nsecond line"]);
+        assert!(ranges("user", wrapped.split_once("\nTags:").unwrap().0).is_empty());
     }
 
     #[test]

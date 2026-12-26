@@ -2,7 +2,7 @@
 
 Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is binding.
 
-The optional `MEMENTO_SPEECH_ONLY=1` trial builds a separate archive under `search/cold-speech-v1-*` from stored vectors. Allow space for both archives and the retained cold change log. Do not interrupt the first build. New message chunks cover dialogue only. Empty messages get a completion marker without a vector. Already prepared chunks finish through the existing encoder and face the same archive filter as other old chunks. Evidence eligibility and raw storage stay unchanged.
+The optional `MEMENTO_SPEECH_ONLY=1` trial builds a separate archive under `search/cold-speech-v2-*` from stored vectors. Allow space for both archives and the retained cold change log. Do not interrupt the first build. New message chunks cover dialogue only. Empty messages get a completion marker without a vector. Already prepared chunks finish through the existing encoder and face the same archive filter as other old chunks. Evidence eligibility and raw storage stay unchanged.
 
 Unset the switch to use `search/cold` again. It replays changes made during the trial. This restores the original search path without regenerating historical vectors. It does not re-chunk messages captured during the trial. The original indexer can encode outstanding blank markers, which neither archive searches.
 
