@@ -20,6 +20,7 @@ mod period;
 mod processing_watch;
 mod query_api;
 mod query_rows;
+mod raw_search;
 pub mod recall_timings;
 mod records;
 pub mod retrieval;
@@ -468,6 +469,18 @@ impl AppState {
                 "Recall text must be at most 4096 characters without NUL",
             ));
         }
+        let newest =
+            !request.automatic && raw_search::enabled() && !request.query.trim().is_empty();
+        let tools = newest && request.query.trim_start().starts_with("tools:");
+        if tools
+            && (request.scope.is_some()
+                || request.memory_since.is_some()
+                || request.memory_until.is_some())
+        {
+            return Err(Error::Validation(
+                "Tool search cannot use a scope or memory period",
+            ));
+        }
         if let Some(period) = period::Period::of(request)? {
             if request.since.is_some() || request.source.is_some() {
                 return Err(Error::Validation(
@@ -490,7 +503,11 @@ impl AppState {
                 .ok_or(Error::Unavailable("Native embedding runtime is disabled"))?
                 .recall_timed(request, deadline, timings);
         }
-        if !request.query.trim().is_empty() && request.since.is_none() && request.source.is_none() {
+        if !tools
+            && !request.query.trim().is_empty()
+            && request.since.is_none()
+            && request.source.is_none()
+        {
             let result = self
                 .recall
                 .as_ref()
@@ -502,15 +519,18 @@ impl AppState {
         if request.scope.is_some() {
             return Ok(Vec::new());
         }
-        self.store
-            .search_episodes(
+        let rows = if newest {
+            raw_search::search(&self.store, request, deadline)?
+        } else {
+            self.store.search_episodes(
                 Some(&request.query),
                 request.limit,
                 None,
                 request.source.as_deref(),
                 request.since.as_deref(),
             )?
-            .into_iter()
+        };
+        rows.into_iter()
             .map(|mut row| {
                 row["type"] = json!("raw_episode");
                 row["tier"] = json!("raw");
@@ -520,11 +540,13 @@ impl AppState {
                 row["score"] = json!(0.0);
                 row["source_url"] =
                     json!(format!("/episodes/{}", row["id"].as_str().unwrap_or("")));
-                row["match"] = json!(if request.query.trim().is_empty() {
-                    "activity"
-                } else {
-                    "keyword"
-                });
+                if row.get("match").is_none() {
+                    row["match"] = json!(if request.query.trim().is_empty() {
+                        "activity"
+                    } else {
+                        "keyword"
+                    });
+                }
                 Ok(row)
             })
             .collect()

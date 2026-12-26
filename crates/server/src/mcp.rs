@@ -176,9 +176,19 @@ pub async fn request(State(state): State<AppState>, request: Request) -> Respons
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({
-            "tools":serde_json::from_str::<Value>(include_str!("protocol-tools.json")).expect("frozen public tool schemas")
-        }),
+        "tools/list" => {
+            let mut tools: Vec<Value> = serde_json::from_str(include_str!("protocol-tools.json"))
+                .expect("frozen public tool schemas");
+            if crate::raw_search::enabled()
+                && let Some(recall) = tools.iter_mut().find(|t| t["name"] == "recall")
+            {
+                let description = recall["description"].as_str().unwrap();
+                recall["description"] = json!(format!(
+                    "{description}\nUse tools:\"exact phrase\" for commands and outputs, newest first, with whole words and optional since or source."
+                ));
+            }
+            json!({"tools":tools})
+        }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return Json(rpc_error(id, -32602, "Invalid tool name")).into_response();
