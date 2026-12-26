@@ -64,7 +64,7 @@ fn j1_deadline_fixture() {
     let model = EmbeddingModel::load(memento_embedding::ModelConfig::new(dir, runtime.clone())).unwrap();
     let scorer = std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").map(|root| {
         let threads = std::env::var("MEMENTO_TEXT_SCORER_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
-        crate::text_reranker::TextReranker::load(std::path::Path::new(&root), std::path::Path::new(&runtime), threads).unwrap()
+        crate::text_reranker::TextReranker::load(std::path::Path::new(&root), std::path::Path::new(&runtime), 1, threads).unwrap()
     });
     println!("J1D_SETUP {}", json!({"scorer": if scorer.is_some() { "real" } else { "constant" }, "samples": samples}));
     let mut f = Fixture::new();

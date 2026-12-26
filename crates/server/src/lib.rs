@@ -14,6 +14,7 @@ mod media_input;
 mod memory_dates;
 mod memory_log;
 mod name_index;
+mod onnx_weights;
 pub mod operational_status;
 mod period;
 mod processing_watch;

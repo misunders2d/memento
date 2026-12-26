@@ -18,10 +18,11 @@ fn short_queries_keep_their_vectors_while_the_long_session_is_busy() {
         mappings: vec![Assets::mapping(&root, &graph_dir, GRAPH_FILES[0]).unwrap()],
         graph_dir,
     });
+    let gate = Arc::default();
     let mut model = EmbeddingModel {
         core: Arc::new(Core {
             preprocessor: Preprocessor::load(&root.join("tokenizer.json")).unwrap(),
-            foreground: Lane::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
+            foreground: Lane::new(SessionSet::load(assets.clone(), 1, false, false).unwrap(), &gate),
             short_queries: None,
             background: Mutex::new(SessionSet::load(assets.clone(), 1, false, false).unwrap()),
             live: Live::default(),
@@ -30,7 +31,7 @@ fn short_queries_keep_their_vectors_while_the_long_session_is_busy() {
     let question = "Who maintains the kiln schedule?";
     let reference = model.encode_query(question).unwrap();
     Arc::get_mut(&mut model.core).unwrap().short_queries =
-        Some(Lane::new(SessionSet::load(assets, 1, false, false).unwrap()));
+        Some(Lane::new(SessionSet::load(assets, 1, false, false).unwrap(), &gate));
     let _busy = model.core.foreground.inner.lock().unwrap();
     let budget = Duration::from_secs(3);
     let actual = model
@@ -217,9 +218,30 @@ fn background_text_threads_outside_bounds_fail_before_runtime_or_assets() {
 // function `encode_query_until` uses, on a plain lock.
 #[test]
 fn expired_request_is_refused_even_on_a_free_lane() {
-    let lane = Lane::new(());
+    let lane = Lane::new((), &Arc::default());
     let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
-    assert!(matches!(lane.admit(Some(expired)), Err(Error::Deadline)));
-    assert!(lane.admit(Some(std::time::Instant::now() + std::time::Duration::from_secs(1))).is_ok());
-    assert!(lane.admit(None).is_ok());
+    assert!(matches!(Lane::admit(&[&lane], Some(expired)), Err(Error::Deadline)));
+    assert!(Lane::admit(&[&lane], Some(std::time::Instant::now() + std::time::Duration::from_secs(1))).is_ok());
+    assert!(Lane::admit(&[&lane], None).is_ok());
+}
+
+#[test]
+fn a_waiting_text_takes_whichever_of_its_lanes_is_free_first() {
+    let gate = Arc::default();
+    let (one, two) = (Lane::new(1, &gate), Lane::new(2, &gate));
+    let soon = || Some(std::time::Instant::now() + std::time::Duration::from_millis(30));
+    let late = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    let first = Lane::admit(&[&one, &two], late).unwrap();
+    assert_eq!(*first, 1);
+    // A text for the first lane alone waits although the second is free.
+    assert!(matches!(Lane::admit(&[&one], soon()), Err(Error::Deadline)));
+    let second = Lane::admit(&[&one, &two], late).unwrap();
+    assert_eq!(*second, 2);
+    assert!(matches!(Lane::admit(&[&one, &two], soon()), Err(Error::Deadline)));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| Lane::admit(&[&one, &two], late).map(|lane| *lane));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(second);
+        assert_eq!(waiting.join().unwrap().unwrap(), 2);
+    });
 }

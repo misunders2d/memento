@@ -3,7 +3,7 @@
 //! instructions costs several times the three seconds a client waits. The search gets the
 //! sentences whose words are distinctive in the stored memories, in their order. Not the two
 //! ends: agents open and close with standing instructions, and the subject is in between.
-use super::{Instant, ReadTxn, RecallRequest, Result, Store, check, params, unicode};
+use super::{Instant, ReadTxn, RecallRequest, Result, Store, check, follows_up, params, unicode};
 use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
@@ -66,7 +66,28 @@ pub(super) fn shorten(
     tokens: &dyn Fn(&str) -> Result<usize>,
     deadline: Instant,
 ) -> Result<Option<RecallRequest>> {
-    if !request.automatic || request.early || tokens(&request.query)? <= LONG_PROMPT_TOKENS {
+    if !request.automatic || request.early {
+        return Ok(None);
+    }
+    let short = shorten_query(store, request, tokens, deadline)?;
+    let asked = short.as_ref().unwrap_or(request);
+    if !follows_up(asked.searched(), &asked.context) || tokens(&asked.context)? <= LONG_PROMPT_TOKENS {
+        return Ok(short);
+    }
+    // The message before a follow-up is searched with it, so it is shortened the same way.
+    let mut context = said(&asked.context);
+    if tokens(&context)? > LONG_PROMPT_TOKENS {
+        context = store.read_until(deadline, |tx| distinctive(tx, &context, tokens, deadline))?.0;
+    }
+    Ok(Some(RecallRequest { context, ..asked.clone() }))
+}
+fn shorten_query(
+    store: &Store,
+    request: &RecallRequest,
+    tokens: &dyn Fn(&str) -> Result<usize>,
+    deadline: Instant,
+) -> Result<Option<RecallRequest>> {
+    if tokens(&request.query)? <= LONG_PROMPT_TOKENS {
         return Ok(None);
     }
     let query = said(&request.query);

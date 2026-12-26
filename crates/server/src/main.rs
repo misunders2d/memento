@@ -20,6 +20,12 @@ fn unsigned_env(name: &str, default: u64) -> Result<u64> {
         })
         .unwrap_or(Ok(default))
 }
+/// A number of threads or lanes; the default of 1 keeps the two-CPU budget.
+fn one_to_eight(name: &str, error: &'static str) -> Result<usize> {
+    std::env::var(name).map_or(Ok(1), |value| {
+        value.parse().ok().filter(|n| (1..=8).contains(n)).ok_or(Error::Validation(error))
+    })
+}
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut data =
@@ -108,32 +114,8 @@ fn run() -> Result<()> {
         if let Some(path) = std::env::var_os("MEMENTO_GRAPH_DIR") {
             config.graph_dir = Some(path.into());
         }
-        // Indexing-only ORT threads; default 1 keeps the two-CPU budget.
-        config.background_text_threads = std::env::var("MEMENTO_BACKGROUND_TEXT_THREADS")
-            .ok()
-            .map(|s| {
-                s.parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=8).contains(n))
-                    .ok_or(Error::Validation(
-                        "MEMENTO_BACKGROUND_TEXT_THREADS must be 1..8",
-                    ))
-            })
-            .transpose()?
-            .unwrap_or(1);
-        // Foreground query encoder ORT threads; default 1 keeps the two-CPU budget.
-        config.query_text_threads = std::env::var("MEMENTO_QUERY_ENCODER_THREADS")
-            .ok()
-            .map(|s| {
-                s.parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=8).contains(n))
-                    .ok_or(Error::Validation(
-                        "MEMENTO_QUERY_ENCODER_THREADS must be 1..8",
-                    ))
-            })
-            .transpose()?
-            .unwrap_or(1);
+        config.background_text_threads = one_to_eight("MEMENTO_BACKGROUND_TEXT_THREADS", "MEMENTO_BACKGROUND_TEXT_THREADS must be 1..8")?;
+        config.query_text_threads = one_to_eight("MEMENTO_QUERY_ENCODER_THREADS", "MEMENTO_QUERY_ENCODER_THREADS must be 1..8")?;
         let prepack = std::env::var("MEMENTO_ORT_PREPACK").unwrap_or_else(|_| "0".into());
         if !["0", "1"].contains(&prepack.as_str()) {
             return Err(Error::Validation("MEMENTO_ORT_PREPACK must be 0 or 1"));
@@ -154,19 +136,8 @@ fn run() -> Result<()> {
         model,
         bootstrap_assets: std::env::var_os("MEMENTO_MODEL_DIR").is_none(),
         text_reranker_dir: std::env::var_os("MEMENTO_TEXT_RERANKER_DIR").map(PathBuf::from),
-        // Foreground recall scorer; default 1 keeps the two-CPU budget.
-        text_scorer_threads: std::env::var("MEMENTO_TEXT_SCORER_THREADS")
-            .ok()
-            .map(|s| {
-                s.parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=8).contains(n))
-                    .ok_or(Error::Validation(
-                        "MEMENTO_TEXT_SCORER_THREADS must be 1..8",
-                    ))
-            })
-            .transpose()?
-            .unwrap_or(1),
+        text_scorer_lanes: one_to_eight("MEMENTO_TEXT_SCORER_LANES", "MEMENTO_TEXT_SCORER_LANES must be 1..8")?,
+        text_scorer_threads: one_to_eight("MEMENTO_TEXT_SCORER_THREADS", "MEMENTO_TEXT_SCORER_THREADS must be 1..8")?,
         pdfium,
         allowed_hosts: std::env::var("MEMENTO_ALLOWED_HOSTS")
             .unwrap_or_default()

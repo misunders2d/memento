@@ -337,65 +337,51 @@ fn empty_features() -> Result<Tensor<f32>> {
 }
 struct Lane<T> {
     inner: Mutex<T>,
+    gate: Arc<Gate>,
+}
+/// Where those wait who find every lane busy. Lanes one text may choose from share it.
+#[derive(Default)]
+struct Gate {
     wait: Mutex<()>,
     wake: Condvar,
 }
 
 impl<T> Lane<T> {
-    fn new(value: T) -> Self {
-        Self {
-            inner: Mutex::new(value),
-            wait: Mutex::new(()),
-            wake: Condvar::new(),
+    fn new(value: T, gate: &Arc<Gate>) -> Self {
+        Self { inner: Mutex::new(value), gate: gate.clone() }
+    }
+    fn free(&self) -> Result<Option<LaneGuard<'_, T>>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(Some(LaneGuard { guard: Some(guard), gate: &self.gate })),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(Error::PoisonedLane),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
         }
     }
-    fn admit(&self, deadline: Option<Instant>) -> Result<LaneGuard<'_, T>> {
-        let Some(deadline) = deadline else {
-            let guard = self.inner.lock().map_err(|_| Error::PoisonedLane)?;
-            return Ok(LaneGuard {
-                guard: Some(guard),
-                wait: &self.wait,
-                wake: &self.wake,
-            });
-        };
+    /// The first of `lanes` that is or becomes free before `deadline`.
+    fn admit<'a>(lanes: &[&'a Self], deadline: Option<Instant>) -> Result<LaneGuard<'a, T>> {
+        let free = || lanes.iter().find_map(|lane| lane.free().transpose()).transpose();
+        let gate = &lanes[0].gate;
         loop {
-            match self.inner.try_lock() {
-                Ok(_) if Instant::now() >= deadline => return Err(Error::Deadline),
-                Ok(guard) => {
-                    return Ok(LaneGuard {
-                        guard: Some(guard),
-                        wait: &self.wait,
-                        wake: &self.wake,
-                    });
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::PoisonedLane),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(Error::Deadline);
-                    }
-                    let w = self.wait.lock().map_err(|_| Error::PoisonedLane)?;
-                    if let Ok(guard) = self.inner.try_lock() {
-                        if Instant::now() >= deadline {
-                            return Err(Error::Deadline);
-                        }
-                        return Ok(LaneGuard {
-                            guard: Some(guard),
-                            wait: &self.wait,
-                            wake: &self.wake,
-                        });
-                    }
-                    let _ = self.wake.wait_timeout(w, left.min(Duration::from_millis(20)));
-                }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Error::Deadline);
             }
+            if let Some(lane) = free()? {
+                return Ok(lane);
+            }
+            let wait = gate.wait.lock().map_err(|_| Error::PoisonedLane)?;
+            // A lane given back since then woke nobody.
+            if let Some(lane) = free()? {
+                return Ok(lane);
+            }
+            let left = deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
+            drop(gate.wake.wait_timeout(wait, left.min(Duration::from_millis(20))));
         }
     }
 }
 
 struct LaneGuard<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
-    wait: &'a Mutex<()>,
-    wake: &'a Condvar,
+    gate: &'a Gate,
 }
 
 impl<T> std::ops::Deref for LaneGuard<'_, T> {
@@ -414,8 +400,8 @@ impl<T> std::ops::DerefMut for LaneGuard<'_, T> {
 impl<T> Drop for LaneGuard<'_, T> {
     fn drop(&mut self) {
         self.guard.take();
-        if let Ok(_w) = self.wait.lock() {
-            self.wake.notify_one();
+        if let Ok(_w) = self.gate.wait.lock() {
+            self.gate.wake.notify_all();
         }
     }
 }
@@ -490,11 +476,13 @@ impl EmbeddingModel {
         let assets = Arc::new(Assets::load(&config)?);
         let prepack = config.ort_prepack;
         let query_threads = config.query_text_threads;
-        let foreground = Lane::new(SessionSet::load(assets.clone(), query_threads, false, prepack)?);
+        let gate = Arc::default();
+        let foreground =
+            Lane::new(SessionSet::load(assets.clone(), query_threads, false, prepack)?, &gate);
         let mut short_queries = None;
         if config.parallel_query_encoding {
             match SessionSet::load(assets.clone(), query_threads, false, prepack) {
-                Ok(session) => short_queries = Some(Lane::new(session)),
+                Ok(session) => short_queries = Some(Lane::new(session, &gate)),
                 Err(_) => eprintln!("Short-query encoder unavailable; using one query session"),
             }
         }
@@ -623,17 +611,13 @@ impl ForegroundLane {
         let input = self.core.preprocessor.query(text);
         timing.tokenize = at.elapsed();
         let input = input?;
-        // Covers the server's 96-token bounded query plus its task prefix and
-        // special tokens. The lane choice does not truncate or rewrite input.
-        const SHORT_QUERY_TOKENS: usize = 128;
-        let lane = self
-            .core
-            .short_queries
-            .as_ref()
-            .filter(|_| input.input_ids.len() <= SHORT_QUERY_TOKENS)
-            .unwrap_or(&self.core.foreground);
+        // Covers the server's prompts, which it shortens to 128 tokens before the task prefix.
+        // They take the lane that is free, the one only they can use first.
+        const SHORT_QUERY_TOKENS: usize = 192;
+        let own = self.core.short_queries.as_ref().filter(|_| input.input_ids.len() <= SHORT_QUERY_TOKENS);
+        let lanes: Vec<_> = own.into_iter().chain([&self.core.foreground]).collect();
         let at = std::time::Instant::now();
-        let lane = lane.admit(deadline);
+        let lane = Lane::admit(&lanes, deadline);
         timing.lane_wait = at.elapsed();
         Ok((input, lane?))
     }
