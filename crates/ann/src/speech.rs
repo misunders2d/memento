@@ -19,12 +19,12 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v3-{}{}{}",
+        "cold-speech-v4-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -619,7 +619,7 @@ mod tests {
 /// to that source. Other failures must leave the checkpoint unadvanced.
 #[derive(Default)]
 pub struct Sources {
-    first: std::collections::HashMap<String, String>,
+    first: std::collections::HashMap<String, Option<String>>,
     unreadable_reads: usize,
     first_unreadable: Option<String>,
     pub(super) skipped_pieces: usize,
@@ -658,8 +658,8 @@ impl Drop for Sources {
 }
 
 impl Speech {
-    /// The earliest readable complete copy owns the message, even after it is forgotten.
-    /// Later appearances cannot resurrect it. No lookup for ordinary dialogue.
+    /// Only suppress a later copy if a complete earlier copy was forgotten or
+    /// can carry this message on its own, even if its neighbors are duplicates.
     pub fn unique(
         &mut self,
         tx: &memento_core::ReadTxn<'_>,
@@ -675,30 +675,37 @@ impl Speech {
                 }
                 if !sources.first.contains_key(peer) {
                     let mut q = tx.sql().prepare_cached(
-                        "SELECT e.id,e.kind FROM episodes_fts JOIN episodes e ON e.seq=episodes_fts.rowid \
+                        "SELECT e.id,e.kind,EXISTS(SELECT 1 FROM forgotten_sources f WHERE \
+                        f.source=e.source AND f.event_id=e.event_id) FROM episodes_fts JOIN episodes e ON e.seq=episodes_fts.rowid \
                         WHERE episodes_fts MATCH ?1 AND e.kind IN ('user','assistant') AND \
                         coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message' AND \
                         coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 \
                         ORDER BY episodes_fts.rowid"
                     )?;
                     let mut rows = q.query([format!("\"{peer}\"")])?;
+                    let mut owner = None;
                     while let Some(row) = rows.next()? {
                         let candidate = row.get::<_, String>(0)?;
-                        if candidate == id || {
+                        let span = if candidate == id {
+                            Some(self.spans[i].clone())
+                        } else {
                             let Some(text) = sources.read(tx, &candidate)? else {
                                 continue;
                             };
                             Speech::new(&row.get::<_, String>(1)?, &text)
                                 .spans
-                                .iter()
-                                .any(|s| s.peer.as_ref() == Some(peer))
-                        } {
-                            sources.first.insert(peer.clone(), candidate);
+                                .into_iter()
+                                .find(|s| s.peer.as_ref() == Some(peer))
+                        };
+                        let Some(span) = span else { continue };
+                        if row.get::<_, bool>(2)? || span.searchable(tx, &candidate)? {
+                            owner = Some(candidate);
                             break;
                         }
                     }
+                    sources.first.insert(peer.clone(), owner);
                 }
-                if sources.first.get(peer).is_some_and(|source| source != id) {
+                if matches!(&sources.first[peer], Some(source) if source != id) {
                     continue;
                 }
             }
@@ -709,5 +716,26 @@ impl Speech {
         self.spans.truncate(kept);
         self.framed.truncate(kept);
         Ok(())
+    }
+}
+
+impl Span {
+    fn searchable(self, tx: &memento_core::ReadTxn<'_>, id: &str) -> memento_core::Result<bool> {
+        let mut pieces = tx.sql().prepare_cached(
+            "SELECT x.start,x.end FROM episode_chunks x CROSS JOIN vector_items i ON i.target=x.id \
+             AND i.kind='episode' AND i.version=1 CROSS JOIN vector_blobs b INDEXED BY vector_blobs_status_current_v1 \
+             ON b.seq=i.seq AND b.current=1 WHERE x.episode_id=?1 AND x.start<?3 AND x.end>?2"
+        )?;
+        let mut rows = pieces.query(rusqlite::params![id, self.start, self.end])?;
+        let only = Speech {
+            framed: vec![self.start..self.end],
+            spans: vec![self],
+        };
+        while let Some(row) = rows.next()? {
+            if only.keep(row.get(0)?, row.get(1)?, STRICT) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

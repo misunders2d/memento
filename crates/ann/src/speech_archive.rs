@@ -297,6 +297,35 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_message_needs_a_searchable_owner_unless_forgotten() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let peer = "Peer: hello";
+        let text = format!(
+            "## Conversation shared with you\n[message {}; author key ff] {peer}\n[message {}; author key aa] Peer: end",
+            "a".repeat(32),
+            "b".repeat(32)
+        );
+        let index = Projection::open_with(store.clone(), ModelSignature::pinned(), true)?;
+        insert(&store, 1, &text, &text)?;
+        insert(&store, 2, &text, peer)?;
+        let stop = AtomicBool::new(false);
+        index.rebuild(Tier::Cold, &stop)?;
+        assert_eq!(ids(&index)?, [2]);
+        store.write(|tx| {
+            tx.sql().execute(
+                "INSERT INTO forgotten_sources VALUES('test','1','part-1','c')",
+                [],
+            )?;
+            tx.touch_source("test", "1")?;
+            Ok(())
+        })?;
+        index.rebuild(Tier::Cold, &stop)?;
+        assert!(ids(&index)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_page_with_no_dialogue_advances_to_the_first_complete_peer_copy() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data"))?;
