@@ -533,6 +533,7 @@ impl Application {
                             .spawn(move || {
                                 let _ = rebuild_until_ready(&cold_projection, Tier::Cold, &stop);
                                 let mut saved = Instant::now();
+                                let mut merge = Instant::now();
                                 while !stop.load(Ordering::Acquire) {
                                     // An unreadable backlog is the step's to report and repair.
                                     if cold_projection
@@ -549,6 +550,28 @@ impl Application {
                                         }
                                         drop(step);
                                         saved = Instant::now();
+                                    }
+                                    if Instant::now() >= merge {
+                                        merge = Instant::now() + Duration::from_secs(60);
+                                        if cold_projection.merge_due() {
+                                            let step = active("cold_index_merge");
+                                            let at = Instant::now();
+                                            eprintln!("Archive merge started");
+                                            match cold_projection.merge(&stop) {
+                                                Ok(()) => eprintln!(
+                                                    "Archive merge ended after {} s",
+                                                    at.elapsed().as_secs()
+                                                ),
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "Archive merge failed ({}); tried again in 10 minutes",
+                                                        memento_domain::jobs::error_category(&error)
+                                                    );
+                                                    merge = Instant::now() + Duration::from_secs(600);
+                                                }
+                                            }
+                                            drop(step);
+                                        }
                                     }
                                     pause(&stop, Duration::from_millis(250));
                                 }

@@ -1,6 +1,7 @@
 //! Disposable native hot/cold vector indexes. SQLite remains the sole authority.
 pub mod discovery;
 pub mod eligibility;
+mod merge;
 pub mod unsaid;
 use memento_core::{Error, EventFence, F32Blob, ModelSignature, ReadTxn, Result, Store, Tier};
 use qdrant_edge::{
@@ -73,11 +74,15 @@ fn cold_threads(tier: Tier) -> Option<usize> {
         .map(|n| n.clamp(1, 16))
 }
 
-// Only override the archive's segment pool. Keep stored vectors, filters,
-// graph parameters, WAL and optimizer settings exactly as they were.
-fn pool_override(threads: Option<usize>) -> Option<EdgeConfig> {
-    threads.map(|n| EdgeConfig {
-        max_search_threads: Some(n),
+/// Where the library builds a segment before it takes the place of others.
+const UNFINISHED: &str = "temp_segments";
+/// The archive starts with its own segment pool, if one is set, and the usual segment limit: a
+/// merge that was killed left a larger one on disk (`merge`). Stored vectors, filters, graph
+/// parameters and WAL stay exactly as they were.
+fn load_override(tier: Tier, threads: Option<usize>) -> Option<EdgeConfig> {
+    (tier == Tier::Cold).then(|| EdgeConfig {
+        max_search_threads: threads,
+        optimizers: config_for(tier).optimizers,
         ..Default::default()
     })
 }
@@ -297,6 +302,10 @@ pub struct Projection {
     cold: Shard,
     /// Held by the one archive search that runs (`search_archive`).
     archive_search: Mutex<()>,
+    /// The archive is kept in few large segments (`merge`).
+    merge_archive: AtomicBool,
+    /// Segments the last merge ended with.
+    merge_left: AtomicUsize,
     /// First quick looks waiting for `archive_search`; every other step lets them pass.
     archive_looks: AtomicUsize,
     /// Archive searches under way or waiting for their turn, without single looks.
@@ -478,7 +487,12 @@ fn shard(path: PathBuf, tier: Tier) -> Result<Shard> {
         .as_ref()
         .is_some_and(|c| c.format == PROJECTION_FORMAT)
     {
-        EdgeShard::load(&path.join("edge"), pool_override(cold_threads(tier)))
+        // Nobody else cleans up what a kill left unfinished, up to a whole segment.
+        match std::fs::remove_dir_all(path.join("edge").join(UNFINISHED)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        EdgeShard::load(&path.join("edge"), load_override(tier, cold_threads(tier)))
             .ok()
             .map(Arc::new)
     } else {
@@ -733,6 +747,8 @@ impl Projection {
             hot: shard(root.join("hot"), Tier::Hot)?,
             cold: shard(root.join("cold"), Tier::Cold)?,
             archive_search: Mutex::new(()),
+            merge_archive: AtomicBool::new(merge::wanted()),
+            merge_left: AtomicUsize::new(0),
             archive_looks: AtomicUsize::new(0),
             archive_searches: AtomicUsize::new(0),
         });
@@ -952,6 +968,25 @@ impl Projection {
     ) -> Result<bool> {
         let shard = self.tier(tier);
         let _maintenance = shard.maintenance.lock().map_err(|_| unavailable())?;
+        let result = self.follow_and_save(tier).and_then(|ready| {
+            // Same-tier foreground reads/updates may use the native Arc during vendor
+            // optimization. No SQL snapshot or lock of this shard survives this boundary.
+            // The maintenance permit prevents rebuild from reusing its absolute path.
+            let (native, _) = shard.current()?;
+            if maintenance(&native)? {
+                shard.save(true)?;
+            }
+            Ok(ready)
+        });
+        shard
+            .ready
+            .store(matches!(result, Ok(true)), Ordering::Release);
+        result
+    }
+    /// Applies a batch of changes, saves the index and acknowledges what it holds. Only for the
+    /// holder of the tier's maintenance permit.
+    fn follow_and_save(&self, tier: Tier) -> Result<bool> {
+        let shard = self.tier(tier);
         let result = self.apply(tier, shard).and_then(|ready| {
             let cursor = shard.save(false)?;
             // Only maintenance and rebuild acknowledge, serialized by the same
@@ -966,13 +1001,6 @@ impl Projection {
             })?;
             if dirty {
                 self.store.write(|writer| writer.acknowledge(tier, &cursor))?;
-            }
-            // Same-tier foreground reads/updates may use the native Arc during vendor
-            // optimization. No SQL snapshot or lock of this shard survives this boundary.
-            // The maintenance permit prevents rebuild from reusing its absolute path.
-            let (native, _) = shard.current()?;
-            if maintenance(&native)? {
-                shard.save(true)?;
             }
             Ok(ready)
         });
@@ -1922,13 +1950,12 @@ mod recovery_tests {
             serde_json::from_slice(&std::fs::read(path.join("edge_config.json")).unwrap()).unwrap()
         };
         let mut expected = saved();
-        let native = EdgeShard::load(&path, pool_override(Some(6))).unwrap();
+        let native = EdgeShard::load(&path, load_override(Tier::Cold, Some(6))).unwrap();
         native.flush().unwrap();
         drop(native);
         expected["max_search_threads"] = json!(6);
         assert_eq!(saved(), expected);
-        assert!(pool_override(cold_threads(Tier::Hot)).is_none());
-        assert!(pool_override(None).is_none());
+        assert!(load_override(Tier::Hot, None).is_none());
     }
 
     #[test]
