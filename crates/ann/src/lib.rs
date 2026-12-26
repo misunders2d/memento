@@ -1012,6 +1012,9 @@ impl Projection {
     /// Rebuild only this app-owned derived tier, in bounded source snapshots.
     /// No source writer or long WAL snapshot is held during Edge optimization.
     pub fn rebuild(&self, tier: Tier, stop: &AtomicBool) -> Result<()> {
+        self.rebuild_with_rest(tier, stop, speech_archive::rest)
+    }
+    fn rebuild_with_rest(&self, tier: Tier, stop: &AtomicBool, rest: impl Fn(Duration, u32, &AtomicBool)) -> Result<()> {
         let target = self.tier(tier);
         let _maintenance = target.maintenance.lock().map_err(|_| unavailable())?;
         let mut saved = target.saved.lock().map_err(|_| unavailable())?;
@@ -1074,7 +1077,7 @@ impl Projection {
                             edge(shard.flush())?;
                         }
                         if let Some(started) = started {
-                            speech_archive::rest(started.elapsed(), ratio, stop);
+                            rest(started.elapsed(), ratio, stop);
                         }
                     }
                 }

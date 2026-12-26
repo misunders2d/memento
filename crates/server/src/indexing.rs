@@ -95,8 +95,13 @@ const EPISODE: &str = concat!(
     " AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source AND \
     f.event_id=e.event_id)"
 );
+fn speech_chunks() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("MEMENTO_SPEECH_CHUNKS").as_deref() == Ok("1"));
+    *ENABLED
+}
 fn episode_source() -> String {
-    if speech::enabled() {
+    if speech_chunks() {
         format!("{EPISODE} AND x.start<x.end")
     } else {
         EPISODE.into()
@@ -460,14 +465,14 @@ impl Indexer {
             let kind: String = tx.sql().query_row(
                 "SELECT CASE WHEN ?2 AND coalesce(json_extract(metadata,'$.extraction_mode'),'message')<>'message' \
                  THEN '' ELSE kind END FROM episodes WHERE id=?1",
-                params![id, speech::enabled()], |r| r.get(0)
+                params![id, speech_chunks()], |r| r.get(0)
             )?;
             Ok((kind, tx.original_text(id)?))
         });
         tally.lap(Stage::PrepareHydrate, &mut at);
         let (kind, text) = source?;
         let text = text.ok_or(Error::Unavailable("Index source is unavailable"))?;
-        let speech_only = speech::enabled();
+        let speech_only = speech_chunks();
         let unsaid = (!speech_only).then(|| Unsaid::new(&kind, &text));
         let ranges = if speech_only {
             let mut selected = speech::Speech::new(&kind, &text);
@@ -495,8 +500,8 @@ impl Indexer {
                 spans.push((left + start, left + end));
             }
         }
-        // A blank piece marks a message as done without encoding it in speech
-        // mode. It does not prevent a future rule from adding nonempty spans.
+        // Any piece, including this marker, makes prepare skip the message
+        // on future walks. Changing the cutting rule does not recut it.
         if spans.is_empty() {
             spans.push((0, 0));
         }
@@ -527,11 +532,13 @@ impl Indexer {
     }
     /// Next raw chunk, newest message episode first.
     fn episode_unit(&self, tally: &Tally) -> Result<Pending> {
+        self.episode_until(tally, Instant::now() + SLICE)
+    }
+    fn episode_until(&self, tally: &Tally, until: Instant) -> Result<Pending> {
         let mut walk = self
             .messages
             .lock()
             .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
-        let until = Instant::now() + SLICE;
         loop {
             let mut at = Instant::now();
             let next = self.store.read(|tx| walk.next(tx.sql(), until));
@@ -558,6 +565,9 @@ impl Indexer {
             }
             // Forgotten meanwhile, or every chunk awaits its failure retry.
             walk.pass(seq);
+            if self.stop.load(Ordering::Acquire) || Instant::now() >= until {
+                return Ok(Pending::Unfinished);
+            }
         }
     }
     fn retire_excluded(&self) -> Result<bool> {
@@ -649,7 +659,7 @@ impl Indexer {
         let resolved = resolve_due_failures(&self.store);
         tally.lap(Stage::ResolveFailures, &mut at);
         resolved?;
-        let retired = if speech::enabled() { Ok(false) } else { self.retire_excluded() };
+        let retired = if speech::enabled() || speech_chunks() { Ok(false) } else { self.retire_excluded() };
         tally.lap(Stage::Retire, &mut at);
         let retired = retired?;
         tally.count(Count::RetireBatches, usize::from(retired));
@@ -872,7 +882,7 @@ const WALK_FILE: &str = "index-messages-v1.json";
 // The original walk must revisit messages that were completed with a
 // vectorless marker during the trial, even when rolling back the binary.
 fn walk_file() -> &'static str {
-    if speech::enabled() { "index-dialogue-v1.json" } else { WALK_FILE }
+    if speech_chunks() { "index-dialogue-v1.json" } else { WALK_FILE }
 }
 /// Checked messages between saves; a restart checks at most so many again.
 const WALK_SAVE: usize = 5_000;
@@ -902,7 +912,7 @@ impl Walk {
     }
     fn saved(store: &Store) -> Option<Self> {
         let saved = state_file::read(store, walk_file())
-            .or_else(|| speech::enabled().then(|| state_file::read(store, WALK_FILE)).flatten())?;
+            .or_else(|| speech_chunks().then(|| state_file::read(store, WALK_FILE)).flatten())?;
         let (top, finished) = (saved["top"].as_i64()?, saved["finished"].as_i64()?);
         let resumed = saved["unchecked_to"].as_i64()?;
         let aside = saved["aside"].as_array()?.iter().map(Value::as_i64).collect::<Option<_>>()?;
@@ -945,7 +955,7 @@ impl Walk {
         self.list(db)?;
         let mut waits = db.prepare(WAITS)?;
         let mut waits = |id: &str| {
-            waits.query_row(params![id, speech::enabled()], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).optional()
+            waits.query_row(params![id, speech_chunks()], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).optional()
         };
         while let Some((seq, id)) = self.unchecked.last() {
             let seq = *seq;
@@ -1490,11 +1500,35 @@ mod tests {
         panic!("indexer did not go idle");
     }
     #[test]
-    fn speech_only_encodes_dialogue_and_finishes_silent_messages() -> Result<()> {
-        if !speech::enabled() {
+    fn archive_switch_leaves_new_chunks_and_walk_unchanged() -> Result<()> {
+        if !speech::enabled() || speech_chunks() {
             let child = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "indexing::tests::speech_only_encodes_dialogue_and_finishes_silent_messages"])
+                .args(["--exact", "indexing::tests::archive_switch_leaves_new_chunks_and_walk_unchanged"])
                 .env("MEMENTO_SPEECH_ONLY", "1")
+                .env_remove("MEMENTO_SPEECH_CHUNKS")
+                .status()?;
+            assert!(child.success());
+            return Ok(());
+        }
+        assert_eq!(walk_file(), WALK_FILE);
+        assert_eq!(episode_source(), EPISODE);
+        let (_dir, store, indexer) = timed();
+        let id = store.capture(serde_json::from_value(json!({
+            "source":"synthetic","event_id":"normal","conversation_id":"thread","kind":"assistant",
+            "text":r#"{"risk_level":"low","outcome":"allow"}"#,"metadata":{}
+        })).unwrap())?.id;
+        indexer.prepare(&id, &Tally::default())?;
+        store.read(|tx| {
+            assert!(tx.sql().query_row("SELECT end>start FROM episode_chunks WHERE episode_id=?", [id], |r| r.get::<_,bool>(0))?);
+            Ok(())
+        })
+    }
+    #[test]
+    fn speech_chunks_encode_dialogue_and_finish_silent_messages() -> Result<()> {
+        if !speech_chunks() {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "indexing::tests::speech_chunks_encode_dialogue_and_finish_silent_messages"])
+                .env("MEMENTO_SPEECH_CHUNKS", "1")
                 .status()?;
             assert!(child.success());
             return Ok(());
@@ -1537,7 +1571,20 @@ mod tests {
             assert_eq!(waiting["waiting"],0);
             assert_eq!(waiting["waiting_blocks_and_summaries"],0);
             Ok(())
-        })
+        })?;
+        for n in 0..20 {
+            capture(&format!("empty-{n}"), r#"{"type":"thinking","thinking":"hidden"}"#, json!({}));
+        }
+        let prepared = || store.read(|tx| Ok(tx.sql().query_row(
+            "SELECT count(*) FROM episode_chunks x JOIN episodes e ON e.id=x.episode_id WHERE e.event_id LIKE 'empty-%'",
+            [], |r| r.get::<_,i64>(0))?));
+        let tally = Tally::default();
+        assert!(matches!(indexer.episode_until(&tally, Instant::now())?, Pending::Unfinished));
+        assert_eq!(prepared()?, 1);
+        indexer.stop.store(true, Ordering::Release);
+        assert!(matches!(indexer.episode_until(&tally, Instant::now()+Duration::from_secs(60))?, Pending::Unfinished));
+        assert_eq!(prepared()?, 2);
+        Ok(())
     }
     #[test]
     fn one_turn_indexes_the_waiting_messages_behind_memories_and_ends_with_its_share() {
@@ -1992,7 +2039,7 @@ pub fn status(
             LEFT JOIN index_failures f ON f.target=a.id AND f.version=a.version AND f.resolved=0",
         nodes = membership("n.id"),
         candidates = membership("c.id"),
-        pieces = if speech::enabled() { " AND (x.id IS NULL OR x.start<x.end)" } else { "" },
+        pieces = if speech_chunks() { " AND (x.id IS NULL OR x.start<x.end)" } else { "" },
         visible = memento_ann::eligibility::visible_sql("n.id")
     );
     let mut result = records::one(db, &sql, [source])?
@@ -2023,7 +2070,7 @@ pub fn waiting_messages(db: &Connection) -> Result<Value> {
         WHERE x.episode_id=e.id AND x.start=x.end)) AND NOT EXISTS(SELECT 1 FROM episode_chunks x JOIN \
         index_failures f ON f.target=x.id AND f.version=1 AND f.resolved=0 WHERE x.episode_id=e.id)"
     );
-    records::one(db, sql, params![RECENT, speech::enabled()])?.ok_or(Error::Unavailable("Index counts are unavailable"))
+    records::one(db, sql, params![RECENT, speech_chunks()])?.ok_or(Error::Unavailable("Index counts are unavailable"))
 }
 /// Live worker/search readiness, independent of the unit counts.
 pub fn live_fields(error: bool, hot_ready: bool, cold_ready: bool) -> Value {

@@ -326,6 +326,73 @@ mod tests {
     }
 
     #[test]
+    fn a_short_reply_can_share_a_piece_with_a_suppressed_copy() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let index = Projection::open_with(store.clone(), ModelSignature::pinned(), true)?;
+        let long = format!("Peer: {}", "word ".repeat(80).trim_end());
+        let reply = format!(
+            "{long}\n[message {}; author key aa] Peer: yes",
+            "b".repeat(32)
+        );
+        let text = format!(
+            "## Conversation shared with you\n[message {}; author key ff] {reply}\n[message {}; author key cc] Peer: end",
+            "a".repeat(32),
+            "c".repeat(32)
+        );
+        insert(&store, 1, &text, &long)?;
+        insert(&store, 2, &text, &reply)?;
+        insert(&store, 3, &text, &reply)?;
+        let repeated = format!(
+            "## Conversation shared with you\n[message {id}; author key ff] Peer: first\n[message {id}; author key ff] Peer: second\n[message {}; author key cc] Peer: end",
+            "c".repeat(32),
+            id = "d".repeat(32)
+        );
+        insert(&store, 4, &repeated, "Peer: second")?;
+        index.rebuild(Tier::Cold, &AtomicBool::new(false))?;
+        assert_eq!(ids(&index)?, [1, 2, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn configured_rest_runs_after_a_page_and_interrupted_build_restarts() -> Result<()> {
+        if std::env::var("MEMENTO_SPEECH_BUILD_REST_RATIO").as_deref() != Ok("3") {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact","speech_archive::tests::configured_rest_runs_after_a_page_and_interrupted_build_restarts"])
+                .env("MEMENTO_SPEECH_BUILD_REST_RATIO","3")
+                .status()?;
+            assert!(child.success());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let open = || Projection::open_with(store.clone(), ModelSignature::pinned(), true);
+        let index = open()?;
+        insert(&store, 1, "first", "first")?;
+        store.write(|tx| {
+            tx.sql().execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+                INSERT INTO vector_items SELECT n,'missing-'||n,'episode',1 FROM ids",
+                [BATCH],
+            )?;
+            Ok(())
+        })?;
+        insert(&store, BATCH as i64 + 1, "last", "last")?;
+        let stop = AtomicBool::new(false);
+        let result = index.rebuild_with_rest(Tier::Cold, &stop, |_, ratio, stop| {
+            assert_eq!(ratio, 3);
+            stop.store(true, Ordering::Release);
+        });
+        assert!(result.is_err() && stop.load(Ordering::Acquire));
+        assert!(!index.ready(Tier::Cold));
+        drop(index);
+        let again = open()?;
+        again.rebuild(Tier::Cold, &AtomicBool::new(false))?;
+        assert_eq!(ids(&again)?, [1, BATCH as i64 + 1]);
+        Ok(())
+    }
+
+    #[test]
     fn a_page_with_no_dialogue_advances_to_the_first_complete_peer_copy() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data"))?;

@@ -19,7 +19,7 @@ pub fn enabled() -> bool {
 pub(super) fn directory() -> String {
     // A measurement build must never reopen an archive made with a different rule.
     format!(
-        "cold-speech-v4-{}{}{}",
+        "cold-speech-v5-{}{}{}",
         STRICT as u8, INCLUDE_THINKING as u8, INCLUDE_SUMMARIES as u8
     )
 }
@@ -36,6 +36,8 @@ pub struct Speech {
     pub spans: Vec<Span>,
     // Span including just its inert container, for vectors computed before this rule.
     framed: Vec<Range<usize>>,
+    // Shared copies still count toward how much of an old piece is dialogue.
+    suppressed: Vec<Range<usize>>,
 }
 
 pub fn ranges(kind: &str, text: &str) -> Vec<(usize, usize)> {
@@ -91,24 +93,28 @@ impl Speech {
             }
             words += end.min(s.end) - start.max(s.start);
         }
-        words > 0
-            && if strict {
-                covered >= end
-            } else {
-                words >= (end - start).div_ceil(2)
-            }
+        if words == 0 {
+            return false; // Every retained vector must cover words owned here.
+        }
+        if strict {
+            return covered >= end;
+        }
+        for copy in &self.suppressed {
+            words += end.min(copy.end).saturating_sub(start.max(copy.start));
+        }
+        words >= (end - start).div_ceil(2)
     }
 
     fn blocks(&mut self, kind: &str, text: &str) -> bool {
         let array = text.trim_start().starts_with('[');
         let blocks: Vec<&RawValue> = if array {
             let Ok(items) = serde_json::from_str(text) else {
-                return text.trim_start().starts_with("[{\"type\":\"");
+                return kind == "assistant" && text.trim_start().starts_with("[{\"type\":\"");
             };
             items
         } else {
             let Ok(item) = serde_json::from_str(text) else {
-                return text.trim_start().starts_with("{\"type\":\"");
+                return kind == "assistant" && text.trim_start().starts_with("{\"type\":\"");
             };
             vec![item]
         };
@@ -124,7 +130,12 @@ impl Speech {
                 || (fields.contains_key("signature") || fields.contains_key("thinkingSignature"))
                     && !fields.contains_key("type")
                 || kind == "assistant"
-                    && (fields.contains_key("risk_level") || fields.contains_key("outcome"))
+                    && fields.len() == 2
+                    && ["risk_level", "outcome"].iter().all(|key| {
+                        fields
+                            .get(*key)
+                            .is_some_and(|v| serde_json::from_str::<String>(v.get()).is_ok())
+                    })
             {
                 native = true;
                 continue;
@@ -162,16 +173,28 @@ impl Speech {
                     native = true;
                     continue;
                 }
-                _ => {
-                    native |= kind == "assistant" && array;
-                    continue;
-                }
+                _ => continue,
             };
             native = true;
             let Some(value) = fields.get(key) else {
                 continue;
             };
             let Ok(decoded) = serde_json::from_str::<String>(value.get()) else {
+                // A lone surrogate is still part of a captured reply. Keep the
+                // raw string contents without decoding or shifting its offsets.
+                if let Some(raw) = value
+                    .get()
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                {
+                    let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+                    self.spans.push(Span {
+                        start,
+                        end: start + raw.len(),
+                        peer: None,
+                    });
+                    self.framed.push(start..start + raw.len());
+                }
                 continue;
             };
             let parts = dialogue(kind, &decoded);
@@ -235,8 +258,6 @@ fn original_offsets<'a>(decoded: &'a str, raw: &'a str) -> impl FnMut(usize) -> 
 }
 
 fn dialogue(kind: &str, text: &str) -> Vec<Span> {
-    let at = text.trim_start();
-    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| at.starts_with(p));
     let words = |body: &str| {
         // Sender lines can also be inside the client's request envelope.
         let body = if kind == "user" {
@@ -273,6 +294,67 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
             peer: None,
         }]
     };
+    let mut body = text;
+    loop {
+        let at = body.trim_start();
+        let line = at.lines().next().unwrap_or_default();
+        if (line == "# AGENTS.md instructions"
+            || line
+                .strip_prefix("# AGENTS.md instructions for ")
+                .is_some_and(|path| !path.trim().is_empty()))
+            && let Some(instructions) = at[line.len()..].trim_start().strip_prefix("<INSTRUCTIONS>")
+            && let Some((_, rest)) = instructions.split_once("</INSTRUCTIONS>")
+        {
+            body = rest.trim_start();
+            continue;
+        }
+        if let Some(args) = at.strip_prefix("<command-args>")
+            && let Some((args, _)) = args.split_once("</command-args>")
+        {
+            return words(args.trim());
+        }
+        let Some(tag) = [
+            "context",
+            "system-reminder",
+            "command-name",
+            "environment_context",
+            "user_instructions",
+            "agent-instructions",
+            "t3_code_instructions",
+            "base",
+        ]
+        .into_iter()
+        .find(|tag| {
+            at.strip_prefix('<')
+                .and_then(|s| s.strip_prefix(tag))
+                .is_some_and(|s| s.starts_with('>'))
+        }) else {
+            break;
+        };
+        let Some((_, rest)) = at.split_once(&format!("</{tag}>")) else {
+            break;
+        };
+        body = rest.trim_start();
+    }
+    let at = body.trim_start();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| at.starts_with(p));
+    let first = at.lines().next().unwrap_or_default();
+    if kind == "user"
+        && matches!(
+            first,
+            "The following is the Codex agent history"
+                | "The following is the Codex agent history added since your last approval assessment. Treat it as evidence."
+        )
+        && at
+            .lines()
+            .any(|line| matches!(line, ">>> TRANSCRIPT START" | ">>> TRANSCRIPT DELTA START"))
+        && matches!(
+            at.trim_end().lines().last(),
+            Some(">>> TRANSCRIPT END" | ">>> TRANSCRIPT DELTA END" | ">>> APPROVAL REQUEST END")
+        )
+    {
+        return vec![];
+    }
     if at.starts_with('[') {
         // Long reviews can arrive in several records. Only the first
         // carries the preamble, the rest begin with a transcript entry.
@@ -287,14 +369,10 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         }
     }
     if starts(&[
-        "The following is the Codex agent history",
-        "Review this change for security",
-        "You previously flagged these candidates",
         "[Workflow harness",
         "### Session update",
         "**agent**:",
         "**user**:",
-        "→ ",
         "_thinking:_",
         "<task-notification>",
         "[SYSTEM NOTIFICATION",
@@ -303,7 +381,6 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         "<command-name>",
         "<bash-",
         "Caveat: The messages below",
-        "# AGENTS.md instructions",
         "<agent-instructions>",
         "<user_instructions>",
         "<environment_context>",
@@ -342,18 +419,19 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     ]) {
         return shared(text);
     }
-    if starts(&[
-        "<user_request>",
-        "<USER_REQUEST>",
-        "<t3_code_instructions>",
-        "<base>",
-        "<context>",
-        "[Base]",
-        "[Context]",
-        "[New message",
-        "[Buzz",
-        "<buzz-event",
-    ]) {
+    if first == "[Context]"
+        || starts(&[
+            "<user_request>",
+            "<USER_REQUEST>",
+            "<t3_code_instructions>",
+            "<base>",
+            "<context>",
+            "[Base]",
+            "[New message",
+            "[Buzz",
+            "<buzz-event",
+        ])
+    {
         if starts(&["[Context]", "[New message", "[Buzz event:"]) {
             // A client can append the event directly to the preceding context.
             // Require the next field in that case to avoid matching a mention.
@@ -388,7 +466,7 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         }
         return vec![];
     }
-    if starts(&[
+    let headers = [
         "[Heimdall",
         "[Recent scheduled",
         "[Slack ",
@@ -398,7 +476,8 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
         "[Earlier injected",
         "[Scheduled task",
         "[BEGIN UNTRUSTED SLACK CHAT CONTEXT",
-    ]) {
+    ];
+    if starts(&headers) {
         if let Some((_, body)) = at.rsplit_once("[END UNTRUSTED SLACK CHAT CONTEXT]") {
             return words(body.trim_start());
         }
@@ -406,12 +485,10 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
             return vec![];
         }
         let mut lines = at;
-        while lines.starts_with('[') {
-            let Some((header, rest)) = lines.split_once('\n') else {
-                return vec![];
-            };
+        while headers.iter().any(|prefix| lines.starts_with(prefix)) {
+            let (header, rest) = lines.split_once('\n').unwrap_or((lines, ""));
             if !header.trim_end().ends_with(']') {
-                return vec![];
+                break;
             }
             lines = rest.trim_start();
         }
@@ -426,7 +503,7 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     {
         return vec![];
     }
-    words(text)
+    words(body)
 }
 
 fn shared(text: &str) -> Vec<Span> {
@@ -465,6 +542,91 @@ mod tests {
             .into_iter()
             .map(|(start, end)| text.chars().skip(start).take(end - start).collect())
             .collect()
+    }
+
+    #[test]
+    fn similar_prefixes_and_wrappers_keep_the_actual_message() {
+        for (role, input, expected) in [
+            ("user", "[Slack message from A]\n[1] item", "[1] item"),
+            ("user", "[Telegram message]\n[ready]", "[ready]"),
+            ("user", "[Heimdall]\n[part] next", "[part] next"),
+            (
+                "user",
+                "[Slack thread] check stock",
+                "[Slack thread] check stock",
+            ),
+            (
+                "user",
+                "{\"type\":\"error\"}\nWhy?",
+                "{\"type\":\"error\"}\nWhy?",
+            ),
+            (
+                "user",
+                "Review this change for security issues",
+                "Review this change for security issues",
+            ),
+            (
+                "user",
+                "You previously flagged these candidates here",
+                "You previously flagged these candidates here",
+            ),
+            (
+                "user",
+                "The following is the Codex agent history\ncomment",
+                "The following is the Codex agent history\ncomment",
+            ),
+            (
+                "user",
+                "# AGENTS.md instructions need work",
+                "# AGENTS.md instructions need work",
+            ),
+            (
+                "user",
+                "# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>skip</INSTRUCTIONS>\nNext",
+                "Next",
+            ),
+            ("user", "[Context] our shop", "[Context] our shop"),
+            ("user", "<context>skip</context>\nNext", "Next"),
+            (
+                "user",
+                "<command-name>/edit</command-name>\n<command-args>use teal</command-args>",
+                "use teal",
+            ),
+            (
+                "user",
+                "<system-reminder>skip</system-reminder> Why?",
+                "Why?",
+            ),
+            ("user", "→ Continue", "→ Continue"),
+            ("assistant", "→ Continue", "→ Continue"),
+            (
+                "assistant",
+                r#"{"type":"text","text":"hi \ud83d!"}"#,
+                r#"hi \ud83d!"#,
+            ),
+            (
+                "assistant",
+                r#"{"outcome":"done"}"#,
+                r#"{"outcome":"done"}"#,
+            ),
+            (
+                "assistant",
+                r#"{"risk_level":1,"outcome":"ok"}"#,
+                r#"{"risk_level":1,"outcome":"ok"}"#,
+            ),
+            (
+                "assistant",
+                r#"{"risk_level":"low","outcome":"ok","n":3}"#,
+                r#"{"risk_level":"low","outcome":"ok","n":3}"#,
+            ),
+            (
+                "assistant",
+                r#"[{"type":"box"},{"type":"cat"}]"#,
+                r#"[{"type":"box"},{"type":"cat"}]"#,
+            ),
+        ] {
+            assert_eq!(said(role, input), [expected], "{input}");
+        }
     }
 
     #[test]
@@ -542,7 +704,10 @@ mod tests {
             ("tool", "result"),
             ("native_hook", "output"),
             ("developer", "instructions"),
-            ("user", "The following is the Codex agent history\nopaque"),
+            (
+                "user",
+                "The following is the Codex agent history\n>>> TRANSCRIPT START\n[1] tool exec call: sample\n>>> TRANSCRIPT END",
+            ),
             ("assistant", r#"{"risk_level":"low","outcome":"allow"}"#),
             (
                 "assistant",
@@ -560,6 +725,10 @@ mod tests {
             (
                 "user",
                 "# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>omit</INSTRUCTIONS>",
+            ),
+            (
+                "user",
+                "# AGENTS.md instructions\n\n<INSTRUCTIONS>omit</INSTRUCTIONS>",
             ),
             ("user", "[BEGIN UNTRUSTED SLACK CHAT CONTEXT]\nunfinished"),
         ] {
@@ -666,15 +835,9 @@ impl Speech {
         id: &str,
         sources: &mut Sources,
     ) -> memento_core::Result<()> {
-        let mut seen = std::collections::HashSet::new();
-        let mut kept = 0;
-        for i in 0..self.spans.len() {
-            if let Some(peer) = &self.spans[i].peer {
-                if !seen.insert(peer.clone()) {
-                    continue;
-                }
-                if !sources.first.contains_key(peer) {
-                    let mut q = tx.sql().prepare_cached(
+        for peer in self.spans.iter().filter_map(|s| s.peer.as_ref()) {
+            if !sources.first.contains_key(peer) {
+                let mut q = tx.sql().prepare_cached(
                         "SELECT e.id,e.kind,EXISTS(SELECT 1 FROM forgotten_sources f WHERE \
                         f.source=e.source AND f.event_id=e.event_id) FROM episodes_fts JOIN episodes e ON e.seq=episodes_fts.rowid \
                         WHERE episodes_fts MATCH ?1 AND e.kind IN ('user','assistant') AND \
@@ -682,30 +845,41 @@ impl Speech {
                         coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 \
                         ORDER BY episodes_fts.rowid"
                     )?;
-                    let mut rows = q.query([format!("\"{peer}\"")])?;
-                    let mut owner = None;
-                    while let Some(row) = rows.next()? {
-                        let candidate = row.get::<_, String>(0)?;
-                        let span = if candidate == id {
-                            Some(self.spans[i].clone())
-                        } else {
-                            let Some(text) = sources.read(tx, &candidate)? else {
-                                continue;
-                            };
-                            Speech::new(&row.get::<_, String>(1)?, &text)
-                                .spans
-                                .into_iter()
-                                .find(|s| s.peer.as_ref() == Some(peer))
+                let mut rows = q.query([format!("\"{peer}\"")])?;
+                let mut owner = None;
+                while let Some(row) = rows.next()? {
+                    let candidate = row.get::<_, String>(0)?;
+                    let other;
+                    let speech = if candidate == id {
+                        self as &Speech
+                    } else {
+                        let Some(text) = sources.read(tx, &candidate)? else {
+                            continue;
                         };
-                        let Some(span) = span else { continue };
-                        if row.get::<_, bool>(2)? || span.searchable(tx, &candidate)? {
-                            owner = Some(candidate);
-                            break;
-                        }
+                        other = Speech::new(&row.get::<_, String>(1)?, &text);
+                        &other
+                    };
+                    if speech.searchable(tx, &candidate, peer, row.get(2)?)? {
+                        owner = Some(candidate);
+                        break;
                     }
-                    sources.first.insert(peer.clone(), owner);
                 }
-                if matches!(&sources.first[peer], Some(source) if source != id) {
+                sources.first.insert(peer.clone(), owner);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = 0;
+        for i in 0..self.spans.len() {
+            let span = &self.spans[i];
+            if let Some(peer) = &span.peer {
+                // Until a vector exists, prepare just one copy. An existing
+                // episode may have a searchable piece only at a later occurrence.
+                let suppress = match &sources.first[peer] {
+                    Some(owner) => owner != id,
+                    None => !seen.insert(peer.clone()),
+                };
+                if suppress {
+                    self.suppressed.push(span.start..span.end);
                     continue;
                 }
             }
@@ -717,23 +891,32 @@ impl Speech {
         self.framed.truncate(kept);
         Ok(())
     }
-}
 
-impl Span {
-    fn searchable(self, tx: &memento_core::ReadTxn<'_>, id: &str) -> memento_core::Result<bool> {
+    fn searchable(
+        &self,
+        tx: &memento_core::ReadTxn<'_>,
+        id: &str,
+        peer: &str,
+        forgotten: bool,
+    ) -> memento_core::Result<bool> {
         let mut pieces = tx.sql().prepare_cached(
             "SELECT x.start,x.end FROM episode_chunks x CROSS JOIN vector_items i ON i.target=x.id \
              AND i.kind='episode' AND i.version=1 CROSS JOIN vector_blobs b INDEXED BY vector_blobs_status_current_v1 \
              ON b.seq=i.seq AND b.current=1 WHERE x.episode_id=?1 AND x.start<?3 AND x.end>?2"
         )?;
-        let mut rows = pieces.query(rusqlite::params![id, self.start, self.end])?;
-        let only = Speech {
-            framed: vec![self.start..self.end],
-            spans: vec![self],
-        };
-        while let Some(row) = rows.next()? {
-            if only.keep(row.get(0)?, row.get(1)?, STRICT) {
+        for span in self
+            .spans
+            .iter()
+            .filter(|s| s.peer.as_deref() == Some(peer))
+        {
+            if forgotten {
                 return Ok(true);
+            }
+            let mut rows = pieces.query(rusqlite::params![id, span.start, span.end])?;
+            while let Some(row) = rows.next()? {
+                if self.keep(row.get(0)?, row.get(1)?, STRICT) {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
