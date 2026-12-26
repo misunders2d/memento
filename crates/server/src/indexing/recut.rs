@@ -14,19 +14,22 @@ struct Entry {
 impl Entry {
     fn check(&self, tx: &ReadTxn<'_>) -> Result<(String, Option<String>)> {
         let id = &self.episode_id;
-        let (eligible, forgotten): (bool, bool) = tx.sql().query_row(
+        let (eligible, forgotten, prepared): (bool, bool, bool) = tx.sql().query_row(
             "SELECT kind='user' AND coalesce(json_extract(metadata,'$.extraction_mode'),'message')='message' AND \
              coalesce(json_extract(metadata,'$.evidence_eligible'),1)<>0, EXISTS(SELECT 1 FROM forgotten_sources f \
-             WHERE f.source=e.source AND f.event_id=e.event_id) FROM episodes e WHERE id=?", [id],
-            |r| Ok((r.get(0)?, r.get(1)?))).optional()?.ok_or(Error::Validation("missing"))?;
+             WHERE f.source=e.source AND f.event_id=e.event_id), EXISTS(SELECT 1 FROM episode_chunks x \
+             WHERE x.episode_id=e.id) FROM episodes e WHERE id=?", [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?.ok_or(Error::Validation("missing"))?;
         if !eligible { return Err(Error::Validation("ineligible")); }
         if forgotten { return Err(Error::Validation("forgotten")); }
+        // A first chunk here would make prepare() skip the rest of the message.
+        if !prepared { return Err(Error::Validation("unprepared")); }
         let text = tx.original_text(id)?.ok_or(Error::Validation("missing"))?;
         let mut speech = speech::Speech::new("user", &text);
         let matches = |s: &speech::Span| (s.start, s.end) == (self.start, self.end);
         let peer = speech.spans.iter().find(|s| matches(s)).ok_or(Error::Validation("span"))?.peer.clone();
-        if peer.is_some() {
-            speech.unique_checked(tx, id)?;
+        if let Some(peer) = &peer {
+            speech.unique_checked(tx, id, peer)?;
             if !speech.spans.iter().any(matches) { return Err(Error::Validation("owner")); }
         }
         Ok((CharSpan { start: self.start, end: self.end }.slice(&text)?, peer))

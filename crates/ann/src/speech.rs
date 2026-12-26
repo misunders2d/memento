@@ -1183,9 +1183,16 @@ impl Drop for Sources {
 }
 
 impl Speech {
-    /// A repair must skip uncertain ownership and report counts only.
-    pub fn unique_checked(&mut self, tx: &memento_core::ReadTxn<'_>, id: &str) -> memento_core::Result<()> {
+    /// Only the listed peer's ownership is checked for a repair.
+    pub fn unique_checked(&mut self, tx: &memento_core::ReadTxn<'_>, id: &str, peer: &str) -> memento_core::Result<()> {
         let mut sources = Sources::default();
+        // Skip unrelated lookups without removing dialogue from the piece
+        // coverage calculation or losing repeated occurrences of this peer.
+        for other in self.spans.iter().filter_map(|s| s.peer.as_ref()) {
+            if other != peer {
+                sources.first.insert(other.clone(), None);
+            }
+        }
         let result = self.unique(tx, id, &mut sources);
         if sources.first_unreadable.take().is_some() {
             return Err(super::unavailable());

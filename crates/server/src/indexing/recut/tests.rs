@@ -67,6 +67,8 @@ fn recut_bad_input_stale_owner_and_forgotten() -> Result<()> {
     let first = add(&index, "one", &peer())?;
     let second = add(&index, "two", &peer())?;
     let third = add(&index, "three", "Café")?;
+    piece(&index, "one", 0, 0, false)?;
+    piece(&index, "two", 0, 0, false)?;
     index.store.write(|tx| {
         tx.sql().execute(
             "INSERT INTO forgotten_sources VALUES('test','three','t','c')",
@@ -134,6 +136,8 @@ fn recut_interrupted_list_resumes() -> Result<()> {
     let list = dir.path().join("list");
     let a = add(&index, "a", "Alpha")?;
     let b = add(&index, "b", "Beta")?;
+    piece(&index, "a", 0, 0, false)?;
+    piece(&index, "b", 0, 0, false)?;
     fs::write(&list, format!("{a}\n{b}"))?;
     static STOP: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
     STOP.set(index.stop.clone()).unwrap();
@@ -266,6 +270,7 @@ fn recut_rechecks_owner_inside_the_write_after_encoding() -> Result<()> {
     let text = peer();
     add(&index, "owner", &text)?;
     let stale = add(&index, "later", &text)?;
+    piece(&index, "later", 0, 0, false)?;
     let list = dir.path().join("list");
     fs::write(&list, stale.to_string())?;
     // A just-arrived ordinary vector wins while the repair prepares its embedding.
@@ -281,7 +286,7 @@ fn recut_rechecks_owner_inside_the_write_after_encoding() -> Result<()> {
     index.store.read(|tx| {
         assert_eq!(
             tx.sql().query_row(
-                "SELECT count(*) FROM episode_chunks WHERE episode_id='later'",
+                "SELECT count(*) FROM episode_chunks WHERE episode_id='later' AND start<end",
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
@@ -289,4 +294,89 @@ fn recut_rechecks_owner_inside_the_write_after_encoding() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn recut_leaves_unprepared_messages_for_normal_indexing() -> Result<()> {
+    let (dir, index) = fixture()?;
+    let gap = "\n[BEGIN UNTRUSTED FILE sample]\nnoise\n[END UNTRUSTED FILE sample]\n";
+    let text = format!("{}{gap}Second span", "a".repeat(576 - gap.len()));
+    add(&index, "new", &text)?;
+    assert_eq!(
+        speech::ranges("user", &text),
+        [(0, 576 - gap.len()), (576, 587)]
+    );
+    let list = dir.path().join("list");
+    fs::write(&list, r#"{"episode_id":"new","start":576,"end":587}"#)?;
+    assert_eq!(index.recut_file(&list)["skipped"]["unprepared"], 1);
+    index.projection.rebuild(Tier::Hot, &index.stop)?;
+    for _ in 0..3 {
+        assert!(index.run_once()?);
+    }
+    index.store.read(|tx| {
+        let mut q = tx.sql().prepare("SELECT x.start,x.end FROM episode_chunks x JOIN vector_items i \
+            ON i.target=x.id JOIN vector_blobs b ON b.seq=i.seq AND b.current=1 WHERE x.episode_id='new' ORDER BY x.start")?;
+        let ranges = q.query_map([], |r| Ok((r.get::<_,usize>(0)?, r.get::<_,usize>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ranges, [(0,200), (200,400), (400,587)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn recut_resolves_only_the_listed_peer_like_full_unique() -> Result<()> {
+    let (_dir, index) = fixture()?;
+    let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    let text = format!(
+        "## Conversation shared with you\n[message {a}; author key aa] Peer: first\n\
+        [message {b}; author key bb] Peer: other\n[message {a}; author key aa] Peer: first\n\
+        [message {c}; author key cc] Peer: end"
+    );
+    index.store.write(|tx| {
+        tx.sql().execute("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,metadata,captured_at,raw_frame)
+            VALUES('broken','test','broken','c','user',?1,'{}','2026-01-01','[[999,0,3]]')", [&b])?;
+        Ok(())
+    })?;
+    add(&index, "earlier", &peer())?;
+    add(&index, "listed", &text)?;
+    piece(&index, "listed", 0, 0, false)?;
+    let check = |expected: [bool; 2]| {
+        index.store.read(|tx| {
+            let mut full = speech::Speech::new("user", &text);
+            full.unique(tx, "listed", &mut Default::default())?;
+            let ranges = speech::ranges("user", &text);
+            assert_eq!(ranges.len(), 3);
+            for (i, (start, end)) in ranges.into_iter().enumerate() {
+                let entry = Entry {
+                    episode_id: "listed".into(),
+                    start,
+                    end,
+                };
+                if i == 1 {
+                    assert!(
+                        entry.check(tx).is_err(),
+                        "the selected peer itself has an unreadable copy"
+                    );
+                    continue;
+                }
+                let kept = full.spans.iter().any(|s| (s.start, s.end) == (start, end));
+                assert_eq!(kept, expected[i / 2]);
+                match entry.check(tx) {
+                    Ok(_) => assert!(kept),
+                    Err(Error::Validation("owner")) => assert!(!kept),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+    };
+    check([true, false])?;
+    index.store.write(|tx| {
+        tx.sql().execute(
+            "INSERT INTO forgotten_sources VALUES('test','earlier','t','c')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    check([false, false])
 }
