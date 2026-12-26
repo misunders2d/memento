@@ -1,4 +1,7 @@
 //! Existing host-runner scheduling, grounding and leased completion protocol.
+#[path = "history_admission.rs"]
+mod history_admission;
+use history_admission::{Admission, Gate};
 use crate::util::*;
 use crate::{
     Graph,
@@ -165,6 +168,7 @@ pub struct Processing {
     pub consolidator: Consolidator,
     refresh: Arc<importance::ContinuousRefresh>,
     pending: Arc<std::sync::Mutex<Arc<consolidation::PendingCut>>>,
+    admission: Option<Arc<Gate>>,
 }
 /// Failing preparations one claim may set aside before it stops claiming (recheck-B #5).
 pub const PREP_FAILURES_PER_CLAIM: usize = 4;
@@ -302,6 +306,7 @@ impl Processing {
         {
             return Err(Error::Validation("Invalid processing pool page"));
         }
+        let admission = self.admission(Utc::now())?;
         self.graph.store.read(|tx| {
             let db = tx.sql();
             let mut items = match request.kind.as_str() {
@@ -346,18 +351,7 @@ impl Processing {
             } else {
                 Value::Null
             };
-            let ready = db.query_row(
-                &format!(
-                    "SELECT count(*) FROM candidates c WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS \
-                        (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT \
-                        max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id) AND {})",
-                    consolidation::ELIGIBLE,
-                    consolidation::UNPARKED,
-                    consolidation::AWAITING
-                ),
-                params![rusqlite::types::Null, rusqlite::types::Null, timestamp()],
-                |row| row.get::<_, i64>(0),
-            )?;
+            let ready = ready_candidates(db, -1)?;
             let jobs = rows(db, "SELECT kind,state,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 state IN ('pending','leased') GROUP BY kind,state", [])?;
             let mut result = json!({
@@ -384,9 +378,11 @@ impl Processing {
                 });
             }
             result["lease_seconds"] = json!(self.queue.lease_seconds);
-            result["eligible_extract_conversations"] = json!(db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
+            let due = db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
                 p.latest_seq>coalesce(h.live_seq,p.seq) AND (p.compact_through>coalesce(h.live_seq,p.seq) \
-                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,i64>(0))?);
+                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,usize>(0))?;
+            let held = admission.as_ref().map_or(0, Admission::held);
+            result["eligible_extract_conversations"] = json!(due.saturating_sub(held));
             result["ready_jobs"] = json!(rows(db,"SELECT kind,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 ((state='pending' AND available_at<=?1) OR (state='leased' AND lease_until<=?1)) GROUP BY \
                 kind",[timestamp()])?);
@@ -415,8 +411,19 @@ impl Processing {
             consolidator: Consolidator::new(graph.clone()),
             refresh: Arc::default(),
             pending: Arc::default(),
+            admission: None,
             graph,
         }
+    }
+    pub fn with_history_limits(mut self, pause: i64, resume: i64) -> Result<Self> {
+        self.admission = Some(Arc::new(Gate::new(pause, resume)?));
+        Ok(self)
+    }
+    pub fn history_admission(&self) -> Option<Value> {
+        self.admission.as_ref().map(|gate| gate.status())
+    }
+    fn admission(&self, instant: DateTime<Utc>) -> Result<Option<Admission>> {
+        self.admission.as_ref().map(|gate| gate.observe(&self.graph.store, instant)).transpose()
     }
     pub fn with_discovery(mut self, provider: Arc<dyn DiscoveryProvider>) -> Self {
         self.consolidator = self.consolidator.with_discovery(provider);
@@ -595,11 +602,12 @@ impl Processing {
         } else {
             None
         };
+        let admission = self.admission(instant)?;
         let schedule = || -> Result<bool> {
             let mut lap = std::time::Instant::now();
             let mut refresh = false;
             let due = self.graph.store.write(|tx| {
-                enqueue_extract(tx, instant)?;
+                enqueue_extract(tx, instant, admission.as_ref())?;
                 enqueue_night(
                     tx,
                     instant,
@@ -655,7 +663,7 @@ impl Processing {
                 }
                 let Some(job) = self
                     .queue
-                    .claim(&[kind.into()], &excluded)
+                    .claim_ordered(&[kind.into()], &excluded, admission.as_ref().map(|a| a.older.as_slice()))
                     .inspect_err(|_| withhold(&held))?
                 else {
                     break;
@@ -1160,11 +1168,24 @@ fn ascii_json(value: &Value) -> Result<String> {
     }
     Ok(out)
 }
-fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
+fn ready_candidates(db: &Connection, limit: i64) -> Result<i64> {
+    Ok(db.query_row(&format!("SELECT count(*) FROM (SELECT 1 FROM candidates c
+        WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS
+        (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND
+        d.rowid=(SELECT max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id)
+        AND {}) ORDER BY c.rowid DESC LIMIT ?1)",
+        consolidation::ELIGIBLE,consolidation::UNPARKED,consolidation::AWAITING),
+        params![limit,rusqlite::types::Null,timestamp()], |r| r.get(0))?)
+}
+
+fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Admission>) -> Result<()> {
+    // Demand jobs have no rotation. Stop at the latest scheduled job, including
+    // a gate-off boundary, without parsing the entire pre-gate job history.
+    let scheduled = if admission.is_some() { "AND json_extract(payload,'$.mode') IS NULL" } else { "" };
     let last = one(
         tx.sql(),
-        "SELECT json_extract(payload,'$.order') AS admission_order FROM jobs WHERE kind='extract' \
-        ORDER BY rowid DESC LIMIT 1",
+        &format!("SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_positions') AS positions FROM jobs WHERE kind='extract' {scheduled} \
+        ORDER BY rowid DESC LIMIT 1"),
         [],
     )?;
     let order = if last
@@ -1175,24 +1196,31 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
     } else {
         "oldest"
     };
-    let ordering = if order == "newest" {
+    let ordering = if admission.is_some() { "p.rowid" } else if order == "newest" {
         "p.latest_seq DESC"
     } else {
         "(SELECT e.seq FROM episodes e WHERE e.source=p.source AND \
             e.conversation_id=p.conversation_id AND e.seq>coalesce(h.live_seq,p.seq) ORDER BY e.seq \
             LIMIT 1)"
     };
-    let groups = rows(
+    let mut groups = rows(
         tx.sql(),
         &format!(
             "SELECT \
-        p.source,p.conversation_id,p.latest_seq,p.latest_at,p.compact_through,coalesce(h.live_seq,p.seq) \
+        p.rowid AS position,p.source,p.conversation_id,p.latest_seq,p.latest_at,p.compact_through,coalesce(h.live_seq,p.seq) \
         AS cursor,coalesce(h.live_offset,p.offset) AS offset,(h.source IS NOT NULL) AS live \
         {PROGRESS} WHERE p.latest_seq>p.seq AND p.latest_seq>coalesce(h.live_seq,p.seq) ORDER BY \
         {ordering}"
         ),
         [],
     )?;
+    let mut previous = [0_i64; 3];
+    if let Some(gate) = admission {
+        if let Some(positions) = last.as_ref().and_then(|row| row["positions"].as_str()) {
+            previous = serde_json::from_str(positions)?;
+        }
+        gate.order(&mut groups, instant, &previous)?;
+    }
     for group in groups {
         let source = get_str(&group, "source")?;
         let conversation = get_str(&group, "conversation_id")?;
@@ -1211,7 +1239,10 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
         {
             continue;
         }
-        let through = admissible_through(&group, instant)?;
+        let through = match admission {
+            Some(_) => get_i64(&group, "admit_until")?,
+            None => admissible_through(&group, instant)?,
+        };
         let cursor = get_i64(&group, "cursor")?;
         if through < cursor || through == 0 {
             continue;
@@ -1314,6 +1345,11 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
             return Ok(());
         }
         payload["order"] = json!(order);
+        if admission.is_some() {
+            payload["admission_class"] = group["admission_class"].clone();
+            previous[get_i64(&group, "admission_class")? as usize] = get_i64(&group, "position")?;
+            payload["admission_positions"] = json!(previous);
+        }
         Queue::insert(tx, &key, "extract", &payload)?;
         return Ok(());
     }

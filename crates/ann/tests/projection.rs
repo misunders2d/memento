@@ -665,12 +665,15 @@ fn raw_pool_upgrade_retiers_in_batches_preserves_rows_and_rebuilds_old_payload_f
     let original = preserved();
     index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
     index.rebuild(Tier::Cold, &AtomicBool::new(false)).unwrap();
-    for tier in ["hot", "cold"] {
-        let path = store
-            .data_dir()
-            .join("search")
-            .join(tier)
-            .join("checkpoint.json");
+    // This fresh store has exactly one cold archive. Speech builds version its directory.
+    let search = store.data_dir().join("search");
+    let cold: Vec<_> = std::fs::read_dir(&search).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("cold") && path.is_dir())
+        .collect();
+    assert_eq!(cold.len(), 1);
+    for directory in [search.join("hot"), cold[0].clone()] {
+        let path = directory.join("checkpoint.json");
         let mut checkpoint: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         checkpoint["format"] = serde_json::json!(1);

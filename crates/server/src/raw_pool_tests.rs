@@ -352,9 +352,14 @@ fn raw_pool_fresh_fallback_prefilters_forbidden_sources_and_labels_actual_parkin
     assert_eq!(keyword.len(),1);
     assert_eq!(keyword[0]["id"],fresh.chunk);
     assert_eq!(keyword[0]["historical"],false);
-    // Deep Ordinary remains broader than normal raw fallback.
+    // Only the original archive includes excluded records in deep recall.
     let deep=raw_current(&f,false,true,None,true).0;
-    assert!(deep.iter().any(|r|r["id"]!=fresh.chunk));
+    if memento_ann::speech::enabled() {
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0]["id"], fresh.chunk);
+    } else {
+        assert!(deep.iter().any(|r|r["id"]!=fresh.chunk));
+    }
     assert!(raw_current(&f,false,true,Some("personal"),true).0.is_empty());
     let citation=f.graph.cite(memento_domain::dto::Citation{event_id:"fresh-citation".into(),ids:vec![fresh.chunk.clone()],query:None,shown:vec![]}).unwrap();
     assert!(citation["demand_jobs"].as_array().unwrap().is_empty());

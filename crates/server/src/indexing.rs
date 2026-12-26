@@ -1864,7 +1864,8 @@ mod tests {
         let (hits, searched) = indexer.projection.search_archive(&vector, 50, Pool::RawFallback, Instant::now() + Duration::from_secs(5), Instant::now() + Duration::from_secs(5), Duration::from_secs(5)).finish();
         searched.unwrap();
         let of = |id: &str| chunks(id).iter().filter(|row| hits.iter().any(|hit| row["seq"] == hit.seq)).count();
-        assert_eq!((of(&empty), of(&thought) > 0), (0, true));
+        // The speech archive excludes private thinking even when the chunk is stored.
+        assert_eq!((of(&empty), of(&thought) > 0), (0, !speech::enabled()));
     }
     #[test]
     fn prepared_counts_only_chunks_this_call_inserted() {
