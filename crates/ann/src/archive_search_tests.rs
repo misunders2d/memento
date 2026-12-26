@@ -85,7 +85,9 @@ fn an_archive_search_looks_quickly_first_and_every_look_improves_on_the_last() {
     index.archive_steps(&axis(1.), 100, Pool::Ordinary, until, 10 * SECOND, false, &found).unwrap();
     drop(found);
     let steps: Vec<_> = steps.iter().map(|step| step.unwrap()).collect();
-    let sizes: Vec<_> = steps.iter().map(|(hits, last)| (hits.len(), *last)).collect();
+    // Before each look the caller hears the last result once more: it shows whether it still listens.
+    let mut sizes: Vec<_> = steps.iter().map(|(hits, last)| (hits.len(), *last)).collect();
+    sizes.dedup();
     let looks: Vec<_> = [0, 16, 24, 32, 48, 64, 96].into_iter().map(|n| (n, false)).chain([(100, true)]).collect();
     assert_eq!(sizes, looks);
     for step in steps.windows(2) {
@@ -200,7 +202,8 @@ fn an_archive_search_makes_way_after_its_share_unless_it_is_alone() {
         steps.iter().map(|step| step.unwrap().1).collect::<Vec<_>>()
     };
     let alone = looks(Duration::ZERO);
-    assert_eq!((alone.len(), alone.last()), (8, Some(&true)));
+    // Seven looks, each with a word to the caller before it.
+    assert_eq!((alone.len(), alone.last()), (14, Some(&true)));
     // Another search waits for its turn: the first look is the answer, and it says it is partial.
     let other = Counted::one(&index.archive_searches);
     assert_eq!(looks(Duration::ZERO), [false, false]);
@@ -211,4 +214,26 @@ fn an_archive_search_makes_way_after_its_share_unless_it_is_alone() {
     assert_eq!(looks(60 * SECOND).last(), Some(&true));
     drop(other);
     assert_eq!(index.archive_searches.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_search_whose_caller_left_while_it_waited_looks_no_more() {
+    let (_dir, _store, index) = archive(120);
+    // Lets the first look pass and holds back the next one.
+    index.archive_looks.fetch_add(1, Ordering::AcqRel);
+    let (found, steps) = mpsc::channel();
+    let search = {
+        let index = index.clone();
+        std::thread::spawn(move || {
+            index.archive_steps(&axis(1.), 100, Pool::Ordinary, Instant::now() + 5 * SECOND, SECOND, false, &found)
+        })
+    };
+    let first = (0..2).map(|_| steps.recv().unwrap().unwrap().0.len()).collect::<Vec<_>>();
+    assert_eq!(first, [0, 16]);
+    drop(steps);
+    // Any further look would wait here until the time is up, and say so.
+    let closed = index.cold.state.write().unwrap();
+    index.archive_looks.fetch_sub(1, Ordering::AcqRel);
+    assert!(search.join().unwrap().is_ok());
+    drop(closed);
 }
