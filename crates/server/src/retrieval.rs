@@ -1843,7 +1843,9 @@ impl Retrieval {
     /// opened before it says anything. One whose name was asked for keeps its place, and so do
     /// all with `effort=deep`, where passages would leave them none.
     fn set_aside(inputs: &PassInputs<'_, '_, '_>, row: &Value, and_targets: &HashSet<String>) -> Result<bool> {
-        Ok(inputs.request.effort != "deep" && !and_targets.contains(key(row)) && inputs.hydrated.picture(inputs.tx, row)?)
+        let request = &inputs.request;
+        let named = || row["text"].as_str().is_some_and(|name| !name.is_empty() && request.query.contains(name));
+        Ok(request.effort != "deep" && !and_targets.contains(key(row)) && inputs.hydrated.picture(inputs.tx, row)? && !named())
     }
     // The emitter stops at limit. Complete all rows tied on the two primary
     // keys, including the last tie, before ordering by decay and feedback.

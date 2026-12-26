@@ -95,7 +95,9 @@ fn a_picture_asked_for_by_name_or_with_a_deep_question_keeps_its_place() {
         f.add(&format!("Quartz fact number {n}"), "knowledge", "2026-10-20T00:00:00Z", 0.5, 0.9 - n as f32 / 100., "personal");
     }
     for limit in [2, 4] {
-        assert!(ids(&f.recall(&format!("{:064}", 1), limit, false, None)).contains(&pictures[1]), "limit {limit}");
+        for query in [format!("{:064}", 1), format!("what was in {:064}.png again", 1)] {
+            assert!(ids(&f.recall(&query, limit, false, None)).contains(&pictures[1]), "limit {limit}: {query}");
+        }
     }
     // It is the one picture of that answer.
     let named = ids(&f.recall(&format!("{:064}", 1), 10, false, None));
