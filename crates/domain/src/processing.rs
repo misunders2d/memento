@@ -1182,7 +1182,7 @@ fn ascii_json(value: &Value) -> Result<String> {
 fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Admission>) -> Result<()> {
     let last = one(
         tx.sql(),
-        "SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_position') AS position FROM jobs WHERE kind='extract' \
+        "SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_positions') AS positions FROM jobs WHERE kind='extract' \
         ORDER BY rowid DESC LIMIT 1",
         [],
     )?;
@@ -1212,9 +1212,12 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
         ),
         [],
     )?;
+    let mut previous = [0_i64; 3];
     if let Some(gate) = admission {
-        let previous = last.as_ref().and_then(|row| row["position"].as_i64()).unwrap_or(0);
-        gate.order(&mut groups, instant, previous);
+        if let Some(positions) = last.as_ref().and_then(|row| row["positions"].as_str()) {
+            previous = serde_json::from_str(positions)?;
+        }
+        gate.order(&mut groups, instant, &previous);
     }
     for group in groups {
         let source = get_str(&group, "source")?;
@@ -1342,7 +1345,8 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
         payload["order"] = json!(order);
         if admission.is_some() {
             payload["admission_class"] = group["admission_class"].clone();
-            payload["admission_position"] = group["position"].clone();
+            previous[get_i64(&group, "admission_class")? as usize] = get_i64(&group, "position")?;
+            payload["admission_positions"] = json!(previous);
         }
         Queue::insert(tx, &key, "extract", &payload)?;
         return Ok(());

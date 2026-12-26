@@ -3,13 +3,16 @@ use super::*;
 use chrono::{Duration, Utc};
 
 fn input(f: &Fixture, chat: &str, text: &str, age: i64, lag: i64) {
+    input_with_metadata(f, chat, text, age, lag, json!({}));
+}
+fn input_with_metadata(f: &Fixture, chat: &str, text: &str, age: i64, lag: i64, metadata: Value) {
     let now = Utc::now();
     let written = util::format_time(now - Duration::hours(age));
     let captured = util::format_time(now - Duration::hours(lag));
     let id = util::id();
     f.graph.store.write(|tx| {
         tx.sql().execute("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
-          VALUES(?1,'source',?1,?2,'user',?3,?4,'{}',?5)",params![id,chat,text,written,captured])?;
+          VALUES(?1,'source',?1,?2,'user',?3,?4,?6,?5)",params![id,chat,text,written,captured,metadata.to_string()])?;
         let seq=tx.sql().last_insert_rowid();
         tx.sql().execute("INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
             VALUES('source',?1,?2,?3,?2) ON CONFLICT(source,conversation_id)
@@ -46,7 +49,10 @@ fn class_order_and_rotation_survive_large_imports() {
     input(&f, "small", "B", 200, 1);
     input(&f, "current", "C", 4, 1);
     input(&f, "late", "D", 90, 80);
-    for expected in ["C", "D", "A", "B", "A"] {
+    for expected in ["C", "D", "A", "E", "B", "A"] {
+        if expected == "E" {
+            input(&f, "interrupt", "E", 3, 1);
+        }
         let work = claim(&f);
         assert!(
             work["input"]["windows"][0]["text"]
@@ -164,6 +170,7 @@ fn a_long_old_prefix_does_not_hide_the_latest_current_message() {
         input(&f, "long", "prefix", 200, 1);
     }
     input(&f, "long", "current", 1, 1);
+    input_with_metadata(&f, "long", "hook", 1, 1, json!({"extraction_mode":"skip"}));
     let work = claim(&f);
     assert_eq!(work["input"]["windows"][0]["text"], "prefix");
     let status = f.processing.history_admission().unwrap();
@@ -204,4 +211,37 @@ fn only_the_required_prefix_passes_while_paused() {
         f.processing.history_admission().unwrap()["held_conversations"],
         1
     );
+}
+
+#[test]
+fn newly_appended_message_precedes_unfinished_import_scans() {
+    let mut f = Fixture::new();
+    admit(&f, "facts", "fact", 2);
+    f.processing = f.processing.with_history_limits(2, 1).unwrap();
+    input(&f, "waiting", "before", 200, 1);
+    f.graph.store.write(|tx|{
+        tx.sql().execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<5999)
+             INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+             SELECT 'bulk-'||i,'source','bulk-'||i,'import-'||(i/600),'user','old',
+             '2001-01-01T00:00:00Z','{}','2001-02-01T00:00:00Z' FROM n;
+             INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
+             SELECT source,conversation_id,max(seq),max(captured_at),max(seq) FROM episodes
+             WHERE conversation_id LIKE 'import-%' GROUP BY source,conversation_id;"
+        )?;
+        Ok(())
+    }).unwrap();
+    for _ in 0..2 {
+        assert!(claim(&f).is_null());
+    }
+    assert_eq!(
+        f.processing.history_admission().unwrap()["incomplete_conversations"],
+        10
+    );
+    input(&f, "waiting", "new", 1, 1);
+    let work = claim(&f);
+    let windows = &work["input"]["windows"];
+    assert_eq!(windows[0]["text"], "before");
+    assert_eq!(windows[1]["text"], "new");
+    finish(&f, &work);
 }

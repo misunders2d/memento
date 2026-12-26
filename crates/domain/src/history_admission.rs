@@ -8,6 +8,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    io::Write,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ use std::{
 const DAY: i64 = 86_400_000;
 const PAGE: usize = 128;
 const REFRESH: Duration = Duration::from_secs(120);
+const MISSED_POLLS: i64 = 30 * 60;
 
 pub(super) struct Gate {
     high: i64,
@@ -27,6 +29,8 @@ pub(super) struct Gate {
 struct State {
     count: Option<(Instant, Option<i64>)>,
     held: bool,
+    failures: u32,
+    warned: Option<Instant>,
     forgotten: i64,
     chats: HashMap<i64, Chat>,
     turn: u64,
@@ -35,6 +39,8 @@ struct State {
 #[derive(Default)]
 struct Chat {
     scanned: i64,
+    observed: i64,
+    probed: i64,
     turn: u64,
     inputs: VecDeque<Stamp>,
     tail: Option<Stamp>,
@@ -102,7 +108,12 @@ impl Admission {
         self.allowed.len()
     }
 
-    pub(super) fn order(&self, groups: &mut Vec<Value>, instant: DateTime<Utc>, previous: i64) {
+    pub(super) fn order(
+        &self,
+        groups: &mut Vec<Value>,
+        instant: DateTime<Utc>,
+        previous: &[i64; 3],
+    ) {
         groups.retain_mut(|group| {
             let Some(position) = group["position"].as_i64() else {
                 return false;
@@ -123,7 +134,8 @@ impl Admission {
         groups.sort_by_key(|g| {
             (
                 g["admission_class"].as_u64(),
-                g["position"].as_i64().unwrap() <= previous,
+                g["position"].as_i64().unwrap()
+                    <= previous[g["admission_class"].as_u64().unwrap() as usize],
             )
         });
     }
@@ -154,26 +166,33 @@ impl Gate {
         let age = value["sampled_at"]
             .as_i64()
             .map(|at| Utc::now().timestamp().saturating_sub(at).max(0));
-        let stale =
-            value["pending"].is_null() || age.is_none_or(|secs| secs >= REFRESH.as_secs() as i64);
+        let stale = value["pending"].is_null() || age.is_none_or(|secs| secs >= MISSED_POLLS);
         value["stale"] = json!(stale);
         if stale {
             value["paused"] = json!(true);
-            value["reason"] = json!("waiting_for_count");
+            if value["pending"].is_i64() {
+                value["reason"] = json!("stale");
+            }
         }
         value
     }
 
     pub(super) fn observe(&self, store: &Store, at: DateTime<Utc>) -> Result<Admission> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Unavailable("history admission unavailable"))?;
+        let lock = || {
+            self.state
+                .lock()
+                .map_err(|_| Error::Unavailable("history admission unavailable"))
+        };
+        let mut state = lock()?;
+        let mut warning = None;
         let now = Instant::now();
-        if state
-            .count
-            .is_none_or(|(checked, _)| checked.elapsed() >= REFRESH)
-        {
+        if state.due(now) {
+            // A concurrent poll can still admit current work during the count.
+            // Keep the last settled decision for hysteresis in the middle band.
+            let prior = state.held;
+            state.count = Some((now, None));
+            state.held = true;
+            drop(state);
             // Count once per interval outside the writer, stopping as soon as
             // the pause threshold is proved. Include deferred and leased work,
             // but not owner-only reviews or parked candidates.
@@ -186,19 +205,54 @@ impl Gate {
                     consolidation::ELIGIBLE,consolidation::UNPARKED,consolidation::AWAITING),
                     params![self.high,rusqlite::types::Null,at.timestamp() as f64], |r| r.get::<_,i64>(0))?)
             });
-            state.record(now, count.ok(), self.high, self.low);
+            state = lock()?;
+            state.held = prior;
+            if state.record(now, count.ok(), self.high, self.low) {
+                warning = Some(state.failures);
+            }
         }
-        let (allowed, report) = store.read(|tx| state.scan(tx.sql(), at, self.high))?;
-        *self.report.lock().unwrap() = report;
-        Ok(allowed)
+        let result = store.read(|tx| state.scan(tx.sql(), at, self.high));
+        if let Ok((_, report)) = &result {
+            *self.report.lock().unwrap() = report.clone();
+        }
+        drop(state);
+        if let Some(failures) = warning {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                json!({"event":"history_count_unavailable","consecutive_failures":failures})
+            );
+        }
+        result.map(|(allowed, _)| allowed)
     }
 }
 
 impl State {
-    fn record(&mut self, at: Instant, count: Option<i64>, high: i64, low: i64) {
+    fn due(&self, now: Instant) -> bool {
+        let interval =
+            (REFRESH * (1 << self.failures.saturating_sub(1).min(3))).min(Duration::from_secs(900));
+        self.count
+            .is_none_or(|(checked, _)| now.saturating_duration_since(checked) >= interval)
+    }
+    fn record(&mut self, at: Instant, count: Option<i64>, high: i64, low: i64) -> bool {
         self.held = count.is_none_or(|n| n >= high || (self.held && n > low));
         // Back off on a timeout, too. Current work can keep running.
         self.count = Some((at, count));
+        if count.is_some() {
+            self.failures = 0;
+            self.warned = None;
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            // Leave room for the next 15-minute poll within the hour.
+            if self
+                .warned
+                .is_none_or(|t| at.saturating_duration_since(t) >= Duration::from_secs(1800))
+            {
+                self.warned = Some(at);
+                return true;
+            }
+        }
+        false
     }
 
     fn scan(
@@ -222,17 +276,21 @@ impl State {
         // Fresh chats first, then rotate partially read chats. Never scan a long
         // transcript in one claim. Retain only dates and sequence numbers.
         groups.sort_by_key(|g| {
-            self.chats
-                .get(&g["position"].as_i64().unwrap())
-                .map_or(0, |c| c.turn)
+            let chat = self.chats.get(&g["position"].as_i64().unwrap());
+            // A newly appended turn in a known chat gets the same priority as
+            // a new chat. Do not let ongoing scans of imports hide it.
+            let unchanged = chat.is_some_and(|c| g["latest_seq"] == c.observed);
+            (unchanged, if unchanged { chat.unwrap().turn } else { 0 })
         });
         let mut previous = std::mem::take(&mut self.chats);
-        let mut stmt = db.prepare(&format!(
+        let select = format!(
             "SELECT e.seq,({EXTRACTION_INPUT}),
             unixepoch(e.occurred_at,'subsec'),unixepoch(e.captured_at,'subsec') FROM episodes e
             INDEXED BY episodes_conversation WHERE e.source=? AND e.conversation_id=?
-            AND e.seq>? AND e.seq<=? ORDER BY e.seq LIMIT {PAGE}"
-        ))?;
+            AND e.seq>? AND e.seq<=? ORDER BY e.seq"
+        );
+        let mut stmt = db.prepare(&format!("{select} LIMIT {PAGE}"))?;
+        let mut tail = db.prepare(&format!("{select} DESC LIMIT 16"))?;
         let mut totals = [Totals::default(), Totals::default(), Totals::default()];
         let mut admission = Admission::default();
         let (mut held, mut mixed, mut incomplete) = (0, 0, 0);
@@ -252,37 +310,38 @@ impl State {
             if chat.scanned < latest && budget > 0 && Instant::now() < deadline {
                 self.turn += 1;
                 chat.turn = self.turn;
-                let mut rows = stmt.query(params![
-                    get_str(&group, "source")?,
-                    get_str(&group, "conversation_id")?,
-                    chat.scanned,
-                    latest
-                ])?;
-                let mut read = 0;
-                while let Some(row) = rows.next()? {
-                    read += 1;
+                chat.observed = latest;
+                let source = get_str(&group, "source")?;
+                let conversation = get_str(&group, "conversation_id")?;
+                let mut rows = stmt.query(params![source, conversation, chat.scanned, latest])?;
+                while budget > 0 && Instant::now() < deadline {
+                    let Some(row) = rows.next()? else { break };
+                    budget -= 1;
                     chat.scanned = row.get(0)?;
                     if let Some(stamp) = Stamp::read(row)? {
                         chat.inputs.push_back(stamp);
                     }
                 }
-                drop(rows);
-                if read < PAGE {
-                    chat.scanned = latest;
+                // The newest eligible message may be followed by hooks. Only
+                // look at a bounded suffix. The forward scan covers the gap.
+                if through > chat.scanned && chat.probed != through {
+                    let mut rows =
+                        tail.query(params![source, conversation, chat.scanned, through])?;
+                    while budget > 0 && Instant::now() < deadline {
+                        let Some(row) = rows.next()? else {
+                            chat.probed = through;
+                            break;
+                        };
+                        budget -= 1;
+                        if let Some(stamp) = Stamp::read(row)? {
+                            if stamp.class(now) == 0 {
+                                chat.tail = Some(stamp);
+                                chat.probed = through;
+                                break;
+                            }
+                        }
+                    }
                 }
-                // Notice a new message at the end of a large import immediately.
-                // Never move the extraction cursor to it. The prefix must finish first.
-                if through > chat.scanned && chat.tail.as_ref().is_none_or(|t| t.seq != through) {
-                    let mut tail = stmt.query(params![
-                        get_str(&group, "source")?,
-                        get_str(&group, "conversation_id")?,
-                        through - 1,
-                        through
-                    ])?;
-                    chat.tail = tail.next()?.map(Stamp::read).transpose()?.flatten();
-                    read += 1;
-                }
-                budget = budget.saturating_sub(read);
             }
             let mut seen = [false; 3];
             let mut first = None;
@@ -340,7 +399,8 @@ impl State {
         }
         let count = self.count.and_then(|(_, n)| n);
         let report = json!({"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
-            "paused":self.held,"reason":if count.is_none() {"waiting_for_count"} else if self.held {"backlog"} else {"open"},
+            "paused":self.held,"consecutive_failures":self.failures,
+            "reason":if self.failures>0 {"count_failed"} else if count.is_none() {"waiting_for_count"} else if self.held {"backlog"} else {"open"},
             "pending":count,"count_capped":count==Some(high),"current":totals[0].json(),
             "late":totals[1].json(),"history":totals[2].json(),"held_conversations":held,
             "mixed_exempt_conversations":mixed,"incomplete_conversations":incomplete});
@@ -392,5 +452,37 @@ mod tests {
             state.record(Instant::now(), count, gate.high, gate.low);
             assert_eq!(state.held, held);
         }
+    }
+
+    #[test]
+    fn failed_counts_back_off_warn_again_and_recover() {
+        let mut state = State::default();
+        let start = Instant::now();
+        assert!(state.record(start, None, 10, 5));
+        assert!(!state.due(start + Duration::from_secs(119)));
+        assert!(state.due(start + REFRESH));
+        assert!(!state.record(start + REFRESH, None, 10, 5));
+        assert!(!state.due(start + 2 * REFRESH));
+        assert!(state.due(start + 3 * REFRESH));
+        assert!(state.record(start + Duration::from_secs(1800), None, 10, 5));
+        assert!(state.held);
+        assert!(!state.record(start + Duration::from_secs(2100), Some(5), 10, 5));
+        assert!(!state.held);
+        assert!(state.record(start + Duration::from_secs(2220), None, 10, 5));
+        assert_eq!(state.failures, 1);
+    }
+    #[test]
+    fn ordinary_poll_interval_is_not_a_failure() {
+        let gate = Gate::new(10, 5).unwrap();
+        assert_eq!(gate.status()["reason"], "unobserved");
+        let now = Utc::now().timestamp();
+        *gate.report.lock().unwrap() =
+            json!({"sampled_at":now-900,"pending":1,"paused":false,"reason":"open"});
+        assert_eq!(gate.status()["stale"], false);
+        gate.report.lock().unwrap()["sampled_at"] = json!(now - 1900);
+        assert_eq!(gate.status()["reason"], "stale");
+        *gate.report.lock().unwrap() =
+            json!({"sampled_at":now,"pending":null,"paused":true,"reason":"count_failed"});
+        assert_eq!(gate.status()["reason"], "count_failed");
     }
 }
