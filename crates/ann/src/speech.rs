@@ -1183,6 +1183,16 @@ impl Drop for Sources {
 }
 
 impl Speech {
+    /// A repair must skip uncertain ownership and report counts only.
+    pub fn unique_checked(&mut self, tx: &memento_core::ReadTxn<'_>, id: &str) -> memento_core::Result<()> {
+        let mut sources = Sources::default();
+        let result = self.unique(tx, id, &mut sources);
+        if sources.first_unreadable.take().is_some() {
+            return Err(super::unavailable());
+        }
+        result
+    }
+
     /// Only suppress a later copy if a complete earlier copy was forgotten or
     /// can carry this message on its own, even if its neighbors are duplicates.
     pub fn unique(
