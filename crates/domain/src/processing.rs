@@ -1438,7 +1438,8 @@ fn enqueue_night(
         [&night],
     )?;
     // While candidates wait, repairs of existing memories get one run in `REPAIR_TURN`. With none
-    // waiting they get every run, below.
+    // waiting they get every run, below. A failed repair has had its turn, or repairs that fail
+    // could take one run after another.
     let mut prefer = true;
     for row in rows(
         tx.sql(),
