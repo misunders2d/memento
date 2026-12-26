@@ -1687,8 +1687,10 @@ impl Retrieval {
         };
         // Read while the archive is still being searched.
         let mut passages = Vec::new();
-        in_time(until(4), &mut || {
+        let end = until(4);
+        in_time(end, &mut || {
             for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
+                next_read(end)?;
                 if let Some(historical) = historical(&id)? {
                     passages.extend(records::matched_passage(tx, &id, &request.query, historical)?);
                 }
@@ -1724,12 +1726,14 @@ impl Retrieval {
         hits.retain(|hit| cosines.remove(&hit.target).is_some());
         hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.target.cmp(&b.target)));
         let wanted = if score.is_some() { shortlist(limit) } else { usize::MAX };
-        in_time(until(2), &mut || {
+        let end = until(2);
+        in_time(end, &mut || {
             let mut read = 0;
             for hit in &hits {
                 if read == wanted {
                     break;
                 }
+                next_read(end)?;
                 let episode: Option<String> = db
                     .query_row("SELECT episode_id FROM episode_chunks WHERE id=?", [&hit.target], |r| r.get(0))
                     .optional()?;
@@ -2911,6 +2915,13 @@ const EARLY_NAMES_DEADLINE: Duration = Duration::from_millis(750);
 /// The most time the full request gives the first-name probe, and half of what is left of its
 /// deadline if that is less.
 const FIRST_NAME_BUDGET: Duration = Duration::from_millis(200);
+/// Asked before each row of a loop of small reads. Every one of them is too short for the
+/// progress handler to stop, however long the disk takes for it.
+fn next_read(end: Instant) -> Result<()> {
+    #[cfg(test)]
+    std::thread::sleep(READ_PAUSE.with(std::cell::Cell::get));
+    check(end)
+}
 /// A bounded phase ran into its own limit: the read-deadline mapping, an interrupt of its SQL
 /// by the phase's progress handler, or a lock still held when its wait ended.
 fn soft_bound(error: &Error) -> bool {
@@ -3056,6 +3067,8 @@ thread_local! {
     // Test-only: the previous row loading, which read every hit (`waiting_rows_tests`).
     static READ_EVERY_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HYDRATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Test-only: a disk that takes this long for each raw passage.
+    static READ_PAUSE: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     // Keyword rows whose vector the search index could not give.
     static STORED_VECTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
