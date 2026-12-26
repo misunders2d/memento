@@ -1,0 +1,22 @@
+# Holds the active search index in memory; see docs/agents/service.md.
+# Adjust the folder, then copy to /etc/systemd/system.
+[Unit]
+Description=Keep Memento active search index in RAM
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/memento-lock-index.py /opt/memento/data/instance/search/hot
+Restart=always
+RestartSec=20
+LimitMEMLOCK=infinity
+MemoryMax=2G
+# Memory that runs out ends this helper, not Memento.
+OOMScoreAdjust=500
+# Root, but only to get into closed folders, read and lock.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_IPC_LOCK
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
