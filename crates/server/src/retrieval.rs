@@ -672,17 +672,14 @@ impl Retrieval {
                     // An ordinary question stops searching after half of it if it found something.
                     // Whatever keeps it from finishing costs its rows, never this result.
                     let now = Instant::now();
-                    let mut enough = deadline;
                     let left = deadline.saturating_duration_since(now);
                     let search = if archive {
                         let (n, pool) = Self::archive_ask(request);
                         let part = left.min(messages::archive_part(request));
                         let most = if deep { part * 2 / 3 } else { part * 4 / 5 };
-                        if !deep {
-                            enough = now + part / 2;
-                        }
+                        let enough = now + if deep { most } else { part / 2 };
                         let share = if deep { most } else { messages::ARCHIVE_SHARE };
-                        Some(projection.search_archive(vector, n, pool, now + most, share))
+                        Some(projection.search_archive(vector, n, pool, now + most, enough, share))
                     } else {
                         Self::asks_messages(request, hot.period.is_some()).then(|| {
                             let until = now + messages::GLANCE.min(left / 3);
@@ -695,7 +692,7 @@ impl Retrieval {
                         hot,
                         || {
                             let Some(search) = search else { return Ok(Vec::new()) };
-                            let (hits, searched) = search.finish_by(enough);
+                            let (hits, searched) = search.finish();
                             if let Err(error) = searched {
                                 timings.archive_incomplete(failure_class(&error));
                             }
@@ -1690,9 +1687,10 @@ impl Retrieval {
             }
             read => read,
         };
-        // Read while the archive is still being searched.
+        // Read while the archive is still being searched. These are scored last, so an ordinary
+        // question leaves half of its time to what the search finds.
         let mut passages = Vec::new();
-        let end = until(4);
+        let end = until(if request.effort == "deep" { 4 } else { 2 });
         in_time(end, &mut || {
             for id in raw_keyword_ids(tx, &request.query, (limit * 4).min(100))? {
                 next_read(end)?;

@@ -417,19 +417,14 @@ pub struct ArchiveSearch {
     // Hits of every finished step, and whether it was the full search.
     steps: mpsc::Receiver<Result<(Vec<SearchHit>, bool)>>,
     until: Instant,
+    enough: Instant,
 }
 impl ArchiveSearch {
     /// The best hits found within the time limit, and why the full search is missing if it is.
     pub fn finish(self) -> (Vec<SearchHit>, Result<()>) {
-        let until = self.until;
-        self.finish_by(until)
-    }
-    /// The same, but something found by `enough` ends the wait there. Only a search that has
-    /// found nothing yet gets the rest of its time.
-    pub fn finish_by(self, enough: Instant) -> (Vec<SearchHit>, Result<()>) {
         let mut hits = Vec::new();
         loop {
-            let until = if hits.is_empty() { self.until } else { self.until.min(enough) };
+            let until = if hits.is_empty() { self.until } else { self.enough };
             let left = until.saturating_duration_since(Instant::now());
             match self.steps.recv_timeout(left) {
                 Ok(Ok((found, true))) => return (found, Ok(())),
@@ -1278,8 +1273,9 @@ impl Projection {
     /// and first looks go before every deeper one: several questions at once all get what a
     /// quick look finds before the disk is spent on one of them. A search that had its first
     /// turn longer than `share` ago stops between two steps while another one is under way; one
-    /// that is alone goes on. A step starts only while the time the previous one took is left,
-    /// so an abandoned search is at most one step long. Archive changes wait for that step,
+    /// that is alone goes on. One that has found something ends at `enough`; only one that has found
+    /// nothing yet gets all its time. A step starts only while the time the previous one took is
+    /// left, so an abandoned search is at most one step long. Archive changes wait for that step,
     /// recalls do not.
     pub fn search_archive(
         self: &Arc<Self>,
@@ -1287,9 +1283,10 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        enough: Instant,
         share: Duration,
     ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, share, false)
+        self.archive_thread(vector, limit, pool, until, enough.min(until), share, false)
     }
     /// One quick look at the archive as it stands, for a caller that reads and checks every hit
     /// itself: neither a catch-up nor a second step is waited for.
@@ -1300,7 +1297,7 @@ impl Projection {
         pool: Pool,
         until: Instant,
     ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, Duration::MAX, true)
+        self.archive_thread(vector, limit, pool, until, until, Duration::MAX, true)
     }
     fn archive_thread(
         self: &Arc<Self>,
@@ -1308,6 +1305,7 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        enough: Instant,
         share: Duration,
         glance: bool,
     ) -> ArchiveSearch {
@@ -1317,12 +1315,12 @@ impl Projection {
         let _ = std::thread::Builder::new()
             .name("memento-archive-search".into())
             .spawn(move || {
-                let searched = projection.archive_steps(&vector, limit, pool, until, share, glance, &found);
+                let searched = projection.archive_steps(&vector, limit, pool, until, enough, share, glance, &found);
                 if let Err(error) = searched {
                     let _ = found.send(Err(error));
                 }
             });
-        ArchiveSearch { steps, until }
+        ArchiveSearch { steps, until, enough }
     }
     fn archive_turn(&self, until: Instant, first: bool) -> Result<MutexGuard<'_, ()>> {
         let _waiting = first.then(|| Counted::one(&self.archive_looks));
@@ -1349,6 +1347,7 @@ impl Projection {
         limit: usize,
         pool: Pool,
         until: Instant,
+        enough: Instant,
         share: Duration,
         glance: bool,
         found: &mpsc::Sender<Result<(Vec<SearchHit>, bool)>>,
@@ -1367,7 +1366,8 @@ impl Projection {
             };
             let at = Instant::now();
             let others = self.archive_searches.load(Ordering::Acquire) > 1;
-            if !first && (at + took >= until || others && begun.elapsed() >= share) {
+            let end = if best.is_empty() { until } else { enough };
+            if !first && (at + took >= end || others && begun.elapsed() >= share) {
                 break;
             }
             // Nothing new. Refused when the caller has gone while this search waited its turn.
@@ -2052,7 +2052,7 @@ mod recovery_tests {
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let value = if beside {
                         let query = [0.5; 768];
-                        let search = index.search_archive(&query, 1, Pool::Ordinary, deadline, Duration::from_secs(10));
+                        let search = index.search_archive(&query, 1, Pool::Ordinary, deadline, deadline, Duration::from_secs(10));
                         search.finish().1
                     } else {
                         index.snapshot_until(true, true, deadline, |_, _| {
