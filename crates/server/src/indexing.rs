@@ -281,12 +281,83 @@ pub(crate) fn sources() -> [(String, &'static str); 3] {
         (EPISODE.into(), "episode_chunks"),
     ]
 }
+/// Rename when it changes which memories or candidates get vectors, so that all are checked again.
+const MEMORIES_FILE: &str = "index-memories-v1.json";
+/// New rows between saves of the place.
+const MEMORIES_SAVE: i64 = 500;
+/// Rows checked again after a start: a power cut can lose the last commits but not the file.
+const MEMORIES_AGAIN: i64 = 1_000;
+/// How far nodes and candidates were checked, kept across restarts. Both are served in ascending
+/// order, and a checked row never needs a vector again: it has one, waits in `index_failures`, or
+/// was replaced, decided or forgotten. Checking all of them anyway read gigabytes beside live
+/// recall after every start.
+#[derive(Default)]
+struct Memories {
+    /// Rowids, for nodes and candidates.
+    checked: [i64; 2],
+    saved: [i64; 2],
+}
+impl Memories {
+    fn load(store: &Store) -> Self {
+        let checked = Self::place(store).unwrap_or_default();
+        Self { checked, saved: checked }
+    }
+    /// Compaction renumbers rows but keeps their order, so the place is saved by id.
+    fn place(store: &Store) -> Option<[i64; 2]> {
+        let saved = state_file::read(store, MEMORIES_FILE)?;
+        let (node, version) = (saved["node"].as_str(), saved["version"].as_i64());
+        let candidate = saved["candidate"].as_str();
+        let rows = store.read(|tx| {
+            let row = |sql, id: &[&dyn rusqlite::ToSql]| {
+                tx.sql().query_row(sql, id, |r| r.get::<_, i64>(0)).optional()
+            };
+            Ok([
+                row("SELECT rowid FROM node_versions WHERE id=? AND version=?", params![node, version])?,
+                row("SELECT rowid FROM candidates WHERE id=?", params![candidate])?,
+            ])
+        });
+        Some(rows.ok()?.map(|row| (row.unwrap_or(0) - MEMORIES_AGAIN).max(0)))
+    }
+    fn advance(&mut self, store: &Store, to: [i64; 2]) {
+        for (checked, to) in self.checked.iter_mut().zip(to) {
+            *checked = to.max(*checked);
+        }
+        if (0..2).all(|kind| self.checked[kind] - self.saved[kind] < MEMORIES_SAVE) {
+            return;
+        }
+        self.saved = self.checked;
+        if self.save(store).is_err() {
+            eprintln!("Position in the memory index was not saved; a restart repeats it");
+        }
+    }
+    fn save(&self, store: &Store) -> Result<()> {
+        let [node, candidate] = self.checked;
+        let mut place = json!({});
+        store.read(|tx| {
+            tx.sql()
+                .query_row("SELECT id,version FROM node_versions WHERE rowid=?", [node], |r| {
+                    place["node"] = json!(r.get::<_, String>(0)?);
+                    place["version"] = json!(r.get::<_, i64>(1)?);
+                    Ok(())
+                })
+                .optional()?;
+            tx.sql()
+                .query_row("SELECT id FROM candidates WHERE rowid=?", [candidate], |r| {
+                    place["candidate"] = json!(r.get::<_, String>(0)?);
+                    Ok(())
+                })
+                .optional()?;
+            Ok(())
+        })?;
+        state_file::write(store, MEMORIES_FILE, place)
+    }
+}
 pub struct Indexer {
     store: Arc<Store>,
     projection: Arc<Projection>,
     model: Encoder,
-    /// Ascending cursors for nodes and candidates, which are served before episodes.
-    cursors: Mutex<[i64; 2]>,
+    /// Nodes and candidates are served before episodes.
+    memories: Mutex<Memories>,
     /// Newest-first walk over message episodes: chunking happens when the walk
     /// reaches an episode, so new chunks never land behind it.
     messages: Mutex<Walk>,
@@ -321,11 +392,12 @@ impl Indexer {
     ) -> Arc<Self> {
         let cleanup = Mutex::new(Cleanup::load(&store));
         let messages = Mutex::new(Walk::load(&store));
+        let memories = Mutex::new(Memories::load(&store));
         Arc::new(Self {
             store,
             projection,
             model,
-            cursors: Mutex::new([0; 2]),
+            memories,
             messages,
             cleanup,
             timings: Mutex::new(IndexTimings::new(Instant::now())),
@@ -483,11 +555,12 @@ impl Indexer {
         Ok(scanned > 0)
     }
     fn pending(&self, tally: &Tally) -> Result<Pending> {
-        let mut cursors = self
-            .cursors
+        let mut memories = self
+            .memories
             .lock()
             .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
         let (mut at, mut stage) = (Instant::now(), Stage::SelectRetry);
+        let mut checked = memories.checked;
         let ordered = self.store.read(|tx| {
             for (source, _) in sources() {
                 if let Some(row) = records::one(tx.sql(), &format!("SELECT a.* FROM ({source}) a JOIN index_failures f ON f.target=a.id AND f.version=a.version \
@@ -503,19 +576,21 @@ impl Indexer {
                 let row = records::one(tx.sql(), &format!("SELECT a.* FROM ({source}) a WHERE a.position>? AND NOT EXISTS(SELECT 1 FROM vector_items i \
                     JOIN vector_blobs b ON b.seq=i.seq WHERE i.target=a.id AND i.kind=a.kind AND \
                     i.version=a.version) AND NOT EXISTS(SELECT 1 FROM index_failures f WHERE f.target=a.id AND \
-                    f.version=a.version AND f.resolved=0) ORDER BY a.position LIMIT 1"), [cursors[index]])?;
+                    f.version=a.version AND f.resolved=0) ORDER BY a.position LIMIT 1"), [checked[index]])?;
                 if let Some(row) = row {
                     return Ok(Some(row));
                 }
-                cursors[index] = tx
+                checked[index] = tx
                     .sql()
                     .query_row(&format!("SELECT coalesce(max(rowid),0) FROM {table}"), [], |r| r.get(0))?;
             }
             Ok(None)
         });
         tally.lap(stage, &mut at);
-        drop(cursors);
-        match ordered? {
+        let ordered = ordered?;
+        memories.advance(&self.store, checked);
+        drop(memories);
+        match ordered {
             Some(row) => Ok(Pending::Unit(row)),
             None => self.episode_unit(tally),
         }
@@ -628,11 +703,12 @@ impl Indexer {
             Some("candidate") => Some(1),
             _ => None,
         } {
-            let mut cursor = self
-                .cursors
+            let mut checked = [0; 2];
+            checked[index] = row["position"].as_i64().unwrap_or(0);
+            self.memories
                 .lock()
-                .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?;
-            cursor[index] = cursor[index].max(row["position"].as_i64().unwrap_or(0));
+                .map_err(|_| Error::Unavailable("Index cursor is unavailable"))?
+                .advance(&self.store, checked);
         }
         Ok(true)
     }
@@ -1403,6 +1479,59 @@ mod tests {
         assert_eq!(waiting(&store)["waiting"], 0);
         assert!(waiting(&store)["oldest_seconds"].is_null());
         assert!(!indexer.run_for(Duration::from_secs(60)).unwrap());
+    }
+    #[test]
+    fn a_restart_goes_on_where_memories_were_checked_and_misses_none() {
+        let (_dir, store, first) = timed();
+        let restarted = || {
+            Indexer::with_encoder(
+                store.clone(), first.projection.clone(), Encoder::Fixed(fixed), Arc::default(),
+            )
+        };
+        let candidates = |ids: std::ops::Range<i64>| {
+            store.write(|tx| {
+                for id in ids {
+                    tx.sql().execute(
+                        "INSERT INTO candidates SELECT ?1,run_id,kind,type,'Wxy '||?1,why,src,dst,confidence,\
+                        valid_from,valid_to,scope FROM candidates LIMIT 1", [format!("c{id}")],
+                    )?;
+                }
+                Ok(())
+            }).unwrap();
+        };
+        let vector = |id: &str| -> bool {
+            store.read(|tx| Ok(tx.sql().query_row(
+                "SELECT EXISTS(SELECT 1 FROM vector_items WHERE target=? AND kind='candidate')", [id], |r| r.get(0),
+            )?)).unwrap()
+        };
+        let place = |indexer: &Indexer| indexer.memories.lock().unwrap().checked;
+        drain(&first);
+        // Too little for a save: the next start checks all of it again.
+        assert_eq!(place(&first), [1, 1]);
+        assert_eq!(place(&restarted()), [0, 0]);
+        // Decided ones need no vector and are passed in one step.
+        candidates(2..2_001);
+        store.write(|tx| {
+            tx.sql().execute(
+                "INSERT INTO candidate_decisions SELECT 'd'||id,id,(SELECT id FROM graph_commits LIMIT 1),\
+                'reject',NULL,NULL FROM candidates WHERE id LIKE 'c%'", [],
+            )?;
+            Ok(())
+        }).unwrap();
+        drain(&first);
+        assert_eq!(place(&first), [1, 2_000]);
+        // New ones came while the service was down.
+        candidates(2_001..2_003);
+        let again = restarted();
+        assert_eq!(place(&again), [0, 2_000 - MEMORIES_AGAIN]);
+        drain(&again);
+        assert!(vector("c2001") && vector("c2002") && !vector("c2000"));
+        assert_eq!(place(&again), [1, 2_002]);
+        // Another database's file, or a place that is gone, starts over.
+        state_file::write(&store, MEMORIES_FILE, json!({"node":"gone","version":1,"candidate":"gone"})).unwrap();
+        assert_eq!(place(&restarted()), [0, 0]);
+        std::fs::write(store.data_dir().join(MEMORIES_FILE), "{}").unwrap();
+        assert_eq!(place(&restarted()), [0, 0]);
     }
     fn only_line(lines: &Mutex<Vec<String>>) -> (String, Value) {
         let lines = lines.lock().unwrap();

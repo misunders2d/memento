@@ -40,6 +40,7 @@ pub struct Config {
     pub model: Option<ModelConfig>,
     pub bootstrap_assets: bool,
     pub text_reranker_dir: Option<PathBuf>,
+    pub text_scorer_lanes: usize,
     pub text_scorer_threads: usize,
     pub pdfium: Option<PathBuf>,
     pub allowed_hosts: Vec<String>,
@@ -376,7 +377,7 @@ impl Application {
                                 _ => std::thread::available_parallelism().is_ok_and(|cpus| {
                                     cpus.get()
                                         >= model_config.background_text_threads
-                                            + config.text_scorer_threads
+                                            + config.text_scorer_lanes * config.text_scorer_threads
                                             + 2
                                 }),
                             };
@@ -405,6 +406,7 @@ impl Application {
                         let text_reranker = Arc::new(crate::text_reranker::TextReranker::load(
                             &text_reranker_root,
                             &runtime_library,
+                            config.text_scorer_lanes,
                             config.text_scorer_threads,
                         )?);
                         if background_services.stop.load(Ordering::Acquire) {
