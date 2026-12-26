@@ -513,6 +513,19 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
     {
         return shared(text);
     }
+    // Closed technical blocks above carry injected content in either role.
+    // Unstructured sender and request prefixes only describe user envelopes.
+    if kind == "assistant" {
+        if at.len() >= 100
+            && at
+                .trim_end()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+        {
+            return vec![];
+        }
+        return words(body);
+    }
     if starts(&["[Context]", "[New message", "[Buzz", "[Base]"]) && at.contains("[Buzz event:") {
         // A client can append the event directly to the preceding context.
         // Require the next field in that case to avoid matching a mention.
@@ -565,24 +578,20 @@ fn dialogue(kind: &str, text: &str) -> Vec<Span> {
             };
             lines = rest.trim_start();
         }
-        if lines.starts_with("[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE")
-            && let Some((_, rest)) = lines.rsplit_once("[END UNTRUSTED TELEGRAM FORWARDED MESSAGE]")
-        {
+        if lines.starts_with("[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE") {
+            let Some((_, rest)) = lines.rsplit_once("[END UNTRUSTED TELEGRAM FORWARDED MESSAGE]")
+            else {
+                return vec![];
+            };
             lines = rest.trim_start();
+        }
+        if lines.starts_with("[BEGIN UNTRUSTED FILE ") {
+            return vec![];
         }
         if let Some((message, _)) = lines.split_once("\n[BEGIN UNTRUSTED FILE ") {
             lines = message.trim_end();
         }
         return words(lines);
-    }
-    if kind == "assistant"
-        && at.len() >= 100
-        && at
-            .trim_end()
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
-    {
-        return vec![];
     }
     words(body)
 }
@@ -743,6 +752,9 @@ mod tests {
             "## Question from a colleague\nReady?",
             "### Session update\nDone",
             "**user**: check this",
+            "[Base]\nUse this configuration",
+            "<user_request> is a tag",
+            "[BEGIN UNTRUSTED SLACK CHAT CONTEXT]\nExample",
         ] {
             assert_eq!(said("assistant", input), [input]);
         }
@@ -767,6 +779,13 @@ mod tests {
             assert_eq!(said("user", text), [text]);
         }
         assert!(said("user", "[Base]\nconfiguration").is_empty());
+        for text in [
+            "[Heimdall]\n[BEGIN UNTRUSTED FILE data]\nfile body\n[END UNTRUSTED FILE]",
+            "[BEGIN UNTRUSTED FILE data]\nfile body",
+            "[Heimdall]\n[BEGIN UNTRUSTED TELEGRAM FORWARDED MESSAGE data]\nquoted",
+        ] {
+            assert!(said("user", text).is_empty());
+        }
         for tag in ["task-notification", "local-command-stdout", "bash-stdout"] {
             let text = format!("<{tag}>output</{tag}>\nMore?");
             assert_eq!(said("user", &text), ["More?"]);
