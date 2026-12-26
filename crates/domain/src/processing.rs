@@ -897,7 +897,7 @@ impl Processing {
             .inspect_err(|_| withhold(&held))?;
         if let Some(progress) = &self.consolidator.progress {
             progress.claimed(&work, backlog["claimable"]["consolidate"].as_i64().unwrap_or(0) > 0,
-                (!command.consolidate_now).then_some((zone, window.0, window.1)));
+                (!command.consolidate_now && command.consolidation_start.is_some()).then_some((zone, window.0, window.1)));
         }
         crate::work_timing::lap("claim_backlog", &mut lap);
         Ok(json!({"lease_seconds":self.queue.lease_seconds,"work":work,"backlog":backlog}))

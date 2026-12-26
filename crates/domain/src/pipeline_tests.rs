@@ -232,6 +232,11 @@ fn direct_claim_reports_its_window_even_without_work() {
     })).unwrap();
     f.processing.claim(claim).unwrap();
     assert!(!progress.window_open());
+    // An unconfigured claim must not replace the observed schedule with a default.
+    f.processing.claim(serde_json::from_value(json!({
+        "agent":"fixture", "timezone":"UTC", "kinds":["extract"]
+    })).unwrap()).unwrap();
+    assert!(!progress.window_open());
 }
 
 #[test]
