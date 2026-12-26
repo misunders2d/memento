@@ -220,6 +220,21 @@ fn action(candidate: &Value, op: &str) -> Value {
 }
 
 #[test]
+fn direct_claim_reports_its_window_even_without_work() {
+    let mut f = Fixture::new();
+    let progress = Arc::new(batch_progress::Progress::default());
+    f.processing.consolidator.progress = Some(progress.clone());
+    let hour = chrono::Timelike::hour(&chrono::Utc::now());
+    let claim = serde_json::from_value(json!({
+        "agent":"fixture", "timezone":"UTC", "kinds":["extract"],
+        "consolidation_start":format!("{:02}:00",(hour+2)%24),
+        "consolidation_end":format!("{:02}:00",(hour+4)%24)
+    })).unwrap();
+    f.processing.claim(claim).unwrap();
+    assert!(!progress.window_open());
+}
+
+#[test]
 fn batch_progress_suppresses_a_pool_with_only_future_retries() {
     let mut f = Fixture::new();
     let progress = Arc::new(batch_progress::Progress::default());

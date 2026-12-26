@@ -1,6 +1,6 @@
 //! In-memory observations only. A poll or lease is never proof of progress.
 use crate::{jobs::Job, processing::night_window};
-use chrono::{DateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::{io::Write, sync::Mutex, time::Instant};
@@ -19,36 +19,49 @@ struct State {
 }
 
 impl State {
+    fn open(&self, at: DateTime<Utc>) -> bool {
+        let Some((zone, start, end)) = self.window else {
+            return true;
+        };
+        let local = at.with_timezone(&zone);
+        let minute = local.hour() * 60 + local.minute();
+        (minute + 1440 - start) % 1440 < (end + 1440 - start) % 1440
+    }
+
     fn waiting(&self, now: Instant, at: DateTime<Utc>) -> Option<u64> {
-        if self
-            .retry
-            .is_some_and(|retry| retry > at.timestamp_micros() as f64 / 1e6)
+        if !self.open(at)
+            || self
+                .retry
+                .is_some_and(|retry| retry > at.timestamp_micros() as f64 / 1e6)
         {
             return None;
         }
-        let elapsed = self
-            .since
-            .map_or(0, |start| now.saturating_duration_since(start).as_secs());
+        let elapsed = now.saturating_duration_since(self.since?).as_secs();
         let Some((zone, start, end)) = self.window else {
             return Some(elapsed / 3600);
         };
-        // Never charge the preceding closed hours when a window reopens,
-        // even if no poll arrived while it was closed.
-        let local = at.with_timezone(&zone);
-        let minute = local.hour() * 60 + local.minute();
-        let since_open = (minute + 1440 - start) % 1440;
-        if since_open >= (end + 1440 - start) % 1440 {
-            return None;
+        // Window endpoints have minute precision. Count real elapsed time,
+        // including both repeated wall-clock minutes on a fall-back day.
+        let mut cursor = at - chrono::Duration::seconds(elapsed as i64);
+        let mut seconds = 0;
+        let day = chrono::Duration::days(1);
+        while cursor < at {
+            if at - cursor >= day
+                && cursor.with_timezone(&zone).offset()
+                    == (cursor + day).with_timezone(&zone).offset()
+            {
+                seconds += i64::from((end + 1440 - start) % 1440) * 60;
+                cursor += day;
+            } else {
+                let next =
+                    at.min(cursor + chrono::Duration::seconds(60 - i64::from(cursor.second())));
+                if self.open(cursor) {
+                    seconds += (next - cursor).num_seconds();
+                }
+                cursor = next;
+            }
         }
-        let date = local.date_naive() - chrono::Duration::days(i64::from(minute < start));
-        let opening = date.and_hms_opt(start / 60, start % 60, 0)?;
-        let open_secs = zone
-            .from_local_datetime(&opening)
-            .earliest()
-            .map_or(u64::from(since_open) * 60, |start| {
-                (at - start.to_utc()).num_seconds().max(0) as u64
-            });
-        Some(elapsed.min(open_secs) / 3600)
+        Some(seconds as u64 / 3600)
     }
 
     fn observe(&mut self, ready: u64, retry: Option<f64>, now: Instant) {
@@ -110,15 +123,19 @@ impl Progress {
         }
     }
 
-    pub(crate) fn claimed(&self, work: &[Value], available: bool) {
+    pub(crate) fn claimed(&self, work: &[Value], available: bool, window: Option<(Tz, u32, u32)>) {
         let lease = work
             .iter()
             .find(|w| w["kind"] == "consolidate")
             .and_then(|w| w["owner"].as_str());
-        if !available && lease.is_none() {
-            return;
-        }
         if let Ok(mut state) = self.0.lock() {
+            // Legacy runners claim directly without a pool request.
+            if window.is_some() {
+                state.window = window;
+            }
+            if !available && lease.is_none() {
+                return;
+            }
             let now = Instant::now();
             state.since.get_or_insert(now);
             state.retry = None;
@@ -149,7 +166,11 @@ impl Progress {
         }
     }
 
-    // None suppresses notices for a closed window or a delayed retry.
+    pub fn window_open(&self) -> bool {
+        self.0.lock().is_ok_and(|state| state.open(Utc::now()))
+    }
+
+    // No due work, closed window and pending job backoff all suppress the batch notice.
     pub fn waiting_hours(&self, now: Instant) -> Option<u64> {
         self.0.lock().ok()?.waiting(now, Utc::now())
     }
@@ -167,7 +188,11 @@ mod tests {
         let progress = Progress::default();
         progress.0.lock().unwrap().observe(5, None, start);
         progress.poll(5, None);
-        progress.claimed(&[json!({"kind":"consolidate","owner":"lease"})], false);
+        progress.claimed(
+            &[json!({"kind":"consolidate","owner":"lease"})],
+            false,
+            None,
+        );
         assert_eq!(
             progress.waiting_hours(start + hour - Duration::from_secs(1)),
             Some(0)
@@ -207,13 +232,43 @@ mod tests {
         assert_eq!(state.waiting(later, at("2026-01-01T16:59:59Z")), Some(2));
         assert_eq!(state.waiting(later, at("2026-01-01T17:00:00Z")), None);
         state.window = None;
-        state.observe(0, Some(day.timestamp() as f64), Instant::now());
+        // A queued job remains unfinished across its short retry delay.
+        state.observe(
+            0,
+            Some(day.timestamp() as f64),
+            later - Duration::from_secs(30),
+        );
         assert_eq!(
             state.waiting(later, day - chrono::Duration::seconds(1)),
             None
         );
         assert_eq!(state.waiting(later, day), Some(4));
-        state.observe(0, None, Instant::now());
-        assert!(state.since.is_none());
+        // A deferred candidate without a queued job starts no clock.
+        state.observe(0, None, later);
+        assert_eq!(
+            state.waiting(later + Duration::from_secs(8 * 3600), day),
+            None
+        );
+        let due = later + Duration::from_secs(8 * 3600);
+        state.observe(1, None, due);
+        assert_eq!(state.waiting(due, day), Some(0));
+    }
+
+    #[test]
+    fn open_time_accumulates_across_midnight_and_clock_changes() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.observe(1, None, now);
+        let waited = |state: &State, hours: u64, at: &str| {
+            state.waiting(now + Duration::from_secs(hours * 3600), at.parse().unwrap())
+        };
+        state.window = Some((chrono_tz::UTC, 0, 1439));
+        // Three closed minutes in 62 elapsed hours.
+        assert_eq!(waited(&state, 62, "2026-01-04T02:00:00Z"), Some(61));
+        state.window = Some((chrono_tz::UTC, 22 * 60, 6 * 60));
+        assert_eq!(waited(&state, 27, "2026-01-04T04:00:00Z"), Some(11));
+        state.window = Some((chrono_tz::America::New_York, 0, 4 * 60));
+        assert_eq!(waited(&state, 6, "2026-03-08T07:30:00Z"), Some(2));
+        assert_eq!(waited(&state, 6, "2026-11-01T08:30:00Z"), Some(4));
     }
 }

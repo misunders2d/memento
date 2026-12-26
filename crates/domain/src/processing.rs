@@ -346,25 +346,17 @@ impl Processing {
             } else {
                 Value::Null
             };
-            let eligible = format!("{ACTIVE_CANDIDATE} AND {} AND {}",
-                consolidation::ELIGIBLE, consolidation::UNPARKED);
-            let awaiting = consolidation::AWAITING;
-            let counts = if self.consolidator.progress.is_some() {
-                // Observe the first deferred retry in the same pass as the ready count.
-                format!("SELECT count(*) FILTER (WHERE NOT coalesce({awaiting},0)),
-                    min(d.next_review_at) FILTER (WHERE d.next_review_at>?3)
-                    FROM candidates c LEFT JOIN candidate_decisions d ON d.rowid=(
-                        SELECT max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id)
-                    WHERE {eligible}")
-            } else {
-                format!("SELECT count(*), NULL FROM candidates c WHERE {eligible} AND NOT EXISTS
-                    (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT
-                    max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id) AND {awaiting})")
-            };
-            let (ready, deferred) = db.query_row(
-                &counts,
+            let ready = db.query_row(
+                &format!(
+                    "SELECT count(*) FROM candidates c WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS \
+                        (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT \
+                        max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id) AND {})",
+                    consolidation::ELIGIBLE,
+                    consolidation::UNPARKED,
+                    consolidation::AWAITING
+                ),
                 params![rusqlite::types::Null, rusqlite::types::Null, timestamp()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?)),
+                |row| row.get::<_, i64>(0),
             )?;
             let jobs = rows(db, "SELECT kind,state,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 state IN ('pending','leased') GROUP BY kind,state", [])?;
@@ -407,7 +399,7 @@ impl Processing {
                 let next = if pending.is_none() && ready == 0 {
                     let repair = db.query_row("SELECT min(available_at) FROM repair_groups WHERE state='pending'",
                         [], |row| row.get::<_, Option<f64>>(0))?;
-                    repair.into_iter().chain(deferred).reduce(f64::min)
+                    repair.filter(|at| *at <= timestamp())
                 } else {
                     pending
                 };
@@ -904,7 +896,8 @@ impl Processing {
             })))
             .inspect_err(|_| withhold(&held))?;
         if let Some(progress) = &self.consolidator.progress {
-            progress.claimed(&work, backlog["claimable"]["consolidate"].as_i64().unwrap_or(0) > 0);
+            progress.claimed(&work, backlog["claimable"]["consolidate"].as_i64().unwrap_or(0) > 0,
+                (!command.consolidate_now).then_some((zone, window.0, window.1)));
         }
         crate::work_timing::lap("claim_backlog", &mut lap);
         Ok(json!({"lease_seconds":self.queue.lease_seconds,"work":work,"backlog":backlog}))
