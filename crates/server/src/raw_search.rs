@@ -60,15 +60,33 @@ fn phrase_query(forms: &[String]) -> String {
     terms.join(" OR ")
 }
 
-fn excerpt(text: &str, forms: &[String]) -> Option<String> {
+// A JSON escape uses an odd run of backslashes before n or t. Serialized
+// arguments double each inner backslash. Plain output has no JSON escapes.
+fn excerpt(text: &str, forms: &[String], json: bool, nested: Option<&RawValue>) -> Option<String> {
+    let escaped = |before: &str| {
+        if !json || !before.ends_with('\\') {
+            return false;
+        }
+        let count = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        let inner = nested.is_some_and(|s| {
+            s.get().starts_with('"')
+                && s.get()
+                    .as_bytes()
+                    .as_ptr_range()
+                    .contains(&before.as_bytes().as_ptr_range().end)
+        });
+        count % 2 == 1 || (inner && count % 4 == 2)
+    };
     let pos = forms.iter().find_map(|needle| {
         text.match_indices(needle).find_map(|(at, _)| {
             let prefix = &text[..at];
             let suffix = &text[at + needle.len()..];
+            if needle.starts_with(['n', 't']) && escaped(prefix) {
+                return None;
+            }
             let start = !needle.starts_with(char::is_alphanumeric)
                 || !prefix.ends_with(char::is_alphanumeric)
-                || prefix.ends_with("\\n")
-                || prefix.ends_with("\\t");
+                || prefix.strip_suffix(['n', 't']).is_some_and(escaped);
             let end = !needle.ends_with(char::is_alphanumeric)
                 || !suffix.starts_with(char::is_alphanumeric);
             (start && end).then_some(at)
@@ -85,15 +103,21 @@ fn command(text: &str, forms: &[String]) -> Option<String> {
         tag: String,
         #[serde(borrow)]
         tool_calls: Option<&'a RawValue>,
+        #[serde(borrow)]
+        arguments: Option<&'a RawValue>,
+        #[serde(borrow)]
+        input: Option<&'a RawValue>,
     }
     let check = |raw: &RawValue| {
         let block: Block<'_> = serde_json::from_str(raw.get()).ok()?;
         if let Some(calls) = block.tool_calls {
-            return excerpt(calls.get(), forms);
+            return excerpt(calls.get(), forms, true, None);
         }
         match block.tag.as_str() {
-            "tool_use" | "toolCall" | "tool_call" | "function_call" | "custom_tool_call"
-            | "server_tool_use" => excerpt(raw.get(), forms),
+            "custom_tool_call" => excerpt(raw.get(), forms, true, block.input),
+            "tool_use" | "toolCall" | "tool_call" | "function_call" | "server_tool_use" => {
+                excerpt(raw.get(), forms, true, block.arguments)
+            }
             _ => None,
         }
     };
@@ -161,7 +185,9 @@ pub(super) fn search(
                 let hit = if tools.is_some() && kind == "assistant" {
                     command(&text, forms)
                 } else {
-                    excerpt(&text, forms)
+                    let json = text.contains('\\') && text.trim_start().starts_with(['{', '[', '"'])
+                        && serde_json::from_str::<&RawValue>(&text).is_ok();
+                    excerpt(&text, forms, json, None)
                 };
                 let Some(hit) = hit else { continue };
                 (hit, "exact")
@@ -196,6 +222,46 @@ fn finish(scan: Result<()>, result: Vec<Value>, timings: &RecallTimings) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_whitespace_is_a_separator_not_part_of_the_next_word() {
+        for separator in ['\n', '\t'] {
+            let input = json!({"command":format!("echo run{separator}make test")});
+            let wrong = if separator == '\n' {
+                "nmake test"
+            } else {
+                "tmake test"
+            };
+            for call in [
+                json!({"type":"tool_use","input":input}),
+                json!({"type":"function_call","arguments":input.to_string()}),
+            ] {
+                let raw = call.to_string();
+                assert!(command(&raw, &spellings(wrong)).is_none());
+                assert_eq!(command(&raw, &spellings("make test")), Some(raw));
+            }
+        }
+        let program = json!({"type":"custom_tool_call","input":r#"run("cd a\nmake test")"#});
+        assert!(command(&program.to_string(), &spellings("make test")).is_some());
+        assert!(command(&program.to_string(), &spellings("nmake test")).is_none());
+    }
+
+    #[test]
+    fn literal_backslashes_do_not_turn_path_components_into_whitespace() {
+        assert!(excerpt(r"C:\new", &spellings("new"), false, None).is_some());
+        assert!(excerpt(r"C:\new", &spellings("ew"), false, None).is_none());
+        let input = json!({"command":r"C:\new C:\tools"});
+        for call in [
+            json!({"type":"tool_use","input":input}),
+            json!({"type":"function_call","arguments":input.to_string()}),
+        ] {
+            let raw = call.to_string();
+            for (whole, tail) in [("new", "ew"), ("tools", "ools")] {
+                assert!(command(&raw, &spellings(whole)).is_some());
+                assert!(command(&raw, &spellings(tail)).is_none());
+            }
+        }
+    }
 
     #[test]
     fn newest_first_streams_and_deadline_is_an_error() {
