@@ -4,6 +4,8 @@ Detail for [AGENTS.md](../../AGENTS.md). Caveman-compressed; every rule here is 
 
 For disk-bound archive search, `MEMENTO_COLD_SEARCH_THREADS` (1–16) overrides the cold segment pool on both create and reopen. The library persists this setting. Set the previous count explicitly to undo a change. Hot search, HNSW depth and memory placement are independent.
 
+Name tables in memory: a recall reads name, alias, candidate and word-index tables (about 530 MB of a 78 GB database) in thousands of places. Anything that reads much of the database once (backup, import, whole-history check) pushes them out of the system's file cache; recalls stay slow for up to an hour. `packaging/keep_names_in_memory.py` reads them once a minute (about 0.4 s of one core, read transactions of at most half a second, read-only, no contents printed). It runs beside the service, never in it: copy it to `/usr/local/sbin/memento-keep-names.py`, `packaging/memento-keep-names.service` to `/etc/systemd/system`, adjust data directory + user in the unit, `systemctl enable --now memento-keep-names`. No Memento restart; `systemctl disable --now memento-keep-names` undoes it. It prints one line at its start and for every round that took over 10 s (it read from disk) or did not finish. Read the whole history on a copy, never on a live server.
+
 ## Service (local Linux storage only)
 
 Writes taking at least 250 ms emit `write_timing` after the writer is released. `wait_us` measures the local mutex wait, `apply_us` includes SQLite admission and the transaction body, and `commit_us` is null when commit was never attempted. File and line identify the source call site. These events contain no SQL or request data.
