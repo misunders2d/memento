@@ -61,11 +61,15 @@ fn phrase_query(forms: &[String]) -> String {
 }
 
 // A JSON escape uses an odd run of backslashes before n or t. Serialized
-// arguments double each inner backslash. Plain output has no JSON escapes.
-fn excerpt(text: &str, forms: &[String], json: bool, nested: Option<&RawValue>) -> Option<String> {
+// arguments double each inner backslash. Outside recognized calls the same
+// output can mix plain text and escaped fragments, so accept either reading.
+fn excerpt(text: &str, forms: &[String], call: bool, nested: Option<&RawValue>) -> Option<String> {
     let escaped = |before: &str| {
-        if !json || !before.ends_with('\\') {
+        if !before.ends_with('\\') {
             return false;
+        }
+        if !call {
+            return true;
         }
         let count = before.bytes().rev().take_while(|&b| b == b'\\').count();
         let inner = nested.is_some_and(|s| {
@@ -81,7 +85,7 @@ fn excerpt(text: &str, forms: &[String], json: bool, nested: Option<&RawValue>) 
         text.match_indices(needle).find_map(|(at, _)| {
             let prefix = &text[..at];
             let suffix = &text[at + needle.len()..];
-            if needle.starts_with(['n', 't']) && escaped(prefix) {
+            if call && needle.starts_with(['n', 't']) && escaped(prefix) {
                 return None;
             }
             let start = !needle.starts_with(char::is_alphanumeric)
@@ -185,9 +189,7 @@ pub(super) fn search(
                 let hit = if tools.is_some() && kind == "assistant" {
                     command(&text, forms)
                 } else {
-                    let json = text.contains('\\') && text.trim_start().starts_with(['{', '[', '"'])
-                        && serde_json::from_str::<&RawValue>(&text).is_ok();
-                    excerpt(&text, forms, json, None)
+                    excerpt(&text, forms, false, None)
                 };
                 let Some(hit) = hit else { continue };
                 (hit, "exact")
@@ -247,9 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn literal_backslashes_do_not_turn_path_components_into_whitespace() {
-        assert!(excerpt(r"C:\new", &spellings("new"), false, None).is_some());
-        assert!(excerpt(r"C:\new", &spellings("ew"), false, None).is_none());
+    fn mixed_output_accepts_either_reading_of_escapes() {
+        let text = "Finished\nOutput:\n{\"output\":\"ok\\nmake test\"}\nC:\\new";
+        for phrase in ["make test", "nmake test", "new", "ew"] {
+            assert!(excerpt(text, &spellings(phrase), false, None).is_some());
+        }
+    }
+
+    #[test]
+    fn literal_backslashes_do_not_turn_command_paths_into_whitespace() {
         let input = json!({"command":r"C:\new C:\tools"});
         for call in [
             json!({"type":"tool_use","input":input}),
