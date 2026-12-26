@@ -17,6 +17,9 @@ MemoryMax=1300M
 # Memory that runs out ends this helper, not Memento.
 OOMScoreAdjust=500
 UMask=0077
+# The folders above the data belong to root and are closed to others.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes
