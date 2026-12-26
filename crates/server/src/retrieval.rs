@@ -669,13 +669,18 @@ impl Retrieval {
                 |tx, hot| {
                     // The archive is searched beside the work on Hot rows. The rest of its part
                     // is for reading and scoring what it found, for a deep question more of it.
+                    // An ordinary question stops searching after half of it if it found something.
                     // Whatever keeps it from finishing costs its rows, never this result.
                     let now = Instant::now();
+                    let mut enough = deadline;
                     let left = deadline.saturating_duration_since(now);
                     let search = if archive {
                         let (n, pool) = Self::archive_ask(request);
                         let part = left.min(messages::archive_part(request));
                         let most = if deep { part * 2 / 3 } else { part * 4 / 5 };
+                        if !deep {
+                            enough = now + part / 2;
+                        }
                         let share = if deep { most } else { messages::ARCHIVE_SHARE };
                         Some(projection.search_archive(vector, n, pool, now + most, share))
                     } else {
@@ -690,7 +695,7 @@ impl Retrieval {
                         hot,
                         || {
                             let Some(search) = search else { return Ok(Vec::new()) };
-                            let (hits, searched) = search.finish();
+                            let (hits, searched) = search.finish_by(enough);
                             if let Err(error) = searched {
                                 timings.archive_incomplete(failure_class(&error));
                             }

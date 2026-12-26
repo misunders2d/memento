@@ -237,3 +237,24 @@ fn a_search_whose_caller_left_while_it_waited_looks_no_more() {
     assert!(search.join().unwrap().is_ok());
     drop(closed);
 }
+
+#[test]
+fn a_search_that_found_something_ends_early_and_one_that_did_not_goes_on() {
+    let hit = || SearchHit { seq: 1, target: "chunk-1".into(), kind: "episode".into(), version: 0, cosine: 0.9, memory_type: None };
+    let ask = |found: Vec<Vec<SearchHit>>| {
+        let (steps, receiver) = mpsc::channel();
+        for hits in found {
+            steps.send(Ok((hits, false))).unwrap();
+        }
+        let begun = Instant::now();
+        let search = ArchiveSearch { steps: receiver, until: begun + Duration::from_millis(600) };
+        let (hits, searched) = search.finish_by(begun + Duration::from_millis(100));
+        assert!(matches!(searched, Err(Error::Unavailable(DEADLINE))));
+        drop(steps);
+        (hits.len(), begun.elapsed())
+    };
+    let (hits, took) = ask(vec![vec![], vec![hit()], vec![hit(), hit()]]);
+    assert!(hits == 2 && took < Duration::from_millis(500), "{hits} {took:?}");
+    let (hits, took) = ask(vec![vec![]]);
+    assert!(hits == 0 && took >= Duration::from_millis(600), "{hits} {took:?}");
+}

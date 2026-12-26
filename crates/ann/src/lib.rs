@@ -418,9 +418,16 @@ pub struct ArchiveSearch {
 impl ArchiveSearch {
     /// The best hits found within the time limit, and why the full search is missing if it is.
     pub fn finish(self) -> (Vec<SearchHit>, Result<()>) {
+        let until = self.until;
+        self.finish_by(until)
+    }
+    /// The same, but something found by `enough` ends the wait there. Only a search that has
+    /// found nothing yet gets the rest of its time.
+    pub fn finish_by(self, enough: Instant) -> (Vec<SearchHit>, Result<()>) {
         let mut hits = Vec::new();
         loop {
-            let left = self.until.saturating_duration_since(Instant::now());
+            let until = if hits.is_empty() { self.until } else { self.until.min(enough) };
+            let left = until.saturating_duration_since(Instant::now());
             match self.steps.recv_timeout(left) {
                 Ok(Ok((found, true))) => return (found, Ok(())),
                 Ok(Ok((found, false))) => hits = found,

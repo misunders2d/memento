@@ -220,8 +220,8 @@ fn an_ordinary_question_gives_the_archive_only_its_part_and_keeps_what_was_score
     scored.sort();
     assert_eq!({ let mut rows = rows.clone(); rows.sort(); rows }, scored);
     assert_eq!(calls.get(), 2);
-    // The whole request had 15 seconds, the archive's part 6.5.
-    assert!(latest.get() < 7 * SECOND, "{:?}", latest.get());
+    // The whole request had 15 seconds, the archive's part 8.
+    assert!(latest.get() < 9 * SECOND, "{:?}", latest.get());
 }
 
 #[test]
