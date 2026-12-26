@@ -50,6 +50,14 @@ fn class_order_and_rotation_survive_large_imports() {
     input(&f, "current", "C", 4, 1);
     input(&f, "late", "D", 90, 80);
     for expected in ["C", "D", "A", "E", "B", "A"] {
+        if expected == "B" {
+            // A raw citation between turns must not reset history rotation.
+            f.graph.store.write(|tx| {
+                tx.sql().execute(r#"INSERT INTO jobs(id,job_key,kind,payload,state,available_at,attempts)
+                    VALUES('citation','extract/demand/citation','extract','{"mode":"demand"}','done',0,1)"#,[])?;
+                Ok(())
+            }).unwrap();
+        }
         if expected == "E" {
             input(&f, "interrupt", "E", 3, 1);
         }
@@ -92,7 +100,7 @@ fn high_backlog_holds_late_and_imports_but_mixed_chats_stay_in_order() {
     let report = f.processing.history_admission().unwrap();
     assert_eq!(report["mixed_exempt_conversations"], 1);
     assert_eq!(report["late"]["waiting_over_24h"], true);
-    assert_eq!(report["history"]["messages"], 2);
+    assert_eq!(report["history"]["conversations"], 1);
     assert_eq!(report["pending"], 2);
     finish(&f, &work);
     assert!(claim(&f).is_null());
@@ -113,9 +121,9 @@ fn high_backlog_holds_late_and_imports_but_mixed_chats_stay_in_order() {
 }
 
 #[test]
-fn queued_work_survives_a_pause_and_review_and_parked_rows_do_not_count() {
+fn queued_work_survives_a_pause_and_only_ready_candidates_count() {
     let mut f = Fixture::new();
-    admit(&f, "facts", "fact", 5);
+    admit(&f, "facts", "fact", 6);
     f.graph.store.write(|tx| {
         tx.sql().execute_batch(
             "INSERT INTO candidate_decisions SELECT 'defer',id,'fixture','defer',NULL,1e12 FROM candidates WHERE rowid=1;
@@ -149,7 +157,7 @@ fn queued_work_survives_a_pause_and_review_and_parked_rows_do_not_count() {
     assert!(claim(&f).is_null());
     // A fresh observation beneath the low limit must resume the held chat.
     f.graph.store.write(|tx| {
-        tx.sql().execute_batch("INSERT INTO candidate_decisions SELECT 'close',id,'fixture','reject',NULL,NULL FROM candidates WHERE rowid=1;")?;
+        tx.sql().execute_batch("INSERT INTO candidate_decisions SELECT 'close',id,'fixture','reject',NULL,NULL FROM candidates WHERE rowid=5;")?;
         Ok(())
     }).unwrap();
     f.processing = Processing::new(f.graph.clone())
@@ -174,9 +182,9 @@ fn a_long_old_prefix_does_not_hide_the_latest_current_message() {
     let work = claim(&f);
     assert_eq!(work["input"]["windows"][0]["text"], "prefix");
     let status = f.processing.history_admission().unwrap();
-    assert_eq!(status["incomplete_conversations"], 1);
+    assert_eq!(status["unknown_conversations"], 0);
     assert_eq!(status["mixed_exempt_conversations"], 1);
-    assert_eq!(status["current"]["messages"], 1);
+    assert_eq!(status["current"]["conversations"], 1);
     assert_eq!(status["paused"], true);
     finish(&f, &work);
     let mut count = work["input"]["windows"].as_array().unwrap().len();
@@ -214,34 +222,53 @@ fn only_the_required_prefix_passes_while_paused() {
 }
 
 #[test]
-fn newly_appended_message_precedes_unfinished_import_scans() {
+fn restart_admits_the_earliest_current_chat_on_the_first_paused_observation() {
     let mut f = Fixture::new();
     admit(&f, "facts", "fact", 2);
     f.processing = f.processing.with_history_limits(2, 1).unwrap();
-    input(&f, "waiting", "before", 200, 1);
+    input(&f, "waiting", "current", 4, 4);
     f.graph.store.write(|tx|{
         tx.sql().execute_batch(
-            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<5999)
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<57998)
              INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
-             SELECT 'bulk-'||i,'source','bulk-'||i,'import-'||(i/600),'user','old',
-             '2001-01-01T00:00:00Z','{}','2001-02-01T00:00:00Z' FROM n;
+             SELECT 'bulk-'||i,'source','bulk-'||i,'import-'||(i%219),'user','old',
+             '2001-01-01T00:00:00Z','{}',strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 hour') FROM n;
              INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
              SELECT source,conversation_id,max(seq),max(captured_at),max(seq) FROM episodes
              WHERE conversation_id LIKE 'import-%' GROUP BY source,conversation_id;"
         )?;
         Ok(())
     }).unwrap();
-    for _ in 0..2 {
-        assert!(claim(&f).is_null());
-    }
-    assert_eq!(
-        f.processing.history_admission().unwrap()["incomplete_conversations"],
-        10
-    );
-    input(&f, "waiting", "new", 1, 1);
     let work = claim(&f);
-    let windows = &work["input"]["windows"];
-    assert_eq!(windows[0]["text"], "before");
-    assert_eq!(windows[1]["text"], "new");
+    assert_eq!(work["input"]["windows"][0]["text"], "current");
+    let report = f.processing.history_admission().unwrap();
+    assert_eq!(report["paused"], true);
+    assert_eq!(report["current"]["conversations"], 1);
+    assert_eq!(report["held_conversations"], 219);
     finish(&f, &work);
+}
+
+#[test]
+fn a_pending_retry_moves_ahead_of_other_imports_when_its_chat_becomes_current() {
+    let mut f = Fixture::new();
+    f.processing = f.processing.with_history_limits(9, 4).unwrap();
+    input(&f, "active", "prefix", 200, 1);
+    f.processing
+        .claim(
+            serde_json::from_value(json!({"agent":"fixture","timezone":"UTC",
+        "kinds":["consolidate"]}))
+            .unwrap(),
+        )
+        .unwrap();
+    f.graph.store.write(|tx| {
+        assert_eq!(tx.sql().execute("UPDATE jobs SET attempts=1 WHERE kind='extract' AND state='pending' AND json_extract(payload,'$.admission_class')=2",[])?,1);
+        Ok(())
+    }).unwrap();
+    input(&f, "other", "import", 100, 1);
+    input(&f, "active", "current", 1, 1);
+    for text in ["prefix", "current", "import"] {
+        let work = claim(&f);
+        assert_eq!(work["input"]["windows"][0]["text"], text);
+        finish(&f, &work);
+    }
 }

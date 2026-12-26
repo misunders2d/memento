@@ -163,14 +163,18 @@ impl Queue {
     /// words said last, not to the job added first. A job that was already tried waits for the
     /// other turns, in which the longest waiting job is next, so nothing is left behind.
     pub fn claim(&self, kinds: &[String], exclude: &[String]) -> Result<Option<Job>> {
-        self.claim_ordered(kinds, exclude, false)
+        self.claim_ordered(kinds, exclude, None)
     }
-    pub(crate) fn claim_ordered(&self, kinds: &[String], exclude: &[String], prioritize: bool) -> Result<Option<Job>> {
+    pub(crate) fn claim_ordered(&self, kinds: &[String], exclude: &[String], older: Option<&[i64]>) -> Result<Option<Job>> {
         if kinds.is_empty() {
             return Ok(None);
         }
-        let priority = if prioritize && kinds == ["extract"] {
-            "coalesce(json_extract(payload,'$.admission_class'),0),"
+        // The position in the job's own class identifies its conversation.
+        // A queued prefix gets current priority as soon as that chat does.
+        let older = older.filter(|_| kinds == ["extract"]);
+        let priority = if older.is_some() {
+            "CASE WHEN json_extract(payload,'$.admission_positions[' || json_extract(payload,'$.admission_class') || ']') \
+                IN (SELECT value FROM json_each(?4)) THEN json_extract(payload,'$.admission_class') ELSE 0 END,"
         } else { "" };
         let latest = kinds == ["extract"]
             && self.extractions.fetch_add(1, Ordering::Relaxed) % LONGEST_WAIT_EVERY
@@ -183,6 +187,7 @@ impl Queue {
         };
         let now = timestamp();
         let owner = id();
+        let args = params![encode_json(&json!(kinds))?, now, encode_json(&json!(exclude))?, older.map(serde_json::to_string).transpose()?];
         let row = self.graph.store.write(|tx| {
             let row = one(
                 tx.sql(),
@@ -191,7 +196,7 @@ impl Queue {
                     FROM json_each(?3)) AND NOT (kind='consolidate' AND EXISTS (SELECT 1 FROM jobs live WHERE \
                     live.kind='consolidate' AND live.state='leased' AND live.lease_until>?2)) ORDER BY \
                     {priority}{order}available_at,id LIMIT 1"),
-                params![encode_json(&json!(kinds))?, now, encode_json(&json!(exclude))?],
+                if older.is_some() { args } else { &args[..3] },
             )?;
             if let Some(row) = &row {
                 tx.sql().execute(

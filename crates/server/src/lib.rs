@@ -250,8 +250,8 @@ impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
         let graph = Graph::new(store.clone());
         let mut processing = Processing::new(graph.clone());
-        let pause = std::env::var_os("MEMENTO_HISTORY_PAUSE_AT");
-        let resume = std::env::var_os("MEMENTO_HISTORY_RESUME_AT");
+        let pause = std::env::var_os("MEMENTO_HISTORY_PAUSE_AT").filter(|v| !v.is_empty());
+        let resume = std::env::var_os("MEMENTO_HISTORY_RESUME_AT").filter(|v| !v.is_empty());
         if pause.is_some() || resume.is_some() {
             let setting = |value: Option<std::ffi::OsString>| {
                 value.and_then(|v| v.to_str()?.parse::<i64>().ok())

@@ -351,18 +351,7 @@ impl Processing {
             } else {
                 Value::Null
             };
-            let ready = db.query_row(
-                &format!(
-                    "SELECT count(*) FROM candidates c WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS \
-                        (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND d.rowid=(SELECT \
-                        max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id) AND {})",
-                    consolidation::ELIGIBLE,
-                    consolidation::UNPARKED,
-                    consolidation::AWAITING
-                ),
-                params![rusqlite::types::Null, rusqlite::types::Null, timestamp()],
-                |row| row.get::<_, i64>(0),
-            )?;
+            let ready = ready_candidates(db, -1)?;
             let jobs = rows(db, "SELECT kind,state,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 state IN ('pending','leased') GROUP BY kind,state", [])?;
             let mut result = json!({
@@ -389,11 +378,11 @@ impl Processing {
                 });
             }
             result["lease_seconds"] = json!(self.queue.lease_seconds);
-            result["eligible_extract_conversations"] = if let Some(admission) = admission {
-                json!(admission.eligible())
-            } else { json!(db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
+            let due = db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
                 p.latest_seq>coalesce(h.live_seq,p.seq) AND (p.compact_through>coalesce(h.live_seq,p.seq) \
-                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,i64>(0))?) };
+                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,usize>(0))?;
+            let held = admission.as_ref().map_or(0, Admission::held);
+            result["eligible_extract_conversations"] = json!(due.saturating_sub(held));
             result["ready_jobs"] = json!(rows(db,"SELECT kind,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 ((state='pending' AND available_at<=?1) OR (state='leased' AND lease_until<=?1)) GROUP BY \
                 kind",[timestamp()])?);
@@ -674,7 +663,7 @@ impl Processing {
                 }
                 let Some(job) = self
                     .queue
-                    .claim_ordered(&[kind.into()], &excluded, admission.is_some())
+                    .claim_ordered(&[kind.into()], &excluded, admission.as_ref().map(|a| a.older.as_slice()))
                     .inspect_err(|_| withhold(&held))?
                 else {
                     break;
@@ -1179,11 +1168,24 @@ fn ascii_json(value: &Value) -> Result<String> {
     }
     Ok(out)
 }
+fn ready_candidates(db: &Connection, limit: i64) -> Result<i64> {
+    Ok(db.query_row(&format!("SELECT count(*) FROM (SELECT 1 FROM candidates c
+        WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS
+        (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND
+        d.rowid=(SELECT max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id)
+        AND {}) ORDER BY c.rowid DESC LIMIT ?1)",
+        consolidation::ELIGIBLE,consolidation::UNPARKED,consolidation::AWAITING),
+        params![limit,rusqlite::types::Null,timestamp()], |r| r.get(0))?)
+}
+
 fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Admission>) -> Result<()> {
+    // Demand jobs have no rotation. Stop at the latest scheduled job, including
+    // a gate-off boundary, without parsing the entire pre-gate job history.
+    let scheduled = if admission.is_some() { "AND json_extract(payload,'$.mode') IS NULL" } else { "" };
     let last = one(
         tx.sql(),
-        "SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_positions') AS positions FROM jobs WHERE kind='extract' \
-        ORDER BY rowid DESC LIMIT 1",
+        &format!("SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_positions') AS positions FROM jobs WHERE kind='extract' {scheduled} \
+        ORDER BY rowid DESC LIMIT 1"),
         [],
     )?;
     let order = if last
@@ -1217,7 +1219,7 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Adm
         if let Some(positions) = last.as_ref().and_then(|row| row["positions"].as_str()) {
             previous = serde_json::from_str(positions)?;
         }
-        gate.order(&mut groups, instant, &previous);
+        gate.order(&mut groups, instant, &previous)?;
     }
     for group in groups {
         let source = get_str(&group, "source")?;

@@ -1,20 +1,19 @@
 //! Opt-in admission of older extraction work. Only observations live here.
 //! The queue, input checks and conversation cursors remain authoritative.
 use super::{EXTRACTION_INPUT, PROGRESS, admissible_through};
-use crate::{consolidation, util::*};
+use crate::util::*;
 use chrono::{DateTime, Utc};
 use memento_core::{Error, Result, Store};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     io::Write,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 const DAY: i64 = 86_400_000;
-const PAGE: usize = 128;
 const REFRESH: Duration = Duration::from_secs(120);
 const MISSED_POLLS: i64 = 30 * 60;
 
@@ -33,43 +32,31 @@ struct State {
     warned: Option<Instant>,
     forgotten: i64,
     chats: HashMap<i64, Chat>,
-    turn: u64,
 }
 
 #[derive(Default)]
 struct Chat {
-    scanned: i64,
-    observed: i64,
-    probed: i64,
-    turn: u64,
-    // One fixed-size stamp per unfinished input, no text. A hard cutoff could
-    // hide a current message behind a long import. Reclassify in memory as
-    // time passes and drop each stamp as soon as the cursor advances.
-    inputs: VecDeque<Stamp>,
-    tail: Option<Stamp>,
+    cursor: i64,
+    latest: i64,
+    through: i64,
+    first: Option<Edge>,
+    last: Option<Edge>,
 }
 
-struct Stamp {
+#[derive(Clone, Copy)]
+struct Edge {
     seq: i64,
     written: Option<i64>,
     captured: Option<i64>,
 }
 
-impl Stamp {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Self>> {
-        if !row.get::<_, bool>(1)? {
-            return Ok(None);
-        }
-        let stamp = |col: usize| -> rusqlite::Result<_> {
-            Ok(row
-                .get::<_, Option<f64>>(col)?
-                .map(|v| (v * 1000.).round() as i64))
-        };
-        Ok(Some(Self {
+impl Edge {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
             seq: row.get(0)?,
-            written: stamp(2)?,
-            captured: stamp(3)?,
-        }))
+            written: row.get(1)?,
+            captured: row.get(2)?,
+        })
     }
 
     fn class(&self, now: i64) -> usize {
@@ -88,27 +75,31 @@ impl Stamp {
 
 #[derive(Default)]
 struct Totals {
-    count: usize,
     oldest: i64,
     chats: usize,
 }
 
 impl Totals {
     fn json(&self) -> Value {
-        json!({"messages":self.count,"conversations":self.chats,"oldest_wait_seconds":self.oldest/1000,
+        json!({"conversations":self.chats,"oldest_wait_seconds":self.oldest/1000,
             "waiting_over_24h":self.oldest>=DAY})
     }
 }
 
 #[derive(Default)]
 pub(super) struct Admission {
-    // A cursor or compaction change between the read and the writer waits one turn.
-    allowed: HashMap<i64, (i64, i64, usize, i64)>,
+    // (progress row, cursor, compaction or idle boundary) -> (class, end).
+    known: HashMap<(i64, i64, i64), (usize, i64)>,
+    pub(super) older: Vec<i64>,
+    paused: bool,
+    totals: [Totals; 3],
+    mixed: usize,
+    unknown: usize,
 }
 
 impl Admission {
-    pub(super) fn eligible(&self) -> usize {
-        self.allowed.len()
+    pub(super) fn held(&self) -> usize {
+        if self.paused { self.older.len() } else { 0 }
     }
 
     pub(super) fn order(
@@ -116,31 +107,35 @@ impl Admission {
         groups: &mut Vec<Value>,
         instant: DateTime<Utc>,
         previous: &[i64; 3],
-    ) {
-        groups.retain_mut(|group| {
-            let Some(position) = group["position"].as_i64() else {
-                return false;
-            };
-            let Some(&(cursor, through, class, limit)) = self.allowed.get(&position) else {
-                return false;
-            };
-            if group["cursor"] != cursor || admissible_through(group, instant).ok() != Some(through)
-            {
-                return false;
+    ) -> Result<()> {
+        for g in groups.iter_mut() {
+            let position = get_i64(g, "position")?;
+            let through = admissible_through(g, instant)?;
+            let cursor = get_i64(g, "cursor")?;
+            if through <= cursor {
+                continue;
             }
-            group["admission_class"] = json!(class);
-            group["admit_until"] = json!(limit);
-            true
-        });
-        // The input is in rowid order. Rotate within each class after the last
-        // admitted chat, even across a restart or a multi-batch import.
+            // Missing, interrupted or changed observations get a turn after
+            // verified current chats, even while history is paused.
+            let known = self.known.get(&(position, cursor, through));
+            let (class, limit) = known.copied().unwrap_or((0, through));
+            if self.paused && class != 0 {
+                continue;
+            }
+            g["admission_class"] = json!(class);
+            g["admit_until"] = json!(limit);
+            g["unknown"] = json!(known.is_none());
+        }
+        groups.retain(|g| !g["admit_until"].is_null());
         groups.sort_by_key(|g| {
+            let class = g["admission_class"].as_u64().unwrap() as usize;
             (
-                g["admission_class"].as_u64(),
-                g["position"].as_i64().unwrap()
-                    <= previous[g["admission_class"].as_u64().unwrap() as usize],
+                class,
+                g["unknown"].as_bool(),
+                g["position"].as_i64().unwrap() <= previous[class],
             )
         });
+        Ok(())
     }
 }
 
@@ -192,42 +187,27 @@ impl Gate {
         if state.due(now) {
             // A concurrent poll can still admit current work during the count.
             // Keep the last settled decision for hysteresis in the middle band.
-            let prior = state.held;
             state.count = Some((now, None));
-            state.held = true;
             drop(state);
             // Count once per interval outside the writer, stopping as soon as
-            // the pause threshold is proved. Include deferred and leased work,
-            // but not owner-only reviews or parked candidates.
+            // the pause threshold is proved.
             let count = store.read_until(now + Duration::from_secs(15), |tx| {
-                Ok(tx.sql().query_row(&format!("SELECT count(*) FROM (SELECT 1 FROM candidates c
-                    WHERE {ACTIVE_CANDIDATE} AND {} AND {} AND NOT EXISTS
-                    (SELECT 1 FROM candidate_decisions d WHERE d.candidate_id=c.id AND
-                    d.rowid=(SELECT max(x.rowid) FROM candidate_decisions x WHERE x.candidate_id=c.id)
-                    AND d.decision='review' AND {}) ORDER BY c.rowid DESC LIMIT ?1)",
-                    consolidation::ELIGIBLE,consolidation::UNPARKED,consolidation::AWAITING),
-                    params![self.high,rusqlite::types::Null,at.timestamp() as f64], |r| r.get::<_,i64>(0))?)
+                super::ready_candidates(tx.sql(), self.high)
             });
             state = lock()?;
-            state.held = prior;
             if state.record(now, count.ok(), self.high, self.low) {
                 warning = Some(state.failures);
             }
         }
         let deadline = Instant::now() + Duration::from_secs(1);
-        let result =
-            match store.read_until(deadline, |tx| state.scan(tx.sql(), at, self.high, deadline)) {
-                Ok((allowed, report)) => {
-                    *self.report.lock().unwrap() = report;
-                    Ok(allowed)
-                }
-                Err(Error::Unavailable(memento_core::store::READ_DEADLINE)) => {
-                    // Never block an existing job on an incomplete observation.
-                    self.report.lock().unwrap()["scan_timed_out"] = json!(true);
-                    Ok(Admission::default())
-                }
-                Err(error) => Err(error),
-            };
+        let mut admission = Admission {
+            paused: state.paused(),
+            ..Default::default()
+        };
+        let scan = store.read_until(deadline, |tx| {
+            state.lookup(tx.sql(), at, deadline, &mut admission)
+        });
+        *self.report.lock().unwrap() = state.report(scan, &admission, self.high)?;
         drop(state);
         if let Some(failures) = warning {
             let _ = writeln!(
@@ -236,7 +216,7 @@ impl Gate {
                 json!({"event":"history_count_unavailable","consecutive_failures":failures})
             );
         }
-        result
+        Ok(admission)
     }
 }
 
@@ -248,10 +228,10 @@ impl State {
             .is_none_or(|(checked, _)| now.saturating_duration_since(checked) >= interval)
     }
     fn record(&mut self, at: Instant, count: Option<i64>, high: i64, low: i64) -> bool {
-        self.held = count.is_none_or(|n| n >= high || (self.held && n > low));
         // Back off on a timeout, too. Current work can keep running.
         self.count = Some((at, count));
-        if count.is_some() {
+        if let Some(n) = count {
+            self.held = n >= high || (self.held && n > low);
             self.failures = 0;
             self.warned = None;
         } else {
@@ -268,13 +248,17 @@ impl State {
         false
     }
 
-    fn scan(
+    fn paused(&self) -> bool {
+        self.held || self.count.and_then(|(_, n)| n).is_none()
+    }
+
+    fn lookup(
         &mut self,
         db: &Connection,
         at: DateTime<Utc>,
-        high: i64,
         deadline: Instant,
-    ) -> Result<(Admission, Value)> {
+        admission: &mut Admission,
+    ) -> Result<()> {
         let forgotten = db.query_row(
             "SELECT coalesce(max(rowid),0) FROM forgotten_sources",
             [],
@@ -284,145 +268,100 @@ impl State {
             self.chats.clear();
             self.forgotten = forgotten;
         }
-        let mut groups = rows(db,&format!("SELECT p.rowid position,p.source,p.conversation_id,
+        let groups = rows(db,&format!("SELECT p.rowid position,p.source,p.conversation_id,
             coalesce(h.live_seq,p.seq) cursor,p.latest_seq,p.latest_at,p.compact_through {PROGRESS}
             WHERE p.latest_seq>p.seq AND p.latest_seq>coalesce(h.live_seq,p.seq) ORDER BY p.latest_seq DESC"),[])?;
-        // Fresh chats first, then rotate partially read chats. Never scan a long
-        // transcript in one claim. Retain only dates and sequence numbers.
-        groups.sort_by_key(|g| {
-            let chat = self.chats.get(&g["position"].as_i64().unwrap());
-            // A newly appended turn in a known chat gets the same priority as
-            // a new chat. Do not let ongoing scans of imports hide it.
-            let unchanged = chat.is_some_and(|c| g["latest_seq"] == c.observed);
-            (unchanged, if unchanged { chat.unwrap().turn } else { 0 })
-        });
-        // Update in place. An interrupted SELECT must not discard earlier
-        // rows of this page or previously scanned conversations.
-        let active: HashSet<_> = groups
-            .iter()
-            .filter_map(|g| g["position"].as_i64())
-            .collect();
-        self.chats.retain(|pos, _| active.contains(pos));
-        let select = format!(
-            "SELECT e.seq,({EXTRACTION_INPUT}),
-            unixepoch(e.occurred_at,'subsec'),unixepoch(e.captured_at,'subsec') FROM episodes e
-            INDEXED BY episodes_conversation WHERE e.source=? AND e.conversation_id=?
-            AND e.seq>? AND e.seq<=? ORDER BY e.seq"
-        );
-        let mut stmt = db.prepare(&format!("{select} LIMIT {PAGE}"))?;
-        let mut tail = db.prepare(&format!("{select} DESC LIMIT 16"))?;
-        let mut totals = [Totals::default(), Totals::default(), Totals::default()];
-        let mut admission = Admission::default();
-        let (mut held, mut mixed, mut incomplete) = (0, 0, 0);
+        admission.unknown = groups.len();
+        let mut active = std::collections::HashSet::new();
+        let select = format!("SELECT e.seq,CAST(round(unixepoch(e.occurred_at,'subsec')*1000) AS INTEGER),
+            CAST(round(unixepoch(e.captured_at,'subsec')*1000) AS INTEGER)
+            FROM episodes e INDEXED BY episodes_conversation WHERE e.source=? AND e.conversation_id=?
+            AND e.seq>? AND e.seq<=? AND {EXTRACTION_INPUT} ORDER BY e.seq");
+        let mut first = db.prepare(&format!("{select} LIMIT 1"))?;
+        let mut last = db.prepare(&format!("{select} DESC LIMIT 1"))?;
         let now = at.timestamp_millis();
-        let mut budget: usize = 1024;
-        for group in groups {
-            let position = get_i64(&group, "position")?;
-            let cursor = get_i64(&group, "cursor")?;
-            let latest = get_i64(&group, "latest_seq")?;
-            let through = admissible_through(&group, at)?;
-            let chat = self.chats.entry(position).or_default();
-            chat.scanned = chat.scanned.max(cursor);
-            while chat.inputs.front().is_some_and(|stamp| stamp.seq <= cursor) {
-                chat.inputs.pop_front();
+        for g in groups {
+            let pos = get_i64(&g, "position")?;
+            let cursor = get_i64(&g, "cursor")?;
+            let latest = get_i64(&g, "latest_seq")?;
+            let through = admissible_through(&g, at)?;
+            if through <= cursor {
+                admission.unknown -= 1;
+                continue;
             }
-            if chat.scanned < latest && budget > 0 && Instant::now() < deadline {
-                self.turn += 1;
-                chat.turn = self.turn;
-                chat.observed = latest;
-                let source = get_str(&group, "source")?;
-                let conversation = get_str(&group, "conversation_id")?;
-                let mut rows = stmt.query(params![source, conversation, chat.scanned, latest])?;
-                while budget > 0 && Instant::now() < deadline {
-                    let Some(row) = rows.next()? else { break };
-                    budget -= 1;
-                    if let Some(stamp) = Stamp::read(row)? {
-                        chat.inputs.push_back(stamp);
-                    }
-                    chat.scanned = row.get(0)?;
-                }
-                // The newest eligible message may be followed by hooks. Only
-                // look at a bounded suffix. The forward scan covers the gap.
-                if through > chat.scanned && chat.probed != through {
-                    let mut rows =
-                        tail.query(params![source, conversation, chat.scanned, through])?;
-                    while budget > 0 && Instant::now() < deadline {
-                        let Some(row) = rows.next()? else {
-                            chat.probed = through;
-                            break;
-                        };
-                        budget -= 1;
-                        if let Some(stamp) = Stamp::read(row)? {
-                            if stamp.class(now) == 0 {
-                                chat.tail = Some(stamp);
-                                chat.probed = through;
-                                break;
-                            }
-                        }
-                    }
-                }
+            active.insert(pos);
+            let chat = self.chats.entry(pos).or_default();
+            if Instant::now() >= deadline {
+                return Err(Error::Unavailable(memento_core::store::READ_DEADLINE));
             }
-            let mut seen = [false; 3];
-            let mut first = None;
-            if chat.tail.as_ref().is_some_and(|t| t.seq <= chat.scanned) {
-                chat.tail = None;
+            let args = params![
+                g["source"].as_str(),
+                g["conversation_id"].as_str(),
+                cursor,
+                through
+            ];
+            // Publish both ends together. A timeout on either lookup leaves
+            // the old keys intact, so the next observation retries it.
+            let tail = if (latest, through) != (chat.latest, chat.through) || cursor < chat.cursor {
+                last.query_row(args, Edge::read).optional()?
+            } else {
+                chat.last.filter(|e| e.seq > cursor)
+            };
+            let head = match chat.first {
+                Some(e) if chat.cursor == cursor && e.seq <= through => Some(e),
+                _ if tail.is_none() => None,
+                _ => first.query_row(args, Edge::read).optional()?,
+            };
+            *chat = Chat {
+                cursor,
+                latest,
+                through,
+                first: head,
+                last: tail,
+            };
+            admission.unknown -= 1;
+            let (Some(head), Some(tail)) = (head, tail) else {
+                continue;
+            };
+            let edge = if tail.class(now) == 0 { tail } else { head };
+            let class = edge.class(now);
+            if class != 0 {
+                admission.older.push(pos);
+            } else if head.class(now) != 0 {
+                admission.mixed += 1;
             }
-            let mut current = None;
-            let mut blocked = false;
-            for stamp in chat.inputs.iter().chain(&chat.tail) {
-                let class = stamp.class(now);
-                let total = &mut totals[class];
-                total.count += 1;
-                total.oldest = total.oldest.max(now - stamp.captured.unwrap_or(now));
-                if !seen[class] {
-                    total.chats += 1;
-                    seen[class] = true;
-                }
-                if stamp.seq <= through {
-                    first.get_or_insert(class);
-                    if class == 0 {
-                        current = Some(stamp.seq);
-                        blocked |= seen[1] || seen[2];
-                    }
-                }
-            }
-            if chat.scanned < latest {
-                incomplete += 1;
-            }
-            if through > cursor {
-                let class = if current.is_some() {
-                    0
-                } else {
-                    first.unwrap_or(0)
-                };
-                if blocked {
-                    mixed += 1;
-                }
-                if current.is_some() || chat.scanned >= through || (!self.held && first.is_some()) {
-                    if class == 0 || !self.held {
-                        // A mixed prefix can pass. An old suffix must wait.
-                        let limit = if self.held {
-                            current.unwrap_or(through)
-                        } else {
-                            through
-                        };
-                        admission
-                            .allowed
-                            .insert(position, (cursor, through, class, limit));
-                    } else {
-                        held += 1;
-                    }
-                }
-            }
+            let total = &mut admission.totals[class];
+            total.chats += 1;
+            total.oldest = total.oldest.max(now - head.captured.unwrap_or(now));
+            let limit = if admission.paused && class == 0 {
+                edge.seq
+            } else {
+                through
+            };
+            admission
+                .known
+                .insert((pos, cursor, through), (class, limit));
         }
+        self.chats.retain(|pos, _| active.contains(pos));
+        Ok(())
+    }
+
+    fn report(&self, scan: Result<()>, admission: &Admission, high: i64) -> Result<Value> {
+        let timed_out = match scan {
+            Ok(()) => false,
+            Err(Error::Unavailable(memento_core::store::READ_DEADLINE)) => true,
+            Err(error) => return Err(error),
+        };
+        let totals = &admission.totals;
         let count = self.count.and_then(|(_, n)| n);
-        let report = json!({"scan_timed_out":false,"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
-            "paused":self.held,"consecutive_failures":self.failures,
+        Ok(
+            json!({"scan_timed_out":timed_out,"sampled_at":self.count.map(|(t,_)| Utc::now().timestamp()-t.elapsed().as_secs() as i64),
+            "paused":admission.paused,"consecutive_failures":self.failures,
             "reason":if self.failures>0 {"count_failed"} else if count.is_none() {"waiting_for_count"} else if self.held {"backlog"} else {"open"},
             "pending":count,"count_capped":count==Some(high),"current":totals[0].json(),
-            "late":totals[1].json(),"history":totals[2].json(),"held_conversations":held,
-            "mixed_exempt_conversations":mixed,"incomplete_conversations":incomplete});
-        Ok((admission, report))
+            "late":totals[1].json(),"history":totals[2].json(),"held_conversations":admission.held(),
+            "mixed_exempt_conversations":admission.mixed,"unknown_conversations":admission.unknown}),
+        )
     }
 }
 
@@ -434,7 +373,7 @@ mod tests {
     fn classify_by_age_now_then_by_delay_at_capture() {
         let now = 20 * DAY;
         let class = |written, captured| {
-            Stamp {
+            Edge {
                 seq: 1,
                 written,
                 captured,
@@ -465,10 +404,10 @@ mod tests {
             (Some(3), true),
             (Some(1), false),
             (None, true),
-            (Some(3), true),
+            (Some(3), false),
         ] {
             state.record(Instant::now(), count, gate.high, gate.low);
-            assert_eq!(state.held, held);
+            assert_eq!(state.paused(), held);
         }
     }
 
@@ -483,41 +422,45 @@ mod tests {
         assert!(!state.due(start + 2 * REFRESH));
         assert!(state.due(start + 3 * REFRESH));
         assert!(state.record(start + Duration::from_secs(1800), None, 10, 5));
-        assert!(state.held);
+        assert!(state.paused());
         assert!(!state.record(start + Duration::from_secs(2100), Some(5), 10, 5));
         assert!(!state.held);
         assert!(state.record(start + Duration::from_secs(2220), None, 10, 5));
         assert_eq!(state.failures, 1);
     }
     #[test]
-    fn interrupted_page_resumes_without_skipping_or_double_counting() -> Result<()> {
+    fn interrupted_lookups_preserve_current_and_admit_unknown() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data"))?;
         store.write(|tx| {
-            tx.sql().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<120)
+            tx.sql().execute_batch(r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
                 INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
-                SELECT 'm'||i,'fixture','m'||i,'chat','user','text','2001-01-01T00:00:00Z','{}','2001-02-01T00:00:00Z' FROM n;
+                SELECT 'm'||i,'fixture','m'||i,'chat','user','text','2001-01-01T00:00:00Z','{"extraction_mode":"skip"}','2001-02-01T00:00:00Z' FROM n;
+                INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at)
+                VALUES('now','fixture','now','current','user','text',datetime('now'),'{}',datetime('now'));
                 INSERT INTO processing_progress(source,conversation_id,latest_seq,latest_at,compact_through)
-                VALUES('fixture','chat',120,'2001-02-01T00:00:00Z',120);")?;
+                SELECT source,conversation_id,max(seq),'2001-02-01T00:00:00Z',max(seq) FROM episodes GROUP BY source,conversation_id;"#)?;
             Ok(())
         })?;
         let mut state = State::default();
         let deadline = Instant::now() + Duration::from_secs(5);
         let at = Utc::now();
-        let first = store.read_until(deadline, |tx| {
+        let mut allowed = Admission {
+            paused: true,
+            ..Default::default()
+        };
+        let scan = store.read_until(deadline, |tx| {
             tx.sql().progress_handler(1000, Some(|| true));
-            state.scan(tx.sql(), at, 10, deadline)
+            state.lookup(tx.sql(), at, deadline, &mut allowed)
         });
-        assert!(matches!(
-            first,
-            Err(Error::Unavailable(memento_core::store::READ_DEADLINE))
-        ));
-        let scanned = state.chats.values().next().unwrap().scanned;
-        assert!((1..120).contains(&scanned));
-        let (_, report) =
-            store.read_until(deadline, |tx| state.scan(tx.sql(), at, 10, deadline))?;
-        assert_eq!(report["history"]["messages"], 120);
-        assert_eq!(report["incomplete_conversations"], 0);
+        let report = state.report(scan, &allowed, 10)?;
+        assert_eq!(report["scan_timed_out"], true);
+        assert_eq!(report["current"]["conversations"], 1);
+        assert_eq!(report["unknown_conversations"], 1);
+        let mut groups = store.read(|tx| rows(tx.sql(), "SELECT rowid position,conversation_id,seq cursor,latest_seq,latest_at,compact_through FROM processing_progress ORDER BY latest_seq", []))?;
+        allowed.order(&mut groups, at, &[0; 3])?;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["conversation_id"], "current");
         Ok(())
     }
     #[test]
