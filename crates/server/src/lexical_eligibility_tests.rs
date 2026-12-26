@@ -192,7 +192,7 @@ fn j3_automatic_lexical_eligibility_applies_before_top_k() {
 fn j3_real_scorer_false_admit_reject_at_current_floor() {
     let root = std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").expect("explicit test assets");
     let runtime = std::env::var_os("MEMENTO_ORT_LIBRARY").expect("explicit pinned runtime");
-    let scorer = TextReranker::load(std::path::Path::new(&root), std::path::Path::new(&runtime), 1).unwrap();
+    let scorer = TextReranker::load(std::path::Path::new(&root), std::path::Path::new(&runtime), 1, 1).unwrap();
     let long_log = "2026-11-28T10:00:00Z INFO worker request id=42 took=12ms cache hit\n".repeat(30);
     let auto = |query: &str, context: &str| {
         effective_query(&RecallRequest { query: query.into(), context: context.into(), automatic: true, ..Default::default() })

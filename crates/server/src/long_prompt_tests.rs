@@ -55,6 +55,23 @@ fn only_long_automatic_prompts_are_shortened() {
     assert!(lp_shorten(&f, &RecallRequest { early: true, ..fp_automatic(&lp_prompt(), 6) }).is_none());
 }
 #[test]
+fn a_follow_up_is_searched_with_the_subject_of_a_long_message_before_it() {
+    let (f, ..) = lp_store();
+    let ask = |query: &str, context: &str| RecallRequest { context: context.into(), ..fp_automatic(query, 6) };
+    let short = lp_shorten(&f, &ask("go on", &lp_prompt())).expect("a long message before is shortened");
+    assert_eq!((short.query.as_str(), short.searched()), ("go on", "go on"));
+    assert!(short.context.contains(LP_TOPIC), "{}", short.context);
+    assert!(short.context.split_whitespace().count() <= 128);
+    assert!(effective_query(&short).starts_with("go on\nRecent conversation:\n"));
+    // A short one stays, and one that is not searched is not read.
+    assert!(lp_shorten(&f, &ask("go on", LP_TOPIC)).is_none());
+    assert!(lp_shorten(&f, &ask("The kiln glaze needs a new test", &lp_prompt())).is_none());
+    // A long follow-up is shortened itself as well.
+    let long = format!("and {}", lp_prompt());
+    let short = lp_shorten(&f, &ask(&long, &lp_prompt())).unwrap();
+    assert!(short.searched().split_whitespace().count() <= 128);
+}
+#[test]
 fn harness_wrapping_is_not_searched() {
     let (f, ..) = lp_store();
     let rules = format!("{LP_RULES}\n").repeat(10);

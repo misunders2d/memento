@@ -313,7 +313,7 @@ fn replica_owner_cases() {
     let scorer_root = std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").expect("explicit scorer assets");
     let out_path = std::env::var_os("REPLICA_OUT").expect("output path");
     let model = EmbeddingModel::load(memento_embedding::ModelConfig::new(dir, runtime.clone())).unwrap();
-    let scorer = Arc::new(crate::text_reranker::TextReranker::load(std::path::Path::new(&scorer_root), std::path::Path::new(&runtime), 1).unwrap());
+    let scorer = Arc::new(crate::text_reranker::TextReranker::load(std::path::Path::new(&scorer_root), std::path::Path::new(&runtime), 1, 1).unwrap());
     let mut out = std::fs::File::create(out_path).unwrap();
     let prompts = replica_prompts(&model);
     for (variant, echo, bare) in [("base", false, false), ("echo", true, false), ("bare", false, true)] {

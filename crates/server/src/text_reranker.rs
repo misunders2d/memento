@@ -1,17 +1,23 @@
 //! Optional published text-passage scorer, separate from multimodal embeddings.
 //! Returns raw Identity-activation logits in input order. No cutoff or routing.
-use crate::bootstrap::{self, Asset};
+use crate::{
+    bootstrap::{self, Asset},
+    onnx_weights,
+};
 use memento_core::{Error, Result};
 use memento_maintenance::transport::Transport;
 use ort::{
     session::{RunOptions, Session, builder::GraphOptimizationLevel},
-    value::Tensor,
+    value::{DynValue, Tensor},
 };
 use std::{
-    collections::VecDeque,
+    collections::BTreeSet,
     path::Path,
-    sync::{Condvar, Mutex, atomic::AtomicBool},
-    thread::{self, ThreadId},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 use tokenizers::{
@@ -97,129 +103,121 @@ fn validate(query: &str, documents: &[&str], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
-fn batch_logits(shape: &[i64], values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
-    if shape != [batch_size as i64, 1]
-        || values.len() != batch_size
-        || values.iter().any(|v| !v.is_finite())
-    {
-        Err(unavailable())
-    } else {
+fn logit(shape: &[i64], values: &[f32]) -> Result<f32> {
+    match (shape, values) {
         // Publisher config specifies Identity, not sigmoid/probability.
-        Ok(values.to_vec())
+        ([1, 1], &[value]) if value.is_finite() => Ok(value),
+        _ => Err(unavailable()),
     }
 }
 
-/// Groups tokenized passages into length-similar micro-batches so short passages
-/// are not inflated by an outlier long passage while still amortizing model weight
-/// reads across each batch. Returns batches of original document indices.
-fn partition_batches(lengths: &[usize]) -> Vec<Vec<usize>> {
-    if lengths.is_empty() {
-        return Vec::new();
-    }
-    let mut order: Vec<usize> = (0..lengths.len()).collect();
-    order.sort_by_key(|&i| (lengths[i], i));
-    let mut batches: Vec<Vec<usize>> = Vec::new();
-    let mut current = Vec::new();
-    let mut min_len = 0usize;
-    for idx in order {
-        let len = lengths[idx];
-        if current.is_empty() {
-            min_len = len;
-            current.push(idx);
-        } else if len <= min_len.saturating_mul(2) || len.saturating_sub(min_len) <= 32 {
-            current.push(idx);
-        } else {
-            batches.push(std::mem::take(&mut current));
-            min_len = len;
-            current.push(idx);
-        }
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    batches
-}
-
-// At most ten rows, 512 tokens each. Let an overlapping request run after
-// roughly 1,024 padded tokens. Preserve the original width, including masked
-// positions. Never make a new singleton (ORT can use different math for it).
-const SLICE_TOKENS: usize = 1024;
-
-fn scoring_slices<'a>(
-    batches: &'a [Vec<usize>],
-    lengths: &[usize],
-) -> Vec<(&'a [usize], usize)> {
-    let mut slices = Vec::new();
-    for batch in batches {
-        let width = lengths[*batch.last().unwrap()]; // sorted by partition_batches
-        let rows = (SLICE_TOKENS / width).max(2);
-        let mut rest = batch.as_slice();
-        while rest.len() > rows && rest.len() >= 4 {
-            let (slice, tail) = rest.split_at(rows.min(rest.len() - 2));
-            slices.push((slice, width));
-            rest = tail;
-        }
-        slices.push((rest, width));
-    }
-    slices
-}
-
-/// Keep arrivals in order even when a long request immediately queues its
-/// next slice. A timed-out waiter must leave without blocking its successor.
-#[derive(Default)]
-struct Turns {
-    line: Mutex<VecDeque<ThreadId>>,
+/// Request and passage. The oldest request comes first, so of several requests the first is
+/// done early instead of all of them late.
+type Turn = (u64, usize);
+/// The scoring sessions nobody uses now, and the passages that wait for one. A request that
+/// gives up leaves nothing behind.
+struct Lanes<T> {
+    state: Mutex<(Vec<T>, BTreeSet<Turn>)>,
     wake: Condvar,
+    requests: AtomicU64,
 }
-
-struct Turn<'a>(&'a Turns);
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut line) = self.0.line.lock() {
-            line.pop_front();
-            self.0.wake.notify_all();
+impl<T> Lanes<T> {
+    fn new(sessions: Vec<T>) -> Self {
+        Self {
+            state: Mutex::new((sessions, BTreeSet::new())),
+            wake: Condvar::new(),
+            requests: AtomicU64::new(0),
         }
     }
-}
-
-impl Turns {
-    fn enter(&self, deadline: Instant) -> Result<Turn<'_>> {
-        let id = thread::current().id();
-        let mut line = self.line.lock().map_err(|_| unavailable())?;
-        line.push_back(id);
-        loop {
+    /// Runs `work` with a session of its own, or gives up at `deadline`.
+    fn with<R>(
+        &self,
+        turn: Turn,
+        deadline: Instant,
+        work: impl FnOnce(&mut T) -> Result<R>,
+    ) -> Result<R> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        state.1.insert(turn);
+        let session = loop {
             if let Err(expired) = check(deadline) {
-                line.retain(|&waiting| waiting != id);
+                state.1.remove(&turn);
                 self.wake.notify_all();
                 return Err(expired);
             }
-            if line.front() == Some(&id) {
-                return Ok(Turn(self));
+            if state.1.first() == Some(&turn)
+                && let Some(session) = state.0.pop()
+            {
+                state.1.remove(&turn);
+                self.wake.notify_all();
+                break session;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            line = self
-                .wake
-                .wait_timeout(line, left)
-                .map_err(|_| unavailable())?
-                .0;
-        }
+            state = self.wake.wait_timeout(state, left).map_err(|_| unavailable())?.0;
+        };
+        drop(state);
+        let mut held = Held { lanes: self, session: Some(session) };
+        work(held.session.as_mut().ok_or_else(unavailable)?)
+    }
+}
+/// Gives the session back however the work with it ends.
+struct Held<'a, T> {
+    lanes: &'a Lanes<T>,
+    session: Option<T>,
+}
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        // Nothing can panic while the state is locked, so it is never half changed.
+        let mut state = self.lanes.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0.extend(self.session.take());
+        self.lanes.wake.notify_all();
     }
 }
 
-/// One CPU session (1..=8 intra-op threads, default 1); scores serialize
-/// independently of EmbeddingGemma lanes.
+/// Scores each passage by itself in the next free session. The sessions share one copy of the
+/// weights, so one more costs a few megabytes, not another model.
 pub struct TextReranker {
     tokenizer: Tokenizer,
-    pad_token_id: i64,
-    session: Mutex<Session>,
-    turns: Turns,
+    lanes: Lanes<Session>,
+    count: usize,
+}
+fn session(
+    model: &Path,
+    weights: &[(String, Arc<DynValue>)],
+    threads: usize,
+    prepack: bool,
+) -> Option<Session> {
+    let mut builder = Session::builder()
+        .ok()?
+        .with_intra_threads(threads)
+        .ok()?
+        .with_inter_threads(1)
+        .ok()?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .ok()?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .ok()?
+        .with_memory_pattern(false)
+        .ok()?
+        .with_prepacking(prepack)
+        .ok()?;
+    for (name, value) in weights {
+        builder = builder.with_initializer(name, value.clone()).ok()?;
+    }
+    let session = builder.commit_from_file(model).ok()?;
+    let mut inputs: Vec<_> = session.inputs().iter().map(|v| v.name()).collect();
+    inputs.sort_unstable();
+    let known = inputs == ["attention_mask", "input_ids"]
+        && session.outputs().len() == 1
+        && session.outputs()[0].name() == "logits";
+    known.then_some(session)
 }
 impl TextReranker {
     /// Load only pinned local FP32 assets. Performs no network/authority access.
-    pub fn load(root: &Path, runtime_library: &Path, threads: usize) -> Result<Self> {
-        if !(1..=8).contains(&threads) {
+    /// `lanes` passages are scored at a time, each on `threads` threads.
+    pub fn load(root: &Path, runtime_library: &Path, lanes: usize, threads: usize) -> Result<Self> {
+        if !(1..=8).contains(&threads) || !(1..=8).contains(&lanes) {
             return Err(Error::Validation(
-                "MEMENTO_TEXT_SCORER_THREADS must be 1..8",
+                "MEMENTO_TEXT_SCORER_LANES and MEMENTO_TEXT_SCORER_THREADS must be 1..8",
             ));
         }
         for asset in ASSETS {
@@ -244,67 +242,32 @@ impl TextReranker {
         if tokenizer.get_post_processor().map(|p| p.added_tokens(true)) != Some(4) {
             return Err(unavailable());
         }
-        // XLM-RoBERTa / mmarco-mMiniLMv2 pad token is `<pad>` (id 1); attention_mask=0 masks pad positions.
-        let pad_token_id = i64::from(tokenizer.token_to_id("<pad>").unwrap_or(1));
         let prepack = std::env::var("MEMENTO_ORT_PREPACK").as_deref() == Ok("1");
-        let session = Session::builder()
-            .map_err(|_| unavailable())?
-            .with_intra_threads(threads)
-            .map_err(|_| unavailable())?
-            .with_inter_threads(1)
-            .map_err(|_| unavailable())?
-            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-            .map_err(|_| unavailable())?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|_| unavailable())?
-            .with_memory_pattern(false)
-            .map_err(|_| unavailable())?
-            .with_prepacking(prepack)
-            .map_err(|_| unavailable())?
-            .commit_from_file(root.join("onnx/model.onnx"))
-            .map_err(|_| unavailable())?;
-        let mut inputs: Vec<_> = session.inputs().iter().map(|v| v.name()).collect();
-        inputs.sort_unstable();
-        if inputs != ["attention_mask", "input_ids"]
-            || session.outputs().len() != 1
-            || session.outputs()[0].name() != "logits"
-        {
-            return Err(unavailable());
-        }
+        let model = root.join("onnx/model.onnx");
+        let weights = if lanes > 1 { onnx_weights::read(&model)? } else { Vec::new() };
+        let sessions = (0..lanes)
+            .map(|_| session(&model, &weights, threads, prepack).ok_or_else(unavailable))
+            .collect::<Result<_>>()?;
         Ok(Self {
             tokenizer,
-            pad_token_id,
-            session: Mutex::new(session),
-            turns: Turns::default(),
+            lanes: Lanes::new(sessions),
+            count: lanes,
         })
     }
 
-    fn run_batch(
-        &self,
-        session: &mut Session,
-        options: &RunOptions,
-        encoded: &[Encoding],
-        batch: &[usize],
-        max_len: usize,
-    ) -> Result<Vec<f32>> {
-        let b = batch.len();
-        let mut ids = vec![self.pad_token_id; b * max_len];
-        let mut mask = vec![0i64; b * max_len];
-        for (row, &idx) in batch.iter().enumerate() {
-            let item = &encoded[idx];
-            let offset = row * max_len;
-            for (col, &id) in item.get_ids().iter().enumerate() {
-                ids[offset + col] = i64::from(id);
-            }
-            for (col, &m) in item.get_attention_mask().iter().enumerate() {
-                mask[offset + col] = i64::from(m);
-            }
-        }
+    /// Scores one pair at its own length. Padding pairs to a common length costs the
+    /// padded tokens too, and more threads per pair cost processor time that a burst of recalls
+    /// does not have.
+    fn run(session: &mut Session, options: &RunOptions, pair: &Encoding) -> Result<f32> {
+        let input = |values: &[u32]| {
+            let values: Vec<i64> = values.iter().map(|&v| i64::from(v)).collect();
+            Tensor::from_array(([1, values.len()], values)).map_err(|_| unavailable())
+        };
         let outputs = session
             .run_with_options(
                 ort::inputs![
-                    "input_ids" => Tensor::from_array(([b, max_len], ids)).map_err(|_| unavailable())?,
-                    "attention_mask" => Tensor::from_array(([b, max_len], mask)).map_err(|_| unavailable())?
+                    "input_ids" => input(pair.get_ids())?,
+                    "attention_mask" => input(pair.get_attention_mask())?
                 ],
                 options,
             )
@@ -312,14 +275,14 @@ impl TextReranker {
         let (shape, values) = outputs["logits"]
             .try_extract_tensor::<f32>()
             .map_err(|_| unavailable())?;
-        batch_logits(shape.as_ref(), values, b)
+        logit(shape.as_ref(), values)
     }
 
     /// Raw logits in the supplied order; no sorting, cutoff, category decisions,
     /// or media handling. Caller owns typed routing and the remaining budget.
     /// Checks surround tokenization; ORT inference is terminated at the deadline.
     /// Expiry/failure discards every partial score. A later call gets fresh options.
-    /// `lock_wait` receives the time spent waiting for the shared session.
+    /// `lock_wait` receives the time until the first session was free for this request.
     pub fn score(
         &self,
         query: &str,
@@ -331,7 +294,6 @@ impl TextReranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        // Tokenize outside the session lock so concurrent callers do not hold ORT idle.
         let mut encoded = Vec::with_capacity(documents.len());
         for document in documents {
             check(deadline)?;
@@ -344,38 +306,47 @@ impl TextReranker {
             );
         }
         check(deadline)?;
-        let lengths: Vec<usize> = encoded.iter().map(|e| e.len()).collect();
-        let batches = partition_batches(&lengths);
-
-        let slices = scoring_slices(&batches, &lengths);
         *lock_wait = Duration::ZERO;
+        let request = self.lanes.requests.fetch_add(1, Ordering::Relaxed);
+        let (at, waited) = (Instant::now(), OnceLock::new());
+        let next = AtomicUsize::new(0);
         let result = memento_embedding::run_until(Some(deadline), |options| {
-            let mut scores = vec![0.0f32; documents.len()];
-            let mut remaining = slices.as_slice();
-            while !remaining.is_empty() {
-                let waiting = Instant::now();
-                let turn = self.turns.enter(deadline);
-                *lock_wait += waiting.elapsed();
-                let _turn = turn?;
-                let mut session = self.session.lock().map_err(|_| unavailable())?;
-                let mut used = 0;
-                while let Some(&(batch, max_len)) = remaining.first() {
-                    let b = batch.len();
-                    if used > 0 && used + b * max_len > SLICE_TOKENS {
-                        break;
+            let part = || {
+                let mut scored = Vec::new();
+                while let i = next.fetch_add(1, Ordering::Relaxed)
+                    && let Some(pair) = encoded.get(i)
+                {
+                    let score = self.lanes.with((request, i), deadline, |session| {
+                        waited.get_or_init(|| at.elapsed());
+                        Self::run(session, options, pair)
+                    });
+                    if score.is_err() {
+                        // No score is of use without the others.
+                        next.store(encoded.len(), Ordering::Relaxed);
                     }
-                    used += b * max_len;
-                    remaining = &remaining[1..];
-                    check(deadline)?;
-                    let out = self.run_batch(&mut session, options, &encoded, batch, max_len)?;
-                    for (&idx, logit) in batch.iter().zip(out) {
-                        scores[idx] = logit;
-                    }
+                    scored.push((i, score?));
                 }
+                Ok::<_, Error>(scored)
+            };
+            let scored = thread::scope(|scope| {
+                // Without another thread this one scores the passages alone.
+                let others: Vec<_> = (1..self.count.min(encoded.len()))
+                    .filter_map(|_| thread::Builder::new().spawn_scoped(scope, part).ok())
+                    .collect();
+                let mut scored = part()?;
+                for other in others {
+                    scored.extend(other.join().map_err(|_| unavailable())??);
+                }
+                Ok::<_, Error>(scored)
+            })?;
+            let mut scores = vec![0.; encoded.len()];
+            for (i, score) in scored {
+                scores[i] = score;
             }
-            check(deadline)?;
             Ok(scores)
-        })
+        });
+        *lock_wait = waited.into_inner().unwrap_or_else(|| at.elapsed());
+        let result = result
         .map_err(|_| unavailable())?;
         check(deadline)?;
         result
@@ -395,77 +366,57 @@ mod tests {
         assert!(validate("query", &[], future).is_ok());
     }
     #[test]
-    fn preserves_identity_logits_and_rejects_wrong_shape_or_nonfinite_output() {
-        assert_eq!(batch_logits(&[1, 1], &[-6.4651623], 1).unwrap(), vec![-6.4651623]);
-        assert_eq!(batch_logits(&[2, 1], &[-6.4651623, 5.21], 2).unwrap(), vec![-6.4651623, 5.21]);
-        assert!(batch_logits(&[1], &[1.], 1).is_err());
-        assert!(batch_logits(&[2, 1], &[1.], 2).is_err());
-        assert!(batch_logits(&[1, 1], &[f32::NAN], 1).is_err());
-        assert!(batch_logits(&[1, 1], &[f32::INFINITY], 1).is_err());
-        assert!(batch_logits(&[1, 1], &[], 1).is_err());
-    }
-    #[test]
-    fn partitions_passages_into_length_similar_micro_batches() {
-        // Similar lengths stay in one batch; outlier long passage splits cleanly.
-        assert_eq!(partition_batches(&[40, 52, 48, 45]), vec![vec![0, 3, 2, 1]]);
-        assert_eq!(
-            partition_batches(&[30, 420, 45, 50, 390]),
-            vec![vec![0, 2, 3], vec![4, 1]]
-        );
-        assert!(partition_batches(&[]).is_empty());
-    }
-    #[test]
-    fn slices_keep_padding_indices_and_non_singleton_rows() {
-        for count in 1..=MAX_CANDIDATES {
-            for width in [37, 128, 160, 255, 256, 257, 511, 512] {
-                let mut lengths = vec![width - 11; count];
-                lengths[0] = width;
-                let batches = partition_batches(&lengths);
-                let slices = scoring_slices(&batches, &lengths);
-                let mut ids = Vec::new();
-                for (batch, padded) in slices {
-                    assert_eq!(padded, width);
-                    assert!(batch.len() > 1 || count == 1);
-                    assert!(batch.len() * padded <= SLICE_TOKENS || batch.len() == 3);
-                    ids.extend_from_slice(batch);
-                }
-                assert_eq!(ids, batches[0]);
-            }
-        }
+    fn preserves_identity_logit_and_rejects_wrong_shape_or_nonfinite_output() {
+        assert_eq!(logit(&[1, 1], &[-6.4651623]).unwrap(), -6.4651623);
+        assert!(logit(&[1], &[1.]).is_err());
+        assert!(logit(&[2, 1], &[1., 2.]).is_err());
+        assert!(logit(&[1, 1], &[f32::NAN]).is_err());
+        assert!(logit(&[1, 1], &[f32::INFINITY]).is_err());
+        assert!(logit(&[1, 1], &[]).is_err());
     }
 
     #[test]
-    fn scorer_yields_to_waiters_and_removes_timed_out_requests() {
-        let turns = Turns::default();
+    fn sessions_go_to_the_oldest_request_and_a_timed_out_one_leaves_the_line() {
+        let lanes = Lanes::new(vec![0]);
         let until = Instant::now() + Duration::from_secs(5);
-        let first = turns.enter(until).unwrap();
-        let done = AtomicBool::new(false);
+        let order = Mutex::new(Vec::new());
         thread::scope(|scope| {
-            scope.spawn(|| {
-                assert!(turns.enter(Instant::now() + Duration::from_millis(10)).is_err());
-            }).join().unwrap();
-            assert_eq!(turns.line.lock().unwrap().len(), 1);
-            scope.spawn(|| {
-                let _turn = turns.enter(until).unwrap();
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-            while turns.line.lock().unwrap().len() != 2 {
-                assert!(Instant::now() < until);
-                thread::yield_now();
-            }
-            drop(first);
-            let _second = turns.enter(until).unwrap();
-            assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+            let hold = |_: &mut i32| {
+                let soon = Instant::now() + Duration::from_millis(10);
+                assert!(lanes.with((0, 0), soon, |_| Ok(())).is_err());
+                // The younger request asks first; the older one is served first.
+                for (waiting, request) in [(1, 9), (2, 3)] {
+                    let (lanes, order) = (&lanes, &order);
+                    scope.spawn(move || {
+                        lanes.with((request, 0), until, |_| {
+                            order.lock().unwrap().push(request);
+                            Ok(())
+                        })
+                    });
+                    while lanes.state.lock().unwrap().1.len() != waiting {
+                        assert!(Instant::now() < until);
+                        thread::yield_now();
+                    }
+                }
+                Ok(())
+            };
+            lanes.with((1, 0), until, hold).unwrap();
         });
-        assert!(turns.line.lock().unwrap().is_empty());
+        assert_eq!(order.into_inner().unwrap(), [3, 9]);
+        assert!(lanes.state.lock().unwrap().1.is_empty());
+        // A failed run gives its session back.
+        assert!(lanes.with((1, 0), until, |_| Err::<(), _>(unavailable())).is_err());
+        let panics = || lanes.with((2, 0), until, |_| -> Result<()> { panic!("inside a run") });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(panics)).is_err());
+        assert!(lanes.with((3, 0), until, |_| Ok(())).is_ok());
     }
     #[test]
     fn incomplete_explicit_cache_fails_without_preparing_or_writing_assets() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(TextReranker::load(dir.path(), Path::new("missing-runtime"), 1).is_err());
-        for threads in [0, 9] {
+        assert!(TextReranker::load(dir.path(), Path::new("missing-runtime"), 1, 1).is_err());
+        for (lanes, threads) in [(1, 0), (1, 9), (0, 1), (9, 1)] {
             assert!(matches!(
-                TextReranker::load(dir.path(), Path::new("missing-runtime"), threads),
+                TextReranker::load(dir.path(), Path::new("missing-runtime"), lanes, threads),
                 Err(Error::Validation(_))
             ));
         }
@@ -473,38 +424,43 @@ mod tests {
     }
     #[test]
     #[ignore = "requires explicitly supplied pinned local model assets and ORT; no download"]
-    fn pinned_model_slices_preserve_original_batch_scores() {
+    fn pinned_model_pairs_score_as_in_one_padded_batch() {
         let root = std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").unwrap();
         let runtime = std::env::var_os("MEMENTO_ORT_LIBRARY").unwrap();
-        let scorer = TextReranker::load(Path::new(&root), Path::new(&runtime), 4).unwrap();
+        let scorer = TextReranker::load(Path::new(&root), Path::new(&runtime), 6, 1).unwrap();
         let passages: Vec<_> = (1..=10)
             .map(|i| format!("Entry {i}. {}", "Berlin population by district. ".repeat(i)))
             .collect();
-        for (n, count) in [(20, 9), (68, 10)] {
+        let docs: Vec<_> = passages.iter().map(String::as_str).collect();
+        for n in [1, 20, 68] {
             let query = "Which district has the most residents? ".repeat(n);
-            let docs: Vec<_> = passages[..count].iter().map(String::as_str).collect();
-            let encoded: Vec<_> = docs.iter()
+            let pairs: Vec<_> = docs
+                .iter()
                 .map(|&doc| scorer.tokenizer.encode((query.as_str(), doc), true).unwrap())
                 .collect();
-            let lengths: Vec<_> = encoded.iter().map(Encoding::len).collect();
-            let batches = partition_batches(&lengths);
-            assert!(scoring_slices(&batches, &lengths).len() > batches.len());
-            let mut original = vec![0.; count];
-            for batch in &batches {
-                let logits = scorer.run_batch(
-                    &mut scorer.session.lock().unwrap(),
-                    &RunOptions::new().unwrap(),
-                    &encoded,
-                    batch,
-                    lengths[*batch.last().unwrap()],
-                ).unwrap();
-                for (&i, logit) in batch.iter().zip(logits) {
-                    original[i] = logit;
-                }
-            }
+            let width = pairs.iter().map(Encoding::len).max().unwrap();
+            let padded = |values: fn(&Encoding) -> &[u32], pad: i64| {
+                let rows = pairs.iter().flat_map(|pair| {
+                    let row = values(pair).iter().map(|&v| i64::from(v));
+                    row.chain(std::iter::repeat(pad)).take(width)
+                });
+                Tensor::from_array(([docs.len(), width], rows.collect::<Vec<_>>())).unwrap()
+            };
+            let mut session = scorer.lanes.state.lock().unwrap().0.pop().unwrap();
+            let outputs = session
+                .run(ort::inputs![
+                    "input_ids" => padded(Encoding::get_ids, 1),
+                    "attention_mask" => padded(Encoding::get_attention_mask, 0)
+                ])
+                .unwrap();
+            let batch = outputs["logits"].try_extract_tensor::<f32>().unwrap().1.to_vec();
+            drop(outputs);
+            scorer.lanes.state.lock().unwrap().0.push(session);
             let deadline = Instant::now() + Duration::from_secs(90);
-            let split = scorer.score(&query, &docs, deadline, &mut Duration::default()).unwrap();
-            assert_eq!(original, split);
+            let single = scorer.score(&query, &docs, deadline, &mut Duration::default()).unwrap();
+            let apart = batch.iter().zip(&single).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            eprintln!("width {width}: largest difference {apart:e}");
+            assert!(apart < 1e-4, "{batch:?} {single:?}");
         }
     }
 
@@ -514,7 +470,7 @@ mod tests {
         let root =
             std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").expect("explicit test assets");
         let runtime = std::env::var_os("MEMENTO_ORT_LIBRARY").expect("explicit pinned runtime");
-        let scorer = TextReranker::load(Path::new(&root), Path::new(&runtime), 1).unwrap();
+        let scorer = TextReranker::load(Path::new(&root), Path::new(&runtime), 1, 1).unwrap();
         let query = "How many people live in Berlin?";
         let documents = [
             "Berlin had a population of 3,520,031 registered inhabitants in an area of 891.82 square \
@@ -536,47 +492,20 @@ mod tests {
             .tokenizer
             .encode((query, documents[0]), true)
             .unwrap();
-        let n = encoded.len();
-        let ids: Vec<i64> = encoded.get_ids().iter().map(|v| i64::from(*v)).collect();
-        let mask: Vec<i64> = encoded
-            .get_attention_mask()
-            .iter()
-            .map(|v| i64::from(*v))
-            .collect();
         // The shared deadline helper (also used by the query encoder) terminates a real
         // ORT run whose deadline has passed: it fails instead of running to completion.
         {
-            let mut session = scorer.session.lock().unwrap();
-            let terminated = memento_embedding::run_until(Some(Instant::now()), |options| {
-                session
-                    .run_with_options(
-                        ort::inputs![
-                            "input_ids" => Tensor::from_array(([1, n], ids.clone())).unwrap(),
-                            "attention_mask" => Tensor::from_array(([1, n], mask.clone())).unwrap()
-                        ],
-                        options,
-                    )
-                    .is_err()
-            })
-            .unwrap();
-            assert!(terminated, "an expired deadline must terminate the ORT run");
+            let mut session = scorer.lanes.state.lock().unwrap();
+            let mut run = |until| {
+                memento_embedding::run_until(Some(until), |options| {
+                    TextReranker::run(&mut session.0[0], options, &encoded).is_ok()
+                })
+                .unwrap()
+            };
+            assert!(!run(Instant::now()), "an expired deadline must terminate the ORT run");
             // A future deadline leaves the run alone, and fresh options per call mean the
             // earlier termination never reaches it.
-            let completed = memento_embedding::run_until(
-                Some(Instant::now() + Duration::from_secs(30)),
-                |options| {
-                    session
-                        .run_with_options(
-                            ort::inputs![
-                                "input_ids" => Tensor::from_array(([1, n], ids)).unwrap(),
-                                "attention_mask" => Tensor::from_array(([1, n], mask)).unwrap()
-                            ],
-                            options,
-                        )
-                        .is_ok()
-                },
-            )
-            .unwrap();
+            let completed = run(Instant::now() + Duration::from_secs(30));
             assert!(completed, "a run inside its deadline must complete");
         }
         assert!(
@@ -596,7 +525,7 @@ mod tests {
     }
     #[test]
     #[ignore = "requires explicitly supplied pinned local model assets and ORT; no download"]
-    fn pinned_model_threads_keep_scores() {
+    fn pinned_model_lanes_and_threads_keep_scores() {
         let root =
             std::env::var_os("MEMENTO_TEXT_RERANKER_TEST_ASSETS").expect("explicit test assets");
         let runtime = std::env::var_os("MEMENTO_ORT_LIBRARY").expect("explicit pinned runtime");
@@ -617,9 +546,9 @@ mod tests {
             .collect();
         let documents: Vec<&str> = documents.iter().map(String::as_str).collect();
         let deadline = || Instant::now() + Duration::from_secs(120);
-        let one = TextReranker::load(Path::new(&root), Path::new(&runtime), 1).unwrap();
-        for threads in [2, 4] {
-            let many = TextReranker::load(Path::new(&root), Path::new(&runtime), threads).unwrap();
+        let one = TextReranker::load(Path::new(&root), Path::new(&runtime), 1, 1).unwrap();
+        for (lanes, threads) in [(1, 4), (2, 3), (6, 1)] {
+            let many = TextReranker::load(Path::new(&root), Path::new(&runtime), lanes, threads).unwrap();
             for query in queries {
                 let started = Instant::now();
                 let a = one
