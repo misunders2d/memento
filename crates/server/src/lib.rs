@@ -249,11 +249,21 @@ impl LateMessages {
 impl AppState {
     pub fn new(store: Arc<Store>) -> Result<Self> {
         let graph = Graph::new(store.clone());
+        let mut processing = Processing::new(graph.clone());
+        let pause = std::env::var_os("MEMENTO_HISTORY_PAUSE_AT");
+        let resume = std::env::var_os("MEMENTO_HISTORY_RESUME_AT");
+        if pause.is_some() || resume.is_some() {
+            let setting = |value: Option<std::ffi::OsString>| {
+                value.and_then(|v| v.to_str()?.parse::<i64>().ok())
+                    .ok_or(Error::Validation("set both history limits to positive integers"))
+            };
+            processing = processing.with_history_limits(setting(pause)?, setting(resume)?)?;
+        }
         let processing_watch = Arc::new(processing_watch::Watch::new(&store)?);
         let status_counts = Arc::new(status_counts::StatusCounts::load(&store));
         Ok(Self {
             store,
-            processing: Processing::new(graph.clone()),
+            processing,
             graph,
             recall: None,
             assets: Arc::new(ClientAssets::build()?),

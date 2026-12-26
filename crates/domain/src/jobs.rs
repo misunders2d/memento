@@ -163,9 +163,15 @@ impl Queue {
     /// words said last, not to the job added first. A job that was already tried waits for the
     /// other turns, in which the longest waiting job is next, so nothing is left behind.
     pub fn claim(&self, kinds: &[String], exclude: &[String]) -> Result<Option<Job>> {
+        self.claim_ordered(kinds, exclude, false)
+    }
+    pub(crate) fn claim_ordered(&self, kinds: &[String], exclude: &[String], prioritize: bool) -> Result<Option<Job>> {
         if kinds.is_empty() {
             return Ok(None);
         }
+        let priority = if prioritize && kinds == ["extract"] {
+            "coalesce(json_extract(payload,'$.admission_class'),0),"
+        } else { "" };
         let latest = kinds == ["extract"]
             && self.extractions.fetch_add(1, Ordering::Relaxed) % LONGEST_WAIT_EVERY
                 != LONGEST_WAIT_EVERY - 1;
@@ -184,7 +190,7 @@ impl Queue {
                     AND available_at<=?2) OR (state='leased' AND lease_until<=?2)) AND id NOT IN (SELECT value \
                     FROM json_each(?3)) AND NOT (kind='consolidate' AND EXISTS (SELECT 1 FROM jobs live WHERE \
                     live.kind='consolidate' AND live.state='leased' AND live.lease_until>?2)) ORDER BY \
-                    {order}available_at,id LIMIT 1"),
+                    {priority}{order}available_at,id LIMIT 1"),
                 params![encode_json(&json!(kinds))?, now, encode_json(&json!(exclude))?],
             )?;
             if let Some(row) = &row {

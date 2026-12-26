@@ -1,4 +1,7 @@
 //! Existing host-runner scheduling, grounding and leased completion protocol.
+#[path = "history_admission.rs"]
+mod history_admission;
+use history_admission::{Admission, Gate};
 use crate::util::*;
 use crate::{
     Graph,
@@ -165,6 +168,7 @@ pub struct Processing {
     pub consolidator: Consolidator,
     refresh: Arc<importance::ContinuousRefresh>,
     pending: Arc<std::sync::Mutex<Arc<consolidation::PendingCut>>>,
+    admission: Option<Arc<Gate>>,
 }
 /// Failing preparations one claim may set aside before it stops claiming (recheck-B #5).
 pub const PREP_FAILURES_PER_CLAIM: usize = 4;
@@ -302,6 +306,7 @@ impl Processing {
         {
             return Err(Error::Validation("Invalid processing pool page"));
         }
+        let admission = self.admission(Utc::now())?;
         self.graph.store.read(|tx| {
             let db = tx.sql();
             let mut items = match request.kind.as_str() {
@@ -384,9 +389,11 @@ impl Processing {
                 });
             }
             result["lease_seconds"] = json!(self.queue.lease_seconds);
-            result["eligible_extract_conversations"] = json!(db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
+            result["eligible_extract_conversations"] = if let Some(admission) = admission {
+                json!(admission.eligible())
+            } else { json!(db.query_row(&format!("SELECT count(*) {PROGRESS} WHERE p.latest_seq>p.seq AND \
                 p.latest_seq>coalesce(h.live_seq,p.seq) AND (p.compact_through>coalesce(h.live_seq,p.seq) \
-                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,i64>(0))?);
+                OR julianday(p.latest_at)<=julianday(?))"),[format_time(Utc::now()-Duration::minutes(30))],|row|row.get::<_,i64>(0))?) };
             result["ready_jobs"] = json!(rows(db,"SELECT kind,count(*) AS count FROM jobs WHERE kind IN ('extract','consolidate') AND \
                 ((state='pending' AND available_at<=?1) OR (state='leased' AND lease_until<=?1)) GROUP BY \
                 kind",[timestamp()])?);
@@ -415,8 +422,19 @@ impl Processing {
             consolidator: Consolidator::new(graph.clone()),
             refresh: Arc::default(),
             pending: Arc::default(),
+            admission: None,
             graph,
         }
+    }
+    pub fn with_history_limits(mut self, pause: i64, resume: i64) -> Result<Self> {
+        self.admission = Some(Arc::new(Gate::new(pause, resume)?));
+        Ok(self)
+    }
+    pub fn history_admission(&self) -> Option<Value> {
+        self.admission.as_ref().map(|gate| gate.status())
+    }
+    fn admission(&self, instant: DateTime<Utc>) -> Result<Option<Admission>> {
+        self.admission.as_ref().map(|gate| gate.observe(&self.graph.store, instant)).transpose()
     }
     pub fn with_discovery(mut self, provider: Arc<dyn DiscoveryProvider>) -> Self {
         self.consolidator = self.consolidator.with_discovery(provider);
@@ -595,11 +613,12 @@ impl Processing {
         } else {
             None
         };
+        let admission = self.admission(instant)?;
         let schedule = || -> Result<bool> {
             let mut lap = std::time::Instant::now();
             let mut refresh = false;
             let due = self.graph.store.write(|tx| {
-                enqueue_extract(tx, instant)?;
+                enqueue_extract(tx, instant, admission.as_ref())?;
                 enqueue_night(
                     tx,
                     instant,
@@ -655,7 +674,7 @@ impl Processing {
                 }
                 let Some(job) = self
                     .queue
-                    .claim(&[kind.into()], &excluded)
+                    .claim_ordered(&[kind.into()], &excluded, admission.is_some())
                     .inspect_err(|_| withhold(&held))?
                 else {
                     break;
@@ -1160,10 +1179,10 @@ fn ascii_json(value: &Value) -> Result<String> {
     }
     Ok(out)
 }
-fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
+fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>, admission: Option<&Admission>) -> Result<()> {
     let last = one(
         tx.sql(),
-        "SELECT json_extract(payload,'$.order') AS admission_order FROM jobs WHERE kind='extract' \
+        "SELECT json_extract(payload,'$.order') AS admission_order,json_extract(payload,'$.admission_position') AS position FROM jobs WHERE kind='extract' \
         ORDER BY rowid DESC LIMIT 1",
         [],
     )?;
@@ -1175,24 +1194,31 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
     } else {
         "oldest"
     };
-    let ordering = if order == "newest" {
+    let ordering = if admission.is_some() { "p.rowid" } else if order == "newest" {
         "p.latest_seq DESC"
     } else {
         "(SELECT e.seq FROM episodes e WHERE e.source=p.source AND \
             e.conversation_id=p.conversation_id AND e.seq>coalesce(h.live_seq,p.seq) ORDER BY e.seq \
             LIMIT 1)"
     };
-    let groups = rows(
+    let mut groups = rows(
         tx.sql(),
         &format!(
             "SELECT \
-        p.source,p.conversation_id,p.latest_seq,p.latest_at,p.compact_through,coalesce(h.live_seq,p.seq) \
+        p.rowid AS position,p.source,p.conversation_id,p.latest_seq,p.latest_at,p.compact_through,coalesce(h.live_seq,p.seq) \
         AS cursor,coalesce(h.live_offset,p.offset) AS offset,(h.source IS NOT NULL) AS live \
         {PROGRESS} WHERE p.latest_seq>p.seq AND p.latest_seq>coalesce(h.live_seq,p.seq) ORDER BY \
         {ordering}"
         ),
         [],
     )?;
+    if let Some(gate) = admission {
+        let previous = last.as_ref().and_then(|row| row["position"].as_i64()).unwrap_or(0);
+        groups.retain(|g| gate.class(g, instant).is_some());
+        // Within each class rotate after the last admitted conversation,
+        // even across a restart or when a long import needs many batches.
+        groups.sort_by_key(|g| (gate.class(g, instant), g["position"].as_i64().unwrap() <= previous));
+    }
     for group in groups {
         let source = get_str(&group, "source")?;
         let conversation = get_str(&group, "conversation_id")?;
@@ -1314,6 +1340,10 @@ fn enqueue_extract(tx: &WriteTxn, instant: DateTime<Utc>) -> Result<()> {
             return Ok(());
         }
         payload["order"] = json!(order);
+        if let Some(gate) = admission {
+            payload["admission_class"] = json!(gate.class(&group, instant));
+            payload["admission_position"] = group["position"].clone();
+        }
         Queue::insert(tx, &key, "extract", &payload)?;
         return Ok(());
     }
