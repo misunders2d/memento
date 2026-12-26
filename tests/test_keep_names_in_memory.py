@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import sqlite3
 from pathlib import Path
@@ -13,7 +14,7 @@ spec.loader.exec_module(keep)
 @pytest.fixture
 def database(tmp_path):
     file = tmp_path / "memory.sqlite"
-    with sqlite3.connect(file) as db:
+    with contextlib.closing(sqlite3.connect(file)) as db, db:
         if not any(name == "ENABLE_DBSTAT_VTAB" for (name,) in db.execute("PRAGMA compile_options")):
             pytest.skip("this SQLite has no dbstat")
         db.execute("PRAGMA journal_mode=WAL")
@@ -27,40 +28,43 @@ def database(tmp_path):
 
 
 def size(file, *names):
-    with sqlite3.connect(file) as db:
+    with contextlib.closing(sqlite3.connect(file)) as db:
         return sum(db.execute("SELECT sum(pgsize) FROM dbstat WHERE name=?", (n,)).fetchone()[0] for n in names)
 
 
-def test_reads_the_small_tables_with_their_indexes_and_no_message(database):
-    read, _, unfinished = keep.read(database)
-    assert read == size(database, "node_versions", "by_name", "candidates")
+def test_finds_the_small_tables_with_their_indexes_and_no_message(database):
+    pages, page, _, unfinished = keep.walk(database)
+    assert len(pages) * page == size(database, "node_versions", "by_name", "candidates")
+    assert len(set(pages)) == len(pages)
     assert unfinished == []
 
 
-def test_a_transaction_ends_at_its_limit_and_is_tried_again(database, monkeypatch):
-    # A clock that moves 10 ms at each look: 1,000 pages do not fit into one short transaction.
-    now = [0.0]
-
-    def clock():
-        now[0] += 0.01
-        return now[0]
-
-    monkeypatch.setattr(keep.time, "monotonic", clock)
-    monkeypatch.setattr(keep.time, "sleep", lambda _: None)
-    _, longest, unfinished = keep.read(database, one=0.05)
+def test_a_transaction_ends_at_its_limit_and_the_table_waits(database):
+    # Nothing fits into no time: each table is given up after two tries that got equally far.
+    pages, _, longest, unfinished = keep.walk(database, one=0)
+    assert sorted(unfinished) == ["by_name", "candidates", "node_versions"]
+    assert 0 < len(pages) <= 3 * keep.LOOK
     assert longest < 0.1
-    assert unfinished
 
 
 def test_stops_when_the_tables_are_not_small_any_more(database):
-    read, _, unfinished = keep.read(database, most=100_000)
-    assert "too much" in unfinished
-    assert read < size(database, "node_versions", "by_name", "candidates")
+    *_, unfinished = keep.walk(database, most=100_000)
+    assert unfinished[-1] == "too much"
 
 
-def test_holds_no_transaction_and_changes_nothing_after_a_round(database):
+def test_reads_the_pages_again_from_the_file(database, monkeypatch):
+    seen = []
+    pread = keep.os.pread
+    monkeypatch.setattr(keep.os, "pread", lambda file, size, at: seen.append((at, len(got := pread(file, size, at)))) or got)
+    keep.touch(database, [1, 3], 4096)
+    assert seen == [(0, 4096), (8192, 4096)]
+
+
+def test_holds_no_transaction_after_a_round_and_changes_nothing(database):
     before = database.read_bytes()
-    keep.read(database)
-    with sqlite3.connect(database, timeout=0.1) as db:
+    keep.walk(database)
+    with contextlib.closing(sqlite3.connect(database, timeout=0.1)) as db:
+        db.execute("INSERT INTO node_versions(name) VALUES('new')")
+        db.rollback()
         assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
     assert database.read_bytes() == before

@@ -10,7 +10,8 @@ ExecStart=/usr/bin/python3 -I /usr/local/sbin/memento-keep-names.py /opt/memento
 Restart=always
 RestartSec=60
 Nice=10
-CPUQuota=20%
+# Recalls go first at the disk, where its scheduler knows such classes.
+IOSchedulingClass=idle
 NoNewPrivileges=yes
 PrivateNetwork=yes
 ProtectHome=yes
