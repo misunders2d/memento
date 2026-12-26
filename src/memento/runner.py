@@ -232,11 +232,22 @@ def check_cli(command, preset):
     return [str(Path(executable).absolute())]
 
 
-def parse_result(raw, preset):
+def numeric_counters(counters, source, names):
+    if counters is None or not isinstance(source, dict):
+        return
+    with contextlib.suppress(Exception):
+        for name, field in names.items():
+            value = source.get(field)
+            if type(value) is int and 0 <= value < 2**63:
+                counters[name] = value
+
+
+def parse_result(raw, preset, counters=None):
     """Read authoritative native envelopes, never eval or recover arbitrary prose."""
     try:
         if preset == 'claude':
             envelope = decode(raw)
+            numeric_counters(counters, envelope, {'api_ms': 'duration_api_ms', 'turns': 'num_turns'})
             if not isinstance(envelope, dict) or envelope.get('is_error') or envelope.get('subtype') != 'success':
                 raise ValueError('unsuccessful result')
             value = envelope.get('structured_output')
@@ -641,6 +652,7 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
     service = Service(config['url'], timeout=SAVE_SECONDS)
     claim_service = Service(config['url'], timeout=CLAIM_SECONDS)
     lane_services = {}
+    timing = os.environ.get('MEMENTO_RUNNER_TIMING') == '1'
     unanswered_claims = 0
     attempted = {}
     failures = 0
@@ -666,6 +678,8 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
                     if len(free) < len(KINDS):
                         # Old servers know no kinds filter; the full request keeps its old shape.
                         request['kinds'] = free
+                    if timing and not unanswered_claims:
+                        claim_start = time.monotonic_ns()
                     try:
                         claim = claim_service.post('/work/claim', request)
                     except RunnerError as exc:
@@ -678,9 +692,13 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
                         if not timed_out(exc) or unanswered_claims >= CLAIM_ATTEMPTS:
                             raise
                         continue
-                    unanswered_claims = 0
                     compaction = None  # Persist the nudge once, not on each drain request.
                     work, seconds = claimed_work(claim, free, exclude)
+                    clock = None
+                    if timing:
+                        clock = (claim_start, (time.monotonic_ns() - claim_start) // 1_000_000,
+                                 unanswered_claims, len(work))
+                    unanswered_claims = 0
                     if 'backlog' in claim:
                         print(encode({'backlog': claim['backlog']}).decode('utf-8'), flush=True)
                     for kind in free:
@@ -692,7 +710,7 @@ def legacy_tick(config, compaction=None, *, consolidate_now=False):
                             lane_services[kind] = (service if not lane_services else
                                                    Service(config['url'], timeout=SAVE_SECONDS))
                         running[kind] = (pool.submit(process_work, config, lane_services[kind], items, seconds,
-                                                     command, cancel), [item['id'] for item in items])
+                                                     command, cancel, clock), [item['id'] for item in items])
                 if not running:
                     return 1 if failures else 0
                 done, _ = concurrent.futures.wait([future for future, _ in running.values()],
@@ -797,7 +815,7 @@ def rejection_diagnostics(exception):
     return fields
 
 
-def process_work(config, service, work, seconds, command, cancel=None):
+def process_work(config, service, work, seconds, command, cancel=None, clock=None):
     """Run one extraction alongside one consolidation; same-kind work stays sequential.
 
     A shared cancel event lets the tick coordinator stop this batch together with
@@ -827,7 +845,7 @@ def process_work(config, service, work, seconds, command, cancel=None):
             items = [item for item in work if item['kind'] == kind]
             lane_service = service if index == 0 else Service(config['url'], timeout=SAVE_SECONDS)
             lane = threading.Thread(target=process_lane, name='memento-' + kind, daemon=True,
-                                    args=(config, lane_service, items, command, leases, cancel, outcomes))
+                                    args=(config, lane_service, items, command, leases, cancel, outcomes, clock))
             lane.start()
             started.append(lane)
         for lane in started:
@@ -857,26 +875,69 @@ def timed_out(exception):
     return isinstance(cause, TimeoutError)
 
 
-def save_work(service, command):
+def save_work(service, command, counters=None):
     """Complete one job. After a timeout, ask whether the service saved it anyway."""
     try:
         service.post('/work/complete', command)
     except RunnerError as exc:
         if not timed_out(exc):
             raise
+        if counters is not None:
+            counters['status_checks'] = 1
         with contextlib.suppress(RunnerError):
             if service.post('/work', {'action': 'status', 'command': {'id': command['id']}}).get('state') == 'done':
                 return
         raise
 
 
-def process_lane(config, service, items, command, leases, cancel, outcomes):
+@contextlib.contextmanager
+def timed_stage(counters, key):
+    if counters is None:
+        yield
+        return
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        counters[key] = (time.monotonic_ns() - started) // 1_000_000
+
+
+def log_attempt(clock, counters, item, output, usage, error):
+    """Only numeric measurements. Never serialize an input, output or usage object."""
+    started, claim_ms, retries, jobs = clock
+    consolidation = item['kind'] == 'consolidate'
+    counters.update(claim_ms=claim_ms, claim_retries=retries, shared_claim=int(jobs > 1),
+                    claim_jobs=jobs, consolidation=int(consolidation),
+                    total_ms=(time.monotonic_ns() - started) // 1_000_000,
+                    failed={None: 0, 'cli_failed': 1, 'invalid_output': 2, 'service_rejected': 3}[error])
+    if consolidation:
+        candidates = item['input'].get('candidates')
+        if isinstance(candidates, list):
+            counters['candidates'] = len(candidates)
+    elif output is not None:
+        windows = output.get('windows')
+        if isinstance(windows, list) and all(isinstance(w, dict) and isinstance(w.get('candidates'), list)
+                                             for w in windows):
+            counters['candidates'] = sum(len(w['candidates']) for w in windows)
+    # Unsupported usage should never hide the rest of the timing.
+    aliases = {'input_tokens': 'input', 'output_tokens': 'output',
+               'cache_read_input_tokens': 'cacheRead', 'cache_creation_input_tokens': 'cacheWrite'}
+    numeric_counters(counters, usage, aliases)
+    numeric_counters(counters, usage, {key: key for key in aliases})
+    sys.stderr.write(encode({'runner_timing': counters}).decode('ascii') + '\n')
+    sys.stderr.flush()
+
+
+def process_lane(config, service, items, command, leases, cancel, outcomes, clock=None):
     """Sequential same-kind work. Each item's failure, lease loss or release is its own."""
     preset, failures = config['preset'], 0
     try:
         for item in items:
             ident, owner = item['id'], item['owner']
-            error = None
+            # An unexpected exception still propagates. Never log it as a commit.
+            error = 'cli_failed'
+            counters = {} if clock is not None else None
+            output = usage = None
             try:
                 if command is None or leases.is_lost(ident) or cancel.is_set():
                     raise RunnerError('cli_failed')
@@ -885,14 +946,20 @@ def process_lane(config, service, items, command, leases, cancel, outcomes):
                 # discriminator keyword, so only consolidation is natively validated.
                 schema = item['schema'] if item['kind'] == 'consolidate' else None
                 with tempfile.TemporaryDirectory(prefix='memento-task-') as directory:
-                    raw = run_process(command + preset_flags(preset, directory, schema), payload,
-                                      timeout=config['deadline_seconds'], cwd=directory,
-                                      cancelled=lambda: cancel.is_set() or leases.is_lost(ident))
-                output, model, usage = parse_result(raw, preset)
+                    with timed_stage(counters, 'model_ms'):
+                        raw = run_process(command + preset_flags(preset, directory, schema), payload,
+                                          timeout=config['deadline_seconds'], cwd=directory,
+                                          cancelled=lambda: cancel.is_set() or leases.is_lost(ident))
+                output, model, usage = parse_result(raw, preset, counters)
                 if leases.is_lost(ident):
                     raise RunnerError('cli_failed')
-                save_work(service, {'id': ident, 'owner': owner, 'agent': config['agent'],
-                                    'output': output, 'model': model, 'usage': usage})
+                if counters is not None:
+                    counters['status_checks'] = 0
+                error = 'service_rejected'
+                with timed_stage(counters, 'submit_ms'):
+                    save_work(service, {'id': ident, 'owner': owner, 'agent': config['agent'],
+                                        'output': output, 'model': model, 'usage': usage}, counters)
+                error = None
             except (RunnerError, OSError, ValueError) as exc:
                 error = str(exc) if isinstance(exc, RunnerError) else 'cli_failed'
                 if error not in ('cli_failed', 'invalid_output', 'service_rejected'):
@@ -907,6 +974,9 @@ def process_lane(config, service, items, command, leases, cancel, outcomes):
                           file=sys.stderr, flush=True)
             finally:
                 leases.remove(ident)
+                if counters is not None:
+                    with contextlib.suppress(Exception):
+                        log_attempt(clock, counters, item, output, usage, error)
         outcomes.append((failures, None))
     except BaseException as exc:
         # Never swallowed: the caller re-raises after the other lane has finished.

@@ -1986,3 +1986,135 @@ def test_owner_import_reports_fresh_host_drive_prerequisite_and_help(tmp_path, m
     monkeypatch.setattr(runner.os, 'lstat', lambda _path: None)
     monkeypatch.setattr(runner.subprocess, 'call', lambda _argv: 2)
     assert runner.main(['import', '20261115T023000-0123456789ab']) == 2
+
+
+def timings(capsys):
+    lines = capsys.readouterr().err.splitlines()
+    rows = [json.loads(line)['runner_timing'] for line in lines if 'runner_timing' in line]
+    assert all(type(value) is int and value >= 0 for row in rows for value in row.values())
+    return rows
+
+
+def test_runner_timing_shared_claim_retries_and_numeric_usage_only(monkeypatch, capsys):
+    monkeypatch.setenv('MEMENTO_RUNNER_TIMING', '1')
+    server = lane_server(monkeypatch, {'private-a': 'extract', 'private-b': 'consolidate'})
+    original = server.post
+    attempts = []
+
+    def post(path, value):
+        if path == '/work/claim' and not attempts:
+            attempts.append(path)
+            raise unanswered()
+        result = original(path, value)
+        for item in result.get('work', []):
+            item['input']['candidates'] = ['private'] * 4
+        return result
+
+    server.post = post
+    usage = {'input_tokens': 11, 'output_tokens': 0, 'cache_read_input_tokens': 3,
+             'cache_creation_input_tokens': True, 'private': 999}
+    raw = runner.encode({'subtype': 'success', 'usage': usage, 'duration_api_ms': 85, 'num_turns': 1,
+                         'structured_output': {'windows': [{'candidates': []}]}})
+    monkeypatch.setattr(runner, 'run_process', lambda *a, **k: raw)
+    assert runner.legacy_tick(dict(OVERLAP_CONFIG, preset='claude')) == 0
+    results = sorted(timings(capsys), key=lambda row: row['consolidation'])
+    assert [r['candidates'] for r in results] == [0, 4]
+    assert len(server.completed) == 2
+    for row in results:
+        assert row['claim_retries'] == row['shared_claim'] == 1
+        assert row['claim_jobs'] == 2
+        assert row['status_checks'] == row['failed'] == row['output_tokens'] == 0
+        assert row['input_tokens'] == 11 and row['cache_read_input_tokens'] == 3
+        assert row['api_ms'] == 85 and row['turns'] == 1
+        assert 'cache_creation_input_tokens' not in row and 'private' not in str(row)
+        assert row['total_ms'] >= row['claim_ms'] + row['model_ms'] + row['submit_ms']
+
+
+def test_runner_timing_omp_preserves_native_usage(monkeypatch, capsys):
+    monkeypatch.setenv('MEMENTO_RUNNER_TIMING', '1')
+    server = lane_server(monkeypatch, {'job': 'extract'})
+    usage = {'input': 12, 'output': 3, 'cacheRead': 0, 'cacheWrite': 8, 'totalTokens': 23}
+    saved = []
+    original = server.post
+
+    def post(path, value):
+        if path == '/work/complete':
+            saved.append(value['usage'])
+        return original(path, value)
+
+    server.post = post
+    monkeypatch.setattr(runner, 'run_process', lambda *a, **k: assistant_events(usage=usage))
+    assert runner.legacy_tick(dict(OVERLAP_CONFIG, preset='omp')) == 0
+    row, = timings(capsys)
+    assert saved == [usage]
+    assert (row['input_tokens'], row['output_tokens']) == (12, 3)
+    assert (row['cache_read_input_tokens'], row['cache_creation_input_tokens']) == (0, 8)
+    assert 'api_ms' not in row and 'turns' not in row and 'totalTokens' not in row
+
+
+@pytest.mark.parametrize('failure', [0, 1, 2, 3])
+def test_runner_timing_includes_lost_model_time_and_timeout_probe(monkeypatch, capsys, failure):
+    monkeypatch.setenv('MEMENTO_RUNNER_TIMING', '1')
+    server = lane_server(monkeypatch, {'job': 'extract'})
+    original = server.post
+    elapsed = [0]
+    monkeypatch.setattr(runner.time, 'monotonic_ns', lambda: elapsed[0] * 1_000_000)
+
+    def post(path, value):
+        if path == '/work/claim':
+            elapsed[0] += 3
+        if path == '/work/complete':
+            elapsed[0] += 7
+            if failure == 3:
+                raise runner.RunnerError('service_rejected')
+            original(path, value)
+            raise unanswered()
+        if path == '/work':
+            elapsed[0] += 2
+            return {'state': 'done'}
+        return original(path, value)
+
+    def generate(*args, **kwargs):
+        elapsed[0] += 123
+        if failure == 1:
+            raise runner.RunnerError('cli_failed')
+        if failure == 2:
+            return b'invalid'
+        return assistant_events('{"windows":[{"candidates":[{}]}]}', usage=None)
+
+    server.post = post
+    monkeypatch.setattr(runner, 'run_process', generate)
+    assert runner.legacy_tick(OVERLAP_CONFIG) == int(bool(failure))
+    row, = timings(capsys)
+    assert row['failed'] == failure and row['claim_ms'] == 3 and row['model_ms'] == 123
+    assert row['total_ms'] == 126 + row.get('submit_ms', 0)
+    assert 'input_tokens' not in row
+    if failure in (1, 2):
+        assert 'submit_ms' not in row and 'candidates' not in row
+    else:
+        assert row['candidates'] == 1
+        assert row['status_checks'] == int(not failure)
+        assert row['submit_ms'] == (7 if failure else 9)
+    assert len(server.releases) == int(bool(failure))
+
+
+@pytest.mark.parametrize('fault', ['off', 'usage', 'stderr'])
+def test_runner_timing_cannot_change_a_commit(monkeypatch, capsys, fault):
+    server = lane_server(monkeypatch, {'job': 'extract'})
+    monkeypatch.delenv('MEMENTO_RUNNER_TIMING', raising=False)
+    if fault != 'off':
+        monkeypatch.setenv('MEMENTO_RUNNER_TIMING', '1')
+
+    class BrokenUsage(dict):
+        def get(self, *args):
+            raise ValueError('unsupported')
+
+    monkeypatch.setattr(runner, 'run_process', lambda *a, **k: b'fixture')
+    monkeypatch.setattr(runner, 'parse_result', lambda *a: ({}, None, BrokenUsage(key=1)))
+    if fault == 'stderr':
+        def broken_write(*args):
+            raise BrokenPipeError()
+        monkeypatch.setattr(runner.sys.stderr, 'write', broken_write)
+    assert runner.legacy_tick(OVERLAP_CONFIG) == 0
+    assert server.completed == ['job'] and not server.releases
+    assert len(timings(capsys)) == int(fault == 'usage')
