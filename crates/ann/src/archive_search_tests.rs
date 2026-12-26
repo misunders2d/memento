@@ -65,7 +65,7 @@ fn an_archive_search_answers_like_one_full_search() {
             .unwrap()
     };
     for limit in [1, 8, 40, 200] {
-        let search = index.search_archive(&query, limit, Pool::Ordinary, Instant::now() + 10 * SECOND, 10 * SECOND);
+        let search = index.search_archive(&query, limit, Pool::Ordinary, Instant::now() + 10 * SECOND, Instant::now() + 10 * SECOND, 10 * SECOND);
         let (hits, searched) = search.finish();
         searched.unwrap();
         assert_eq!(hits.len(), limit.min(120));
@@ -73,7 +73,7 @@ fn an_archive_search_answers_like_one_full_search() {
     }
     // A message archived after the last save is found as well.
     messages(&store, [(500, 0.9999)]);
-    let search = index.search_archive(&query, 1, Pool::Ordinary, Instant::now() + 10 * SECOND, 10 * SECOND);
+    let search = index.search_archive(&query, 1, Pool::Ordinary, Instant::now() + 10 * SECOND, Instant::now() + 10 * SECOND, 10 * SECOND);
     assert_eq!(targets(&search.finish().0)[0].0, "chunk-500");
 }
 
@@ -82,7 +82,7 @@ fn an_archive_search_looks_quickly_first_and_every_look_improves_on_the_last() {
     let (_dir, _store, index) = archive(120);
     let (found, steps) = mpsc::channel();
     let until = Instant::now() + 10 * SECOND;
-    index.archive_steps(&axis(1.), 100, Pool::Ordinary, until, 10 * SECOND, false, &found).unwrap();
+    index.archive_steps(&axis(1.), 100, Pool::Ordinary, until, until, 10 * SECOND, false, &found).unwrap();
     drop(found);
     let steps: Vec<_> = steps.iter().map(|step| step.unwrap()).collect();
     // Before each look the caller hears the last result once more: it shows whether it still listens.
@@ -103,7 +103,7 @@ fn an_archive_search_stops_at_its_limit_and_when_its_caller_has_gone() {
     let turn = index.archive_search.lock().unwrap();
     let started = Instant::now();
     let (hits, searched) = index
-        .search_archive(&query, 2, Pool::Ordinary, started + Duration::from_millis(200), 10 * SECOND)
+        .search_archive(&query, 2, Pool::Ordinary, started + Duration::from_millis(200), started + Duration::from_millis(200), 10 * SECOND)
         .finish();
     assert!(hits.is_empty() && deadline(&searched), "{searched:?}");
     assert!(started.elapsed() < 5 * SECOND, "waited for the other search");
@@ -114,7 +114,7 @@ fn an_archive_search_stops_at_its_limit_and_when_its_caller_has_gone() {
     }
     drop(turn);
     let (hits, searched) = index
-        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, 10 * SECOND)
+        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, Instant::now() + 10 * SECOND, 10 * SECOND)
         .finish();
     searched.unwrap();
     assert_eq!(hits.len(), 2);
@@ -122,11 +122,11 @@ fn an_archive_search_stops_at_its_limit_and_when_its_caller_has_gone() {
     let building = index.cold.state.write().unwrap();
     let (found, caller) = mpsc::channel();
     drop(caller);
-    index.archive_steps(&query, 2, Pool::Ordinary, started + 60 * SECOND, 60 * SECOND, false, &found).unwrap();
+    index.archive_steps(&query, 2, Pool::Ordinary, started + 60 * SECOND, started + 60 * SECOND, 60 * SECOND, false, &found).unwrap();
     drop(building);
     // No time for even one look.
     let (found, steps) = mpsc::channel();
-    let late = index.archive_steps(&query, 2, Pool::Ordinary, Instant::now(), SECOND, false, &found);
+    let late = index.archive_steps(&query, 2, Pool::Ordinary, Instant::now(), Instant::now(), SECOND, false, &found);
     drop(found);
     assert!(deadline(&late), "{late:?}");
     assert!(steps.iter().all(|step| step.unwrap().0.is_empty()));
@@ -140,7 +140,7 @@ fn an_archive_search_reports_a_missing_or_stuck_archive_without_blocking_hot() {
     index.rebuild(Tier::Hot, &AtomicBool::new(false)).unwrap();
     let query = axis(1.);
     let (hits, searched) = index
-        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, 10 * SECOND)
+        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, Instant::now() + 10 * SECOND, 10 * SECOND)
         .finish();
     assert!(hits.is_empty());
     assert!(matches!(searched, Err(Error::Unavailable("Semantic search is not ready"))), "{searched:?}");
@@ -148,7 +148,7 @@ fn an_archive_search_reports_a_missing_or_stuck_archive_without_blocking_hot() {
     // A change the archive index cannot take in while another reader holds it.
     let reader = index.cold.state.read().unwrap();
     messages(&store, [(1, 0.9)]);
-    let search = index.search_archive(&query, 2, Pool::Ordinary, Instant::now() + Duration::from_millis(300), 10 * SECOND);
+    let search = index.search_archive(&query, 2, Pool::Ordinary, Instant::now() + Duration::from_millis(300), Instant::now() + Duration::from_millis(300), 10 * SECOND);
     index
         .snapshot_hot_until(Instant::now() + 10 * SECOND, |_, _| Ok(()), |_, ()| Ok(()))
         .unwrap();
@@ -156,7 +156,7 @@ fn an_archive_search_reports_a_missing_or_stuck_archive_without_blocking_hot() {
     assert!(hits.is_empty() && deadline(&searched), "{searched:?}");
     drop(reader);
     let (hits, searched) = index
-        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, 10 * SECOND)
+        .search_archive(&query, 2, Pool::Ordinary, Instant::now() + 10 * SECOND, Instant::now() + 10 * SECOND, 10 * SECOND)
         .finish();
     searched.unwrap();
     assert_eq!(hits[0].target, "chunk-1");
@@ -197,7 +197,7 @@ fn an_archive_search_makes_way_after_its_share_unless_it_is_alone() {
     let (_dir, _store, index) = archive(120);
     let looks = |share| {
         let (found, steps) = mpsc::channel();
-        index.archive_steps(&axis(1.), 100, Pool::Ordinary, Instant::now() + 60 * SECOND, share, false, &found).unwrap();
+        index.archive_steps(&axis(1.), 100, Pool::Ordinary, Instant::now() + 60 * SECOND, Instant::now() + 60 * SECOND, share, false, &found).unwrap();
         drop(found);
         steps.iter().map(|step| step.unwrap().1).collect::<Vec<_>>()
     };
@@ -207,7 +207,7 @@ fn an_archive_search_makes_way_after_its_share_unless_it_is_alone() {
     // Another search waits for its turn: the first look is the answer, and it says it is partial.
     let other = Counted::one(&index.archive_searches);
     assert_eq!(looks(Duration::ZERO), [false, false]);
-    let search = index.search_archive(&axis(1.), 100, Pool::Ordinary, Instant::now() + 60 * SECOND, Duration::ZERO);
+    let search = index.search_archive(&axis(1.), 100, Pool::Ordinary, Instant::now() + 60 * SECOND, Instant::now() + 60 * SECOND, Duration::ZERO);
     let (hits, searched) = search.finish();
     assert!(hits.len() == 16 && deadline(&searched), "{} {searched:?}", hits.len());
     // It has time left in its share.
@@ -225,7 +225,7 @@ fn a_search_whose_caller_left_while_it_waited_looks_no_more() {
     let search = {
         let index = index.clone();
         std::thread::spawn(move || {
-            index.archive_steps(&axis(1.), 100, Pool::Ordinary, Instant::now() + 5 * SECOND, SECOND, false, &found)
+            index.archive_steps(&axis(1.), 100, Pool::Ordinary, Instant::now() + 5 * SECOND, Instant::now() + 5 * SECOND, SECOND, false, &found)
         })
     };
     let first = (0..2).map(|_| steps.recv().unwrap().unwrap().0.len()).collect::<Vec<_>>();
@@ -239,6 +239,25 @@ fn a_search_whose_caller_left_while_it_waited_looks_no_more() {
 }
 
 #[test]
+fn an_archive_search_takes_no_closer_look_after_enough_time_if_it_found_something() {
+    let (_dir, _store, index) = archive(120);
+    let looks = |pool| {
+        let (found, steps) = mpsc::channel();
+        let begun = Instant::now();
+        index.archive_steps(&axis(1.), 100, pool, begun + 60 * SECOND, begun, 60 * SECOND, false, &found).unwrap();
+        drop(found);
+        steps.iter().map(|step| step.unwrap()).map(|(hits, last)| (hits.len(), last)).collect::<Vec<_>>()
+    };
+    assert_eq!(looks(Pool::Ordinary), [(0, false), (16, false)]);
+    let search = index.search_archive(&axis(1.), 100, Pool::Ordinary, Instant::now() + 60 * SECOND, Instant::now(), 60 * SECOND);
+    let (hits, searched) = search.finish();
+    assert!(hits.len() <= 16 && deadline(&searched), "{} {searched:?}", hits.len());
+    // Nothing in this archive belongs to a memory: every look is taken.
+    let nothing = looks(Pool::Historical);
+    assert!(nothing.len() == 14 && nothing.iter().all(|(hits, _)| *hits == 0), "{nothing:?}");
+}
+
+#[test]
 fn a_search_that_found_something_ends_early_and_one_that_did_not_goes_on() {
     let hit = || SearchHit { seq: 1, target: "chunk-1".into(), kind: "episode".into(), version: 0, cosine: 0.9, memory_type: None };
     let ask = |found: Vec<Vec<SearchHit>>| {
@@ -247,8 +266,8 @@ fn a_search_that_found_something_ends_early_and_one_that_did_not_goes_on() {
             steps.send(Ok((hits, false))).unwrap();
         }
         let begun = Instant::now();
-        let search = ArchiveSearch { steps: receiver, until: begun + Duration::from_millis(600) };
-        let (hits, searched) = search.finish_by(begun + Duration::from_millis(100));
+        let search = ArchiveSearch { steps: receiver, until: begun + Duration::from_millis(600), enough: begun + Duration::from_millis(100) };
+        let (hits, searched) = search.finish();
         assert!(matches!(searched, Err(Error::Unavailable(DEADLINE))));
         drop(steps);
         (hits.len(), begun.elapsed())
