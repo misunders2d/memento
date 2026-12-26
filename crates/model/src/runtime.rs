@@ -510,7 +510,7 @@ impl EmbeddingModel {
                     unsafe {
                         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                     }
-                    SessionSet::load(assets, threads, true, false)
+                    SessionSet::load(assets, threads, true, prepack)
                 })?
                 .join()
                 .map_err(|_| Error::InvalidAssets("background session load panicked".into()))?

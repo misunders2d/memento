@@ -86,6 +86,12 @@ impl Reader {
     }
 }
 impl Projection {
+    pub fn cold_ids(&self, seqs: &[i64]) -> Vec<i64> {
+        let ids = seqs.iter().map(|s| PointId::NumId(*s as u64)).collect::<Vec<_>>();
+        let request = RetrieveRequestBuilder::new(ids).build();
+        let mut out: Vec<i64> = self.cold.current().unwrap().0.retrieve(request).unwrap().into_iter().map(|r| match r.id { PointId::NumId(n) => n as i64, _ => 0 }).collect();
+        out.sort(); out
+    }
     /// What is left to do to the archive for the switch as it stands.
     fn thinning(&self) -> Result<Option<Thinning>> {
         let drop = self.drop_unsaid.load(Ordering::Relaxed);
