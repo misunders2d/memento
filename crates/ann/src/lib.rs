@@ -1021,9 +1021,16 @@ impl Projection {
     /// Rebuild only this app-owned derived tier, in bounded source snapshots.
     /// No source writer or long WAL snapshot is held during Edge optimization.
     pub fn rebuild(&self, tier: Tier, stop: &AtomicBool) -> Result<()> {
-        self.rebuild_with_rest(tier, stop, speech_archive::rest)
+        self.rebuild_with_rest(tier, stop, None, speech_archive::rest)
     }
-    fn rebuild_with_rest(&self, tier: Tier, stop: &AtomicBool, rest: impl Fn(Duration, u32, &AtomicBool)) -> Result<()> {
+    pub fn rebuild_with_recalls(&self, tier: Tier, stop: &AtomicBool, recalls: &AtomicUsize) -> Result<()> {
+        let pacing = (self.speech_only && tier == Tier::Cold
+            && std::env::var("MEMENTO_SPEECH_BUILD_YIELD").as_deref() == Ok("1"))
+            .then(|| speech_archive::Pacing::new(recalls));
+        self.rebuild_with_rest(tier, stop, pacing, speech_archive::rest)
+    }
+    fn rebuild_with_rest(&self, tier: Tier, stop: &AtomicBool, mut pacing: Option<speech_archive::Pacing<'_>>,
+        rest: impl Fn(Duration, u32, &AtomicBool)) -> Result<()> {
         let target = self.tier(tier);
         let _maintenance = target.maintenance.lock().map_err(|_| unavailable())?;
         let mut saved = target.saved.lock().map_err(|_| unavailable())?;
@@ -1055,8 +1062,12 @@ impl Projection {
             let mut after = None;
             let mut reader = speech_archive::Reader::default();
             let speech = self.speech_only && tier == Tier::Cold;
-            let ratio = if speech { speech_archive::rest_ratio() } else { 0 };
+            let ratio = if speech && pacing.is_none() { speech_archive::rest_ratio() } else { 0 };
             loop {
+                let mut budget = Duration::from_secs(5);
+                if let Some(pace) = &mut pacing {
+                    pace.give_way(stop, &mut budget);
+                }
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }
@@ -1069,6 +1080,9 @@ impl Projection {
                         }
                         let batch = rows(tx, tier, Some(&ids), None)?;
                         upsert(&shard, points(tx, &batch)?)?;
+                        if let Some(pace) = &mut pacing {
+                            pace.kept += batch.len();
+                        }
                         return Ok((next, !batch.is_empty()));
                     }
                     let batch = rows(tx, tier, None, after)?;
@@ -1079,6 +1093,12 @@ impl Projection {
                     None => break,
                     Some(seq) => {
                         after = Some(seq);
+                        if let Some(pace) = &mut pacing {
+                            if changed {
+                                pace.give_way(stop, &mut budget);
+                            }
+                            pace.report("scan", reader.scanned, std::io::stderr());
+                        }
                         if stop.load(Ordering::Acquire) {
                             return Err(unavailable());
                         }
@@ -1102,6 +1122,9 @@ impl Projection {
                 }
                 let synced = self.apply(tier, &staged)?;
                 staged.save(false)?;
+                if let Some(pace) = &mut pacing {
+                    pace.report("replay", reader.scanned, std::io::stderr());
+                }
                 if stop.load(Ordering::Acquire) {
                     return Err(unavailable());
                 }

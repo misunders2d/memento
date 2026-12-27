@@ -101,7 +101,7 @@ pub struct StatusCounts {
     turn: Mutex<()>,
     /// One thread writes the file at a time.
     file: Mutex<()>,
-    recalls: Arc<AtomicUsize>,
+    pub(crate) recalls: Arc<AtomicUsize>,
 }
 /// While it lives a recall is running, and no count reads the store.
 pub struct Recalling(Arc<AtomicUsize>);

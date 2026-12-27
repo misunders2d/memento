@@ -6,7 +6,7 @@ use super::{
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) fn rest_ratio() -> u32 {
@@ -15,6 +15,49 @@ pub(super) fn rest_ratio() -> u32 {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0)
         .min(60)
+}
+
+pub(super) struct Pacing<'a> {
+    recalls: &'a AtomicUsize,
+    start: Instant,
+    reported: Instant,
+    paused: Duration,
+    pub kept: usize,
+}
+
+impl<'a> Pacing<'a> {
+    pub fn new(recalls: &'a AtomicUsize) -> Self {
+        let start = Instant::now();
+        Self { recalls, start, reported: start, paused: Duration::ZERO, kept: 0 }
+    }
+
+    // Share one allowance between the page read and its merge. A continuous
+    // stream of recalls (or a leaked guard) must still let each page finish.
+    pub fn give_way(&mut self, stop: &AtomicBool, budget: &mut Duration) {
+        if self.recalls.load(Ordering::Acquire) == 0 || budget.is_zero() {
+            return;
+        }
+        let began = Instant::now();
+        while self.recalls.load(Ordering::Acquire) > 0 && !stop.load(Ordering::Acquire) {
+            let left = budget.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
+        let waited = began.elapsed();
+        self.paused += waited;
+        *budget = budget.saturating_sub(waited);
+    }
+
+    pub fn report(&mut self, phase: &str, scanned: usize, mut log: impl std::io::Write) {
+        let now = Instant::now();
+        if now.duration_since(self.reported) >= Duration::from_secs(60) {
+            self.reported = now;
+            let _ = writeln!(log, "archive_build phase={phase} scanned={scanned} kept={} elapsed_s={} paused_s={}",
+                self.kept, now.duration_since(self.start).as_secs(), self.paused.as_secs());
+        }
+    }
 }
 
 /// Give the disk back between pages, including after a slow native merge.
@@ -78,6 +121,7 @@ pub(super) fn report_leftovers(root: &std::path::Path, mut log: impl std::io::Wr
 
 #[derive(Default)]
 pub(super) struct Reader {
+    pub scanned: usize,
     last: Option<(String, Option<Speech>)>,
     fallback: Option<(usize, usize)>,
     sources: Sources,
@@ -124,6 +168,7 @@ impl Reader {
         let mut rows = page.query(params![lower, BATCH])?;
         let mut last = None;
         while let Some(row) = rows.next()? {
+            self.scanned += 1;
             let seq = row.get::<_, i64>(0)?;
             last = Some(seq);
             if row.get::<_, String>(1)? != "episode" || self.keep(tx, &row.get::<_, String>(2)?)? {
@@ -235,6 +280,60 @@ mod tests {
         let start = Instant::now();
         rest(Duration::from_secs(10), 3, &stop);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn recall_wait_is_shared_with_the_merge_and_progress_is_rate_limited() {
+        let recalls = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let mut pacing = Pacing::new(&recalls);
+        let mut budget = Duration::from_millis(40);
+        pacing.give_way(&stop, &mut budget);
+        assert_eq!(pacing.paused, Duration::ZERO);
+        recalls.store(2, Ordering::Release);
+        pacing.give_way(&stop, &mut budget);
+        assert!(pacing.paused >= Duration::from_millis(40));
+        assert!(budget.is_zero());
+        let paused = pacing.paused;
+        pacing.give_way(&stop, &mut budget);
+        assert_eq!(pacing.paused, paused);
+        stop.store(true, Ordering::Release);
+        let mut remaining = Duration::from_secs(5);
+        pacing.give_way(&stop, &mut remaining);
+        assert!(remaining > Duration::from_secs(4));
+
+        let mut log = Vec::new();
+        pacing.report("scan", 0, &mut log);
+        assert!(log.is_empty());
+        pacing.start -= Duration::from_secs(60);
+        pacing.reported = pacing.start;
+        pacing.kept = 7;
+        pacing.report("scan", 256, &mut log);
+        pacing.report("replay", 256, &mut log);
+        let line = String::from_utf8(log).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.starts_with("archive_build phase=scan scanned=256 kept=7 elapsed_s="));
+    }
+
+    #[test]
+    fn stuck_recall_allows_archive_build_after_five_seconds() -> Result<()> {
+        if std::env::var("MEMENTO_SPEECH_BUILD_YIELD").as_deref() != Ok("1") {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "speech_archive::tests::stuck_recall_allows_archive_build_after_five_seconds"])
+                .env("MEMENTO_SPEECH_BUILD_YIELD", "1")
+                .status()?;
+            assert!(child.success());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data"))?;
+        let index = Projection::open_with(store, ModelSignature::pinned(), true)?;
+        // Even the first (empty) page has to make progress with a leaked guard.
+        let start = Instant::now();
+        index.rebuild_with_recalls(Tier::Cold, &AtomicBool::new(false), &AtomicUsize::new(1))?;
+        assert!((Duration::from_secs(5)..Duration::from_secs(9)).contains(&start.elapsed()));
+        assert!(index.ready(Tier::Cold));
+        Ok(())
     }
 
     fn insert(store: &Store, seq: i64, text: &str, part: &str) -> Result<()> {
@@ -558,7 +657,7 @@ mod tests {
         })?;
         insert(&store, BATCH as i64 + 1, "last", "last")?;
         let stop = AtomicBool::new(false);
-        let result = index.rebuild_with_rest(Tier::Cold, &stop, |_, ratio, stop| {
+        let result = index.rebuild_with_rest(Tier::Cold, &stop, None, |_, ratio, stop| {
             assert_eq!(ratio, 3);
             stop.store(true, Ordering::Release);
         });
@@ -598,6 +697,7 @@ mod tests {
             let mut reader = Reader::default();
             let (ids, at) = reader.page(tx, None)?;
             assert!(ids.is_empty());
+            assert_eq!(reader.scanned, BATCH);
             assert_eq!(at, Some(BATCH as i64));
             let (ids, _) = reader.page(tx, at)?;
             assert_eq!(ids, BTreeSet::from([BATCH as i64 + 1]));
