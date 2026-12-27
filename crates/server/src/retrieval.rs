@@ -710,23 +710,24 @@ impl Retrieval {
             timings.index(&wait);
             timings.cut(label, at.elapsed(), &wait, value.is_ok());
             timings.count(Count::Passes, 1);
-            (value, at)
+            (value, at, wait.behind)
         };
-        let (value, at) = cut(deep, deadline, if deep { "archive" } else { "hot" });
+        let (value, at, mut behind) = cut(deep, deadline, if deep { "archive" } else { "hot" });
         timings.lap(Stage::FirstPass, at);
         timings.pass(if deep { "archive" } else { "hot" });
         let (mut results, need_archive) = value?;
         if need_archive && !deep && !request.automatic {
             // Explicit recall falls back to Cold raw history only when curated Hot memory was
             // insufficient, on a new cut.
-            let (value, at) = cut(true, deadline, "archive");
+            let (value, at, archive_behind) = cut(true, deadline, "archive");
             timings.lap(Stage::ArchivePass, at);
             timings.pass("archive");
             results = value?.0;
+            behind = archive_behind;
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
-        if timings.behind() {
+        if behind {
             if !request.automatic {
                 timings.hot_behind();
             } else if timings.failed_part().is_none() {

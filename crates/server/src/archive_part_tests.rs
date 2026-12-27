@@ -135,6 +135,38 @@ fn archive_reply(p: &ArchivePart, query: &str, effort: &str) -> Value {
 }
 
 #[test]
+fn explicit_lag_on_a_discarded_cut_does_not_label_the_final_answer() {
+    for names in [true, false] {
+        let p = ap_fixture(true);
+        let projection = &p.f.projection;
+        od2_lag(&p.f);
+        while !projection.follow(Tier::Cold).unwrap() {}
+        let request = RecallRequest {
+            // No exact keyword hit bypassing the passage scorer.
+            query: "mineral".into(), effort: "normal".into(), limit: if names { 1 } else { 6 },
+            ..Default::default()
+        };
+        let timings = RecallTimings::default();
+        timings.lag.get_or_init(|| Arc::new(memento_ann::LagWait::new(Arc::default())));
+        let start = Instant::now();
+        let deadline = start + 2 * SECOND;
+        if names {
+            assert!(Retrieval::explicit_names(projection, &request, deadline, &timings).unwrap().is_none());
+            while !projection.follow(Tier::Hot).unwrap() {}
+        }
+        let score = |documents: &[&str], _: Instant| {
+            // A rejected Hot passage sends the question to a fresh archive cut.
+            while !projection.follow(Tier::Hot)? {}
+            Ok(vec![if names { 1. } else { -100. }; documents.len()])
+        };
+        Retrieval::passes(projection, &request, &fp_vector(), deadline, &score, &timings).unwrap();
+        let outcome = timings.json(&request, start.elapsed());
+        assert_eq!(outcome["pass"], if names { "hot" } else { "archive" }, "{outcome}");
+        assert_eq!(timings.status(), "complete", "{outcome}");
+    }
+}
+
+#[test]
 fn explicit_lag_is_visible_over_http_and_mcp_and_clears_on_sync() {
     const SETTING: &str = "MEMENTO_EXPLICIT_LAG_WAIT";
     if std::env::var(SETTING).as_deref() != Ok("1") {

@@ -75,7 +75,7 @@ fn explicit_lag_waiters_release_the_cut_and_share_one_catch_up() {
         })).collect();
         let cold = Arc::new(LagWait::new(stop));
         let search = index.search_archive_with_wait(&axis(1.), 1, Pool::Ordinary, until, until, SECOND, Some(cold.clone()));
-        while waits.iter().chain([cold.as_ref()]).any(|lag| lag.until.get().is_none()) {
+        while waits.iter().chain([cold.as_ref()]).any(|lag| lag.refusals.load(Ordering::Relaxed) == 0) {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -112,14 +112,20 @@ fn explicit_lag_wait_stops_and_reserves_time_for_the_answer() {
     };
     let start = Instant::now();
     let until = start + Duration::from_millis(500);
-    assert!(ask(until, &LagWait::new(stop.clone())).unwrap());
+    let budget = LagWait::new(stop.clone());
+    assert!(ask(until, &budget).unwrap());
     assert!(Instant::now() < until);
+    // A short first cut did not use the entire request's allowance. A later
+    // cut still waits, even after the first cut's wait deadline has passed.
+    let later = Instant::now();
+    assert!(ask(later + Duration::from_millis(500), &budget).unwrap());
+    assert!(later.elapsed() >= Duration::from_millis(200));
     assert!(deadline(&ask(start, &LagWait::new(stop.clone()))));
     let lag = LagWait::new(stop.clone());
     let start = Instant::now();
     std::thread::scope(|scope| {
         let request = scope.spawn(|| ask(start + 10 * SECOND, &lag));
-        while lag.until.get().is_none() {
+        while lag.refusals.load(Ordering::Relaxed) == 0 {
             assert!(start.elapsed() < SECOND);
             std::thread::sleep(Duration::from_millis(5));
         }

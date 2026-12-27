@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -305,7 +305,7 @@ impl Shard {
 /// One budget shared by all cuts of an explicit recall, including the archive worker.
 pub struct LagWait {
     stop: Arc<AtomicBool>,
-    until: std::sync::OnceLock<Instant>,
+    waited_us: AtomicU64,
     #[cfg(test)]
     refusals: AtomicUsize,
 }
@@ -313,7 +313,7 @@ impl LagWait {
     pub fn new(stop: Arc<AtomicBool>) -> Self {
         Self {
             stop,
-            until: Default::default(),
+            waited_us: AtomicU64::new(0),
             #[cfg(test)]
             refusals: AtomicUsize::new(0),
         }
@@ -325,15 +325,17 @@ impl LagWait {
         #[cfg(test)]
         self.refusals.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
-        let until = *self.until.get_or_init(|| {
-            now + Duration::from_secs(3).min(deadline.saturating_duration_since(now) / 2)
-        });
+        // Encoding and scoring between cuts do not spend the wait allowance.
+        let remaining = Duration::from_secs(3)
+            .saturating_sub(Duration::from_micros(self.waited_us.load(Ordering::Relaxed)));
+        let until = now + remaining.min(deadline.saturating_duration_since(now) / 2);
         loop {
             check(Some(deadline))?;
             if self.stop.load(Ordering::Acquire) {
                 return Err(unavailable());
             }
-            let left = until.min(deadline).saturating_duration_since(Instant::now());
+            let started = Instant::now();
+            let left = until.saturating_duration_since(started);
             if left.is_zero() {
                 return Ok(false);
             }
@@ -341,6 +343,7 @@ impl LagWait {
                 return Ok(true);
             }
             std::thread::sleep(left.min(Duration::from_millis(50)));
+            self.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
