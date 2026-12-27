@@ -546,16 +546,16 @@ class Spool:
     def unread(self):
         return unread_journals(self.db)
 
-    def attachment(self, value):
+    def attachment(self, value, *, enqueue=True):
         """Replace opaque content with inspectable metadata, keeping raw input exact."""
         if isinstance(value, list):
-            return [self.attachment(item) for item in value]
+            return [self.attachment(item, enqueue=enqueue) for item in value]
         if not isinstance(value, dict):
             return value
         typ = str(value.get('type', ''))
         if typ.lower() not in ('image', 'input_image', 'local_image', 'image_url',
                                'audio', 'input_audio', 'video', 'document', 'file'):
-            return {key: self.attachment(item) for key, item in value.items()}
+            return {key: self.attachment(item, enqueue=enqueue) for key, item in value.items()}
         origin = value.get('source') if isinstance(value.get('source'), dict) else value
         mime = origin.get('media_type') or origin.get('mimeType') or origin.get('mime_type')
         encoded = origin.get('data')
@@ -631,6 +631,8 @@ class Spool:
         if payload is not None and len(payload) <= MAX_ATTACHMENT:
             sha = digest(payload)
             stub.update(sha256=sha, size=len(payload), blob_url='/blobs/' + sha)
+            if not enqueue:
+                return stub
             self.db.execute('''INSERT OR IGNORE INTO outbox(key,endpoint,body,content_type)
                 VALUES(?,?,?,?)''', ('blob:' + sha, '/blobs', payload, stub['mime']))
             self.coverage['attachments'] += 1
@@ -641,6 +643,10 @@ class Spool:
         return stub
 
     def episode(self, harness, conversation, identity, kind, text, timestamp=None, metadata=None):
+        for body in self.episode_parts(harness, conversation, identity, kind, text, timestamp, metadata):
+            self.queue('/episodes', body, 'episode:' + body['event_id'])
+
+    def episode_parts(self, harness, conversation, identity, kind, text, timestamp, metadata):
         """Split by encoded JSON size, not code points or UTF-8 byte slicing."""
         base = {'source': source(self.config, harness), 'conversation_id': conversation,
                 'kind': kind, 'occurred_at': aware_time(timestamp), 'metadata': metadata or {}}
@@ -670,7 +676,7 @@ class Spool:
                                  'chunk_count': str(len(chunks)).zfill(10)}}
             if index > 0 and base['metadata'].get('extraction_mode') == 'tool_output':
                 body['metadata']['extraction_mode'] = 'skip'
-            self.queue('/episodes', body, 'episode:' + body['event_id'])
+            yield body
 
 
     def usage(self, harness, conversation, identity, text):
@@ -693,6 +699,22 @@ class Spool:
         key = (source(self.config, harness), conversation, identity, sha)
         seen = self.db.execute(
             'SELECT 1 FROM records WHERE source=? AND conversation=? AND identity=? AND sha=?', key).fetchone()
+        fork = record.get('forkedFrom') if harness == 'claude' else None
+        if isinstance(fork, dict) and identity == record.get('uuid'):
+            parent, original = fork.get('sessionId'), fork.get('messageUuid')
+            if (isinstance(parent, str) and parent and parent != conversation
+                    and isinstance(original, str) and original and self.db.execute(
+                        'SELECT 1 FROM records WHERE source=? AND conversation=? AND identity=?',
+                        (key[0], parent, original)).fetchone()):
+                # Each generation points only to the previous one. Keep the child's
+                # keys even when the parent's uploads are still pending.
+                if not seen:
+                    self.db.execute('INSERT OR IGNORE INTO records VALUES(?,?,?,?)', key)
+                    if record.get('type') in ('user', 'assistant') and isinstance(record.get('message'), dict):
+                        if self.db.execute('INSERT OR IGNORE INTO projections VALUES(?,?,?)', key[:3]).rowcount:
+                            # A temporary marker for quote-only saves. Never recreate it on replay.
+                            self.db.execute('INSERT INTO projections VALUES(?,?,?)', (*key[:2], 'fork:' + identity))
+                return False
         if former and not seen:
             # An older client filed this child line under its parent: the raw copy is already
             # captured there. Only the first line to use an ordinal was projected as a message;
@@ -762,9 +784,9 @@ class Spool:
         self.db.execute('INSERT INTO records VALUES(?,?,?,?)', key)
         return True
 
-    def project(self, harness, conversation, identity, message, record):
+    def project(self, harness, conversation, identity, message, record, *, quotes=None):
         """Preserve message content and the role delivered by the native harness."""
-        message = self.attachment(message)
+        message = self.attachment(message, enqueue=quotes is None)
         role = message.get('role', '')
         typ = message.get('type', '')
         content = message.get('content')
@@ -789,6 +811,8 @@ class Spool:
             ordinary = []
             for index, block in enumerate(content):
                 if isinstance(block, dict) and block.get('type') in ('tool_result', 'toolResult'):
+                    if quotes is not None:
+                        continue
                     output = block.get('content', block.get('output', ''))
                     text = output if isinstance(output, str) else encode(output).decode('utf-8')
                     self.episode(harness, conversation, 'output:' + identity + ':' + str(index),
@@ -807,12 +831,16 @@ class Spool:
         else:
             text = content if isinstance(content, str) else encode(content).decode('utf-8')
             cited_text = text if isinstance(content, str) else ''
-        self.episode(harness, conversation, 'message:' + identity, role, text, timestamp,
-                     {'extraction_mode': 'skip' if hook_context else 'tool_output' if role == 'tool' else 'message',
-                      'native_id': identity,
-                      **({'native_context_kinds': context_kinds} if hook_context else {}),
-                      **({'artifacts': attachment_metadata(message)} if attachment_metadata(message) else {}),
-                      **({'evidence_eligible': False} if tool_call or hook_context else {})})
+        metadata = {'extraction_mode': 'skip' if hook_context else 'tool_output' if role == 'tool' else 'message',
+                    'native_id': identity,
+                    **({'native_context_kinds': context_kinds} if hook_context else {}),
+                    **({'artifacts': attachment_metadata(message)} if attachment_metadata(message) else {}),
+                    **({'evidence_eligible': False} if tool_call or hook_context else {})}
+        if quotes is not None:
+            if role in ('user', 'assistant') and not (tool_call or hook_context) and any(q in text for q in quotes):
+                return list(self.episode_parts(harness, conversation, 'message:' + identity, role, text, timestamp, metadata))
+            return
+        self.episode(harness, conversation, 'message:' + identity, role, text, timestamp, metadata)
         if role == 'assistant' and typ not in ('function_call', 'custom_tool_call'):
             self.usage(harness, conversation, identity, cited_text)
 
@@ -1253,6 +1281,63 @@ def unresolved_quotes(command):
             and isinstance(item.get('quote'), str) and item['quote'].strip()]
 
 
+def queue_inherited_quotes(spool, conversation, quotes, deadline):
+    """Materialize only quoted Claude messages, with their normal child event IDs."""
+    chat = (source(spool.config, 'claude'), conversation)
+    deferred = {row[0][5:] for row in spool.db.execute(
+        "SELECT identity FROM projections WHERE source=? AND conversation=? AND identity GLOB 'fork:*'", chat)}
+    if not deferred:
+        return
+    needles = [encode(q)[1:-1] for q in quotes]
+    latest = {}
+    paths = spool.db.execute("SELECT path,offset FROM journals WHERE harness='claude' AND conversation=?",
+                             (conversation,)).fetchall()
+    for path, end in paths:
+        # Only registered, already reconciled child lines. Never follow a path from forkedFrom.
+        try:
+            stream = Unpacked(path) if path.endswith('.zst') else open(path, 'rb')
+        except FileNotFoundError:
+            continue
+        with stream:
+            while stream.tell() < end:
+                if time.monotonic() >= deadline:
+                    raise ValueError('current conversation quote selection is pending')
+                line = stream.readline()
+                if not line.endswith(b'\n') or stream.tell() > end:
+                    break
+                # Escapes and adjacent text blocks can hide a verbatim match in JSON.
+                if (not any(needle in line for needle in needles) and b'\\u' not in line
+                        and b'\\/' not in line and line.count(b'"text"') < 2):
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(record, dict) or record.get('type') not in ('user', 'assistant'):
+                    continue
+                message, identity = record.get('message'), record.get('id') or record.get('uuid')
+                if not isinstance(message, dict) or not isinstance(identity, str):
+                    continue
+                parts = spool.project('claude', conversation, identity, message, record, quotes=quotes)
+                if not parts:
+                    continue
+                inherited = identity in deferred and isinstance(record.get('forkedFrom'), dict)
+                for quote in quotes:
+                    if any(quote in body['text'] for body in parts):
+                        # A later local message wins, even after it has left the outbox.
+                        latest[quote] = (identity, parts) if inherited else None
+    if time.monotonic() >= deadline:
+        raise ValueError('current conversation quote selection is pending')
+    for match in latest.values():
+        if match:
+            identity, parts = match
+            if spool.db.execute('DELETE FROM projections WHERE source=? AND conversation=? AND identity=?',
+                                (*chat, 'fork:' + identity)).rowcount:
+                for body in parts:
+                    spool.queue('/episodes', body, 'episode:' + body['event_id'])
+    spool.commit()
+
+
 def flush_conversation(spool, harness, conversation, quotes=None):
     """Flush quoted message projections, or the full conversation for legacy callers."""
     spool.commit()
@@ -1266,6 +1351,8 @@ def flush_conversation(spool, harness, conversation, quotes=None):
         deadline = time.monotonic() + 4
         if any(not isinstance(quote, str) or not quote.strip() for quote in quotes):
             raise ValueError('Evidence quotes must be nonempty strings')
+        if harness == 'claude' and quotes:
+            queue_inherited_quotes(spool, conversation, quotes, deadline)
         origin = source(spool.config, harness)
         identities = spool.db.execute('''SELECT DISTINCT identity FROM records
             WHERE source=? AND conversation=?''', (origin, conversation)).fetchall()

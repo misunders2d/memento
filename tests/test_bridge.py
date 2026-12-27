@@ -666,6 +666,124 @@ def test_claude_provider_request_blobs_are_raw_only(tmp_path):
     spool.close()
 
 
+def claude_line(chat, uid, content, parent=None, role='user'):
+    line = {'type': role, 'sessionId': chat, 'uuid': uid, 'message': {'role': role, 'content': content}}
+    if parent:
+        line['forkedFrom'] = {'sessionId': parent[0], 'messageUuid': parent[1]}
+    return line
+
+
+def test_claude_fork_chain_skips_only_known_parents_even_on_replay(tmp_path):
+    spool = spool_at(tmp_path)
+    picture = [{'type': 'text', 'text': 'Quartz diagram'},
+               {'type': 'image', 'source': {'media_type': 'image/png', 'data': 'YWJj'}}]
+    path = tmp_path / 'original.jsonl'
+    path.write_bytes(bridge.encode(claude_line('a', 'a1', picture)) + b'\n')
+    spool.journal(path, 'claude', 'a')
+    path.unlink()
+    assert len(pending(spool)) == 2
+    assert spool.db.execute("SELECT count(*) FROM outbox WHERE endpoint='/blobs'").fetchone()[0] == 1
+    # The file was sent, but the parent's message is still pending.
+    spool.db.execute("DELETE FROM outbox WHERE endpoint='/blobs'")
+    child = tmp_path / 'child.jsonl'
+    first = bridge.encode(claude_line('b', 'b1', picture, ('a', 'a1'))) + b'\n'
+    unknown = bridge.encode(claude_line('b', 'b2', 'unread parent', ('a', 'a2'))) + b'\n'
+    child.write_bytes(first + unknown[:-2])
+    spool.journal(child, 'claude', 'b', defer=True)
+    spool.reconcile_all(limit=len(first))
+    spool.commit()
+    spool.close()
+    spool = spool_at(tmp_path)
+    assert spool.db.execute("SELECT offset FROM journals WHERE conversation='b'").fetchone()[0] == len(first)
+    summary = dict(claude_line('b', 'b3', 'new summary'), isCompactSummary=True)
+    with child.open('ab') as out:
+        out.write(unknown[-2:] + bridge.encode(summary) + b'\n')
+    spool.journal(child, 'claude', 'b')
+    third = tmp_path / 'third.jsonl'
+    third.write_bytes(bridge.encode(claude_line('c', 'c1', picture, ('b', 'b1'))) + b'\n')
+    spool.journal(third, 'claude', 'c')
+    bridge.import_history(spool, 'claude', [child, third])
+    assert [(r['conversation_id'], r['kind']) for r in pending(spool)] == [
+        ('a', 'native_record'), ('a', 'user'), ('b', 'native_record'), ('b', 'user'),
+        ('b', 'native_record'), ('b', 'user')]
+    assert not spool.db.execute("SELECT 1 FROM outbox WHERE endpoint='/blobs'").fetchone()
+    for table in ('records', 'projections'):
+        assert spool.db.execute(f"SELECT count(*) FROM {table} WHERE identity IN ('b1','c1')").fetchone()[0] == 2
+    spool.close()
+
+
+def test_claude_fork_quotes_reuse_normal_projection_and_respect_newer_messages(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    quote = 'old "猫"\nvalue'
+    lines = [
+        [{'type': 'text', 'text': 'old "猫"'}, {'type': 'text', 'text': '\nvalue'}],
+        'repeated words',
+        [{'type': 'tool_result', 'content': 'hidden output'}],
+        [{'type': 'tool_use', 'input': {'quote': 'hidden argument'}}],
+        [{'type': 'text', 'text': 'diagram label'}, {'type': 'image', 'source': {'data': 'YWJj'}}],
+    ]
+    path = tmp_path / 'child.jsonl'
+    with path.open('w') as out:
+        for n, content in enumerate(lines):
+            spool.record('claude', 'parent', claude_line('parent', str(n), content))
+            print(json.dumps(claude_line('child', 'copy' + str(n), content, ('parent', str(n)))), file=out)
+        print(json.dumps(claude_line('child', 'new', 'new quote and repeated words')), file=out)
+    spool.journal(path, 'claude', 'child')
+    spool.db.execute("DELETE FROM outbox WHERE endpoint='/blobs'")
+    calls = []
+
+    def accepted(config, endpoint, body, **kwargs):
+        assert endpoint == '/episodes' and body['conversation_id'] == 'child'
+        calls.append(body)
+        return {'id': 'ack'}
+
+    monkeypatch.setattr(bridge, 'http', accepted)
+    flush = lambda *quotes: bridge.flush_conversation(spool, 'claude', 'child', quotes)
+    assert flush('new quote')['status'] == 'uploaded'
+    assert flush('repeated words', 'hidden output', 'hidden argument', 'missing')['status'] == 'not_found'
+    assert flush(quote, 'diagram label')['status'] == 'uploaded'
+    assert [r['metadata']['native_id'] for r in calls] == ['new', 'copy0', 'copy4']
+    assert calls[1]['text'] == quote
+    assert calls[1]['event_id'] == bridge.digest([calls[1]['source'], 'child', 'message:copy0']) + ':0000000000'
+    assert not spool.db.execute("SELECT 1 FROM outbox WHERE endpoint='/blobs'").fetchone()
+    bridge.import_history(spool, 'claude', [path])
+    flush(quote, 'diagram label')
+    assert len(calls) == 3
+    path.unlink()
+    assert flush('missing')['status'] == 'not_found'
+    spool.close()
+
+
+def test_claude_fork_quote_failure_keeps_one_retry_and_no_hook_rewrite(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    spool.record('claude', 'parent', claude_line('parent', 'a', 'old sentence'))
+    path = tmp_path / 'copy.jsonl'
+    path.write_bytes(bridge.encode(claude_line('child', 'b', 'old sentence', ('parent', 'a'))) + b'\n')
+    spool.journal(path, 'claude', 'child')
+    with pytest.raises(ValueError, match='pending'):
+        bridge.queue_inherited_quotes(spool, 'child', ['old sentence'], time.monotonic() - 1)
+    command = {'source': bridge.source(spool.config, 'claude'), 'conversation_id': 'child',
+               'actor': 'claude:1000', 'command_id': 'save', 'evidence': [{'quote': 'old sentence'}]}
+    hook = {'session_id': 'child', 'hook_event_name': 'PreToolUse', 'tool_name': 'mcp__memento__link',
+            'tool_input': {'command': command}, 'transcript_path': str(path)}
+    calls = []
+
+    def upload(config, endpoint, body, **kwargs):
+        calls.append(body)
+        if len(calls) == 1:
+            raise OSError('offline')
+        return {'id': 'saved'}
+
+    monkeypatch.setattr(bridge, 'http', upload)
+    assert bridge.hook(spool, 'claude', hook)['hookSpecificOutput']['permissionDecision'] == 'deny'
+    assert bridge.hook(spool, 'claude', hook) == {}
+    assert bridge.hook(spool, 'claude', hook) == {}
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0]['conversation_id'] == 'child' and calls[0]['kind'] == 'user'
+    assert any(r['kind'] == 'native_hook' for r in pending(spool))
+    spool.close()
+
+
 def test_quote_only_native_save_flushes_only_current_conversation(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     spool.episode('pi', 'other', 'other', 'user', 'other conversation')
