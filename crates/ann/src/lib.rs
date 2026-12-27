@@ -288,6 +288,8 @@ impl Shard {
         let (native, applied) = self.current()?;
         let advanced = saved.as_ref() != Some(&applied);
         if advanced || optimized {
+            #[cfg(test)]
+            save_tests::pause_flush();
             flush(&native)?; // Edge update acknowledgment alone is NOT durable.
         }
         if advanced {

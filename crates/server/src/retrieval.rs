@@ -653,12 +653,10 @@ impl Retrieval {
             && Period::of(request)?.is_none();
         let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
-            // OD2: automatic recall searches a lagging index as last synchronized; every hit
-            // is hydrated live and the result is labelled `index_behind` below. Explicit
-            // recall keeps the lag failure.
+            // A lagging cut still checks every hit live and is labelled below.
             let value = projection.snapshot_hot_timed(
                 deadline,
-                request.automatic,
+                true,
                 &mut wait,
                 |tx, view| {
                     let at = Instant::now();
@@ -727,8 +725,12 @@ impl Retrieval {
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
-        if timings.behind() && timings.failed_part().is_none() {
-            timings.incomplete("index_behind", "index_lag");
+        if timings.behind() {
+            if !request.automatic {
+                timings.hot_behind();
+            } else if timings.failed_part().is_none() {
+                timings.incomplete("index_behind", "index_lag");
+            }
         }
         Ok(results)
     }
@@ -1580,6 +1582,13 @@ impl Retrieval {
         let Some(mut record) = hydrated.current(tx, hit)? else {
             return Ok(None);
         };
+        // A file's scope can change while its segment vectors stay current.
+        if let Some(scope) = request.scope.as_deref() {
+            records::scope(&mut record)?;
+            if !record["scope"].as_array().is_some_and(|scopes| scopes.iter().any(|s| s == scope)) {
+                return Ok(None);
+            }
+        }
         let id = key(&record).to_owned();
         let keyword = keyword_targets.contains(&id);
         let cosine = hit.cosine as f64;
@@ -2579,7 +2588,7 @@ impl Retrieval {
         let at = Instant::now();
         let mut wait = SnapshotTiming::default();
         let result = projection.snapshot_hot_timed(
-            deadline, false, &mut wait,
+            deadline, true, &mut wait,
             |_, _| Ok(()),
             |tx, ()| {
                 timings.absorb_notes(true);
@@ -2605,6 +2614,9 @@ impl Retrieval {
                 Ok(Some(rows))
             },
         );
+        if wait.behind && matches!(result, Ok(Some(_))) {
+            timings.hot_behind();
+        }
         timings.index(&wait);
         if !matches!(result, Ok(None)) {
             timings.cut("hot", at.elapsed(), &wait, result.is_ok());
@@ -3687,6 +3699,11 @@ mod tests {
         ).unwrap();
         assert_eq!(reference[0]["match"], "entity_name");
         assert_eq!(run(&request).unwrap(), reference);
+        od2_lag(&f);
+        let timings = RecallTimings::default();
+        let named = Retrieval::explicit_names(&f.projection, &request, Instant::now() + SECOND, &timings).unwrap();
+        assert_eq!(named.unwrap(), reference);
+        assert_eq!((timings.status(), timings.incomplete_class()), ("index_behind", Some("index_lag")));
         request.scope = Some("professional".into());
         assert!(run(&request).is_none());
         request.scope = None;

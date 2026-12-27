@@ -154,13 +154,15 @@ pub struct RecallTimings {
     // One entry per snapshot cut, in order: (pass, wall, index wait, ok, failed tier).
     cuts: std::cell::RefCell<Vec<Value>>,
     failure_tier: Cell<Option<&'static str>>,
+    // Keep the archive failure when Hot lag takes precedence in the response.
+    cold_failure: Cell<Option<&'static str>>,
     // A successful response that is knowingly partial: (status, failure class of the missing part).
     incomplete: Cell<Option<(&'static str, &'static str)>>,
     // Additive-phase failure class; the legacy offer and status were kept.
     additive_failed: Cell<Option<&'static str>>,
     // Whole-prompt name index state when it could not propose names (`building`, `busy`).
     name_coverage: Cell<Option<&'static str>>,
-    // A cut searched a lagging index as last synchronized (OD2).
+    // The latest cut searched a lagging index as last synchronized.
     behind: Cell<bool>,
     // Names-first early pass: a bounded query stood in for a longer prompt, so the
     // semantic route on the full prompt is still pending (its own, later request).
@@ -175,6 +177,7 @@ impl Default for RecallTimings {
             caught_up: Cell::new(false),
             cuts: Default::default(),
             failure_tier: Cell::new(None),
+            cold_failure: Cell::new(None),
             incomplete: Cell::new(None),
             additive_failed: Cell::new(None),
             name_coverage: Cell::new(None),
@@ -267,6 +270,16 @@ impl RecallTimings {
         self.incomplete("archive_incomplete", class);
         self.failure_tier.set(Some("cold"));
     }
+    pub fn archive_missing(&self) -> bool {
+        self.status() == "archive_incomplete" || self.cold_failure.get().is_some()
+    }
+    pub fn hot_behind(&self) {
+        if self.status() == "archive_incomplete" {
+            self.cold_failure.set(self.incomplete_class());
+        }
+        self.incomplete("index_behind", "index_lag");
+        self.failure_tier.set(Some("hot"));
+    }
     /// The additive phase failed; the legacy offer and its status stand.
     pub fn additive_failed(&self, class: &'static str) {
         self.additive_failed.set(Some(class));
@@ -322,14 +335,13 @@ impl RecallTimings {
         self.add(Stage::EmbeddingInference, timing.inference);
         self.count(Count::QueryTokens, timing.tokens);
     }
-    /// A cut searched a lagging index as last synchronized.
+    /// The latest cut searched a lagging index as last synchronized.
     pub fn behind(&self) -> bool {
         self.behind.get()
     }
     pub fn index(&self, wait: &memento_ann::SnapshotTiming) {
-        if wait.behind {
-            self.behind.set(true);
-        }
+        // A new cut replaces the earlier results, including their lag status.
+        self.behind.set(wait.behind);
         self.add(Stage::IndexHotLock, wait.hot_lock);
         self.add(Stage::IndexOpen, wait.open);
         self.add(Stage::IndexHotSync, wait.hot_sync);
@@ -349,6 +361,9 @@ impl RecallTimings {
         let mut value = self.json(request, total);
         value["failure"] = json!(error.map(failure_class).or(self.incomplete_class()));
         value["failure_tier"] = json!(self.failure_tier.get().filter(|_| error.is_some() || self.incomplete.get().is_some()));
+        if let Some(class) = self.cold_failure.get() {
+            value["cold_failure"] = json!(class);
+        }
         value["status"] = json!(if error.is_some() { "failed" } else { self.status() });
         value
     }

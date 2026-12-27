@@ -93,7 +93,7 @@ fn fix1_partial_context_is_rendered_from_a_fresh_cut_after_forget_and_retirement
 // a forgotten fact, a superseded version, a parked candidate and another scope are never
 // delivered; a fact written after the cursor arrives through the name path. A labels-only
 // Hot answer whose archive cut reads a lagging Cold index is labelled the same way.
-// Explicit recall (no partial status on MCP) keeps the lag failure.
+// Explicit recall also reports partial coverage, including in MCP.
 fn od2_lag(f: &Fixture) {
     f.store
         .write(|tx| {
@@ -105,6 +105,45 @@ fn od2_lag(f: &Fixture) {
             Ok(())
         })
         .unwrap();
+}
+#[test]
+fn od2_file_parts_follow_the_live_scope_when_hot_lags() {
+    let f = Fixture::new();
+    let id = ranking_media_point(&f, "text", 0.98);
+    let text = "Synthetic attachment provenance";
+    let source = f.store.read(|tx| Ok(tx.sql().query_row(
+        "SELECT episode_id FROM graph_evidence WHERE target=?", [&id], |r| r.get::<_, String>(0),
+    )?)).unwrap();
+    let reclassify = |scope: &str| f.graph.supersede(serde_json::from_value(json!({
+        "command_id":scope, "actor":"owner", "why":"Correct file scope", "old":id, "kind":"correction",
+        "new":{"type":"media","text":text,"scope":[scope]},
+        "evidence":[{"episode_id":source,"quote":text}]
+    })).unwrap()).unwrap();
+    assert_eq!(reclassify("professional")["version"], 2);
+    gf_rebuild(&f, true);
+    assert_eq!(reclassify("personal")["version"], 3);
+    od2_lag(&f);
+    // The query matches only by vector. The old index can still propose this
+    // part for its former scope, and cannot yet find it by its new scope.
+    let found = |automatic, scope: Option<&str>| {
+        let request = RecallRequest {
+            query: "quartz".into(), effort: "cheap".into(), limit: 6, automatic,
+            scope: scope.map(str::to_owned), ..Default::default()
+        };
+        let timings = RecallTimings::default();
+        let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), Instant::now() + 5 * SECOND, &ap_pass, &timings).unwrap();
+        (ids(&rows).contains(&id), timings.status())
+    };
+    for automatic in [false, true] {
+        assert_eq!(found(automatic, None), (true, "index_behind"));
+        assert_eq!(found(automatic, Some("professional")), (false, "index_behind"));
+        assert_eq!(found(automatic, Some("personal")), (false, "index_behind"));
+    }
+    while !f.projection.synchronize(Tier::Hot).unwrap() {}
+    for automatic in [false, true] {
+        assert_eq!(found(automatic, Some("personal")), (true, "complete"));
+        assert_eq!(found(automatic, Some("professional")), (false, "complete"));
+    }
 }
 #[test]
 fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
@@ -156,12 +195,24 @@ fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
     assert_eq!(t["status"], "index_behind", "{t}");
     let scoped = fp_delivered(&scoped.unwrap());
     assert!(!scoped.contains(&professional) && !scoped.contains("supplier invoices"), "scope leak: {scoped}");
-    // Explicit recall keeps the distinct lag failure.
+    // Explicit results use the same live checks for forgotten and superseded facts.
     let explicit = RecallRequest { query: query.into(), effort: "cheap".into(), limit: 6, ..Default::default() };
     let timings = RecallTimings::default();
     let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
-    let result = Retrieval::passes(&f.projection, &explicit, &fp_vector(), Instant::now() + 5 * SECOND, &score, &timings);
-    assert!(matches!(result, Err(Error::Unavailable(memento_ann::LAGGING))), "explicit recall: {result:?}");
+    let rows = Retrieval::passes(&f.projection, &explicit, &fp_vector(), Instant::now() + SECOND, &score, &timings).unwrap();
+    assert_eq!((timings.status(), timings.incomplete_class()), ("index_behind", Some("index_lag")));
+    let delivered = fp_delivered(&rows);
+    assert!(delivered.contains(&fresh), "{delivered}");
+    // J11 keeps explicit parked anchors, with their current historical label.
+    assert!(rows.iter().any(|r| r["id"] == "od2-cand" && r["historical"] == true));
+    for gone in [forgotten.as_str(), "glaze ledger", "studio at nine"] {
+        assert!(!delivered.contains(gone), "{delivered}");
+    }
+    let scoped = RecallRequest { scope: Some("personal".into()), ..explicit };
+    let rows = Retrieval::passes(&f.projection, &scoped, &fp_vector(), Instant::now() + SECOND, &score, &RecallTimings::default()).unwrap();
+    let delivered = fp_delivered(&rows);
+    assert!(delivered.contains(&fresh), "{delivered}");
+    assert!(!delivered.contains(&professional) && !delivered.contains("supplier invoices"), "{delivered}");
 }
 #[test]
 fn od2_archive_cut_over_a_lagging_cold_index_is_labelled_partial() {

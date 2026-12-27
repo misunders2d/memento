@@ -394,7 +394,10 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                 value["recall_failure"] = json!(class);
                 if timings.status() == "raw_incomplete" {
                     text.push_str("\nPartial result: raw search timed out. Try a longer phrase or a later since.");
-                } else {
+                } else if timings.status() == "index_behind" {
+                    text.push_str("\nPartial result: the search index is catching up. Recent changes may be missing. Repeat the search in a few seconds.");
+                }
+                if timings.archive_missing() {
                     text.push_str(
                         "\nPartial result: the archive of older conversations was not searched in \
                          full, so something may be missing.",
