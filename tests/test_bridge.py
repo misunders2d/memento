@@ -754,6 +754,65 @@ def test_claude_fork_quotes_reuse_normal_projection_and_respect_newer_messages(t
     spool.close()
 
 
+def test_claude_fork_overlapping_quotes_keep_the_newer_speaker_on_retry(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    old = 'shared words and extra detail'
+    spool.record('claude', 'parent', claude_line('parent', 'a', old, role='assistant'))
+    copy = claude_line('child', 'b', old, ('parent', 'a'), 'assistant')
+    local = claude_line('child', 'c', 'shared words')
+    path = tmp_path / 'child.jsonl'
+    path.write_bytes(bridge.encode(copy) + b'\n' + bridge.encode(local) + b'\n')
+    spool.journal(path, 'claude', 'child')
+    calls = []
+
+    def upload(config, endpoint, body, **kwargs):
+        calls.append(body['kind'])
+        if len(calls) == 1:
+            raise OSError('offline')
+        return {'id': body['kind']}
+
+    monkeypatch.setattr(bridge, 'http', upload)
+    quotes = ['shared words', 'extra detail']
+    with pytest.raises(OSError):
+        bridge.flush_conversation(spool, 'claude', 'child', quotes)
+    result = bridge.flush_conversation(spool, 'claude', 'child', quotes)
+    assert calls == ['assistant', 'assistant', 'user']
+    assert [item['episode_id'] for item in result['evidence']] == ['user', 'assistant']
+    spool.close()
+
+
+def test_claude_fork_queue_failure_restores_marker_and_unreadable_file_allows_local_quote(tmp_path, monkeypatch):
+    spool = spool_at(tmp_path)
+    spool.record('claude', 'parent', claude_line('parent', 'a', 'inherited'))
+    path = tmp_path / 'child.jsonl'
+    copy = claude_line('child', 'b', 'inherited', ('parent', 'a'))
+    path.write_bytes(bridge.encode(copy) + b'\n' + bridge.encode(claude_line('child', 'c', 'local')) + b'\n')
+    spool.journal(path, 'claude', 'child')
+    queue = spool.queue
+
+    def fail_after_insert(*args):
+        queue(*args)
+        raise sqlite3.OperationalError('injected')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spool, 'queue', fail_after_insert)
+        with pytest.raises(sqlite3.OperationalError, match='injected'):
+            bridge.flush_conversation(spool, 'claude', 'child', ['inherited'])
+    assert not spool.db.in_transaction
+    assert spool.db.execute("SELECT 1 FROM projections WHERE identity='fork:b'").fetchone()
+    assert not any(r['conversation_id'] == 'child' and r['text'] == 'inherited' for r in pending(spool))
+    monkeypatch.setattr(bridge, 'http', lambda *args, **kwargs: {'id': 'saved'})
+
+    def unreadable(*args):
+        raise PermissionError('unreadable transcript')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, 'open', unreadable, raising=False)
+        assert bridge.flush_conversation(spool, 'claude', 'child', ['local'])['status'] == 'uploaded'
+    assert bridge.flush_conversation(spool, 'claude', 'child', ['inherited'])['status'] == 'uploaded'
+    spool.close()
+
+
 def test_claude_fork_quote_failure_keeps_one_retry_and_no_hook_rewrite(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     spool.record('claude', 'parent', claude_line('parent', 'a', 'old sentence'))

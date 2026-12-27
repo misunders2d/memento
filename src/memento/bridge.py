@@ -1294,11 +1294,8 @@ def queue_inherited_quotes(spool, conversation, quotes, deadline):
                              (conversation,)).fetchall()
     for path, end in paths:
         # Only registered, already reconciled child lines. Never follow a path from forkedFrom.
-        try:
-            stream = Unpacked(path) if path.endswith('.zst') else open(path, 'rb')
-        except FileNotFoundError:
-            continue
-        with stream:
+        # An unavailable transcript must not block pending messages already in the spool.
+        with contextlib.suppress(OSError), (Unpacked(path) if path.endswith('.zst') else open(path, 'rb')) as stream:
             while stream.tell() < end:
                 if time.monotonic() >= deadline:
                     raise ValueError('current conversation quote selection is pending')
@@ -1328,14 +1325,14 @@ def queue_inherited_quotes(spool, conversation, quotes, deadline):
                         latest[quote] = (identity, parts) if inherited else None
     if time.monotonic() >= deadline:
         raise ValueError('current conversation quote selection is pending')
-    for match in latest.values():
-        if match:
-            identity, parts = match
-            if spool.db.execute('DELETE FROM projections WHERE source=? AND conversation=? AND identity=?',
-                                (*chat, 'fork:' + identity)).rowcount:
-                for body in parts:
-                    spool.queue('/episodes', body, 'episode:' + body['event_id'])
-    spool.commit()
+    with spool.db:
+        for match in latest.values():
+            if match:
+                identity, parts = match
+                if spool.db.execute('DELETE FROM projections WHERE source=? AND conversation=? AND identity=?',
+                                    (*chat, 'fork:' + identity)).rowcount:
+                    for body in parts:
+                        spool.queue('/episodes', body, 'episode:' + body['event_id'])
 
 
 def flush_conversation(spool, harness, conversation, quotes=None):
@@ -1354,10 +1351,11 @@ def flush_conversation(spool, harness, conversation, quotes=None):
         if harness == 'claude' and quotes:
             queue_inherited_quotes(spool, conversation, quotes, deadline)
         origin = source(spool.config, harness)
-        identities = spool.db.execute('''SELECT DISTINCT identity FROM records
-            WHERE source=? AND conversation=?''', (origin, conversation)).fetchall()
+        identities = spool.db.execute('''SELECT identity,min(rowid) FROM records
+            WHERE source=? AND conversation=? GROUP BY identity''', (origin, conversation)).fetchall()
         matched = {}
-        for (identity,) in identities:
+        order = {}
+        for identity, first_seen in identities:
             # Embedded output:<identity>:<block> keys need ordinary upload;
             # message and Codex MCP-result keys derive directly from records.
             for event_identity in ('message:' + identity, 'message:' + identity + ':result'):
@@ -1380,12 +1378,14 @@ def flush_conversation(spool, harness, conversation, quotes=None):
                             or metadata.get('extraction_mode') == 'skip'
                             or metadata.get('evidence_eligible', 1) == 0):
                         continue
+                    # Claude queues inherited messages late. Keep transcript order across
+                    # retries, even after the marker is gone or a raw revision arrives.
+                    order[identifier] = (first_seen if harness == 'claude' else 0, identifier)
                     for index, quote in enumerate(quotes):
-                        # A later raw revision need not create a new projection.
-                        if quote in payload['text'] and identifier > (matched[index][0] if index in matched else 0):
+                        if quote in payload['text'] and (index not in matched or order[identifier] > order[matched[index][0]]):
                             matched[index] = row
         selected = {row[0]: row for row in matched.values()}
-        rows = [selected[identifier] for identifier in sorted(selected)]
+        rows = [selected[identifier] for identifier in sorted(selected, key=order.get)]
         acknowledged = {}
     for identifier, raw, state in rows:
         if state != 'pending' or time.monotonic() >= deadline:
