@@ -97,7 +97,7 @@ pub struct Services {
     pub reauthorization: AtomicBool,
     pub startup_error: Mutex<Option<&'static str>>,
     pub index_error: AtomicBool,
-    stop: Arc<AtomicBool>,
+    pub(crate) stop: Arc<AtomicBool>,
     projection: Arc<RwLock<Option<Arc<Projection>>>>,
     worker: Mutex<Option<Worker>>,
     threads: Mutex<Vec<JoinHandle<()>>>,

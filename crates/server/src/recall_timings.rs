@@ -147,6 +147,7 @@ keys!(
 );
 /// One request's clocks; single-threaded, shared by `&` across the pipeline's closures.
 pub struct RecallTimings {
+    pub(crate) lag: std::cell::OnceCell<std::sync::Arc<memento_ann::LagWait>>,
     stages: [Cell<Duration>; STAGES.len()],
     counts: [Cell<u64>; COUNTS.len()],
     pass: Cell<&'static str>,
@@ -169,6 +170,7 @@ pub struct RecallTimings {
 impl Default for RecallTimings {
     fn default() -> Self {
         Self {
+            lag: Default::default(),
             stages: std::array::from_fn(|_| Cell::new(Duration::ZERO)),
             counts: std::array::from_fn(|_| Cell::new(0)),
             pass: Cell::new("none"),
@@ -266,6 +268,10 @@ impl RecallTimings {
     pub fn archive_incomplete(&self, class: &'static str) {
         self.incomplete("archive_incomplete", class);
         self.failure_tier.set(Some("cold"));
+    }
+    pub fn hot_behind(&self) {
+        self.incomplete("index_behind", "index_lag");
+        self.failure_tier.set(Some("hot"));
     }
     /// The additive phase failed; the legacy offer and its status stand.
     pub fn additive_failed(&self, class: &'static str) {

@@ -653,12 +653,11 @@ impl Retrieval {
             && Period::of(request)?.is_none();
         let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
-            // OD2: automatic recall searches a lagging index as last synchronized; every hit
-            // is hydrated live and the result is labelled `index_behind` below. Explicit
-            // recall keeps the lag failure.
-            let value = projection.snapshot_hot_timed(
+            // A lagging cut still checks every hit live and is labelled below.
+            let value = projection.recall_hot(
                 deadline,
                 request.automatic,
+                timings.lag.get().map(Arc::as_ref),
                 &mut wait,
                 |tx, view| {
                     let at = Instant::now();
@@ -679,7 +678,7 @@ impl Retrieval {
                         let most = if deep { part * 2 / 3 } else { part * 4 / 5 };
                         let enough = now + if deep { most } else { part / 2 };
                         let share = if deep { most } else { messages::ARCHIVE_SHARE };
-                        Some(projection.search_archive(vector, n, pool, now + most, enough, share))
+                        Some(projection.search_archive_with_wait(vector, n, pool, now + most, enough, share, timings.lag.get().cloned()))
                     } else {
                         Self::asks_messages(request, hot.period.is_some()).then(|| {
                             let until = now + messages::GLANCE.min(left / 3);
@@ -727,8 +726,12 @@ impl Retrieval {
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
-        if timings.behind() && timings.failed_part().is_none() {
-            timings.incomplete("index_behind", "index_lag");
+        if timings.behind() {
+            if !request.automatic {
+                timings.hot_behind();
+            } else if timings.failed_part().is_none() {
+                timings.incomplete("index_behind", "index_lag");
+            }
         }
         Ok(results)
     }
@@ -2578,8 +2581,8 @@ impl Retrieval {
         }
         let at = Instant::now();
         let mut wait = SnapshotTiming::default();
-        let result = projection.snapshot_hot_timed(
-            deadline, false, &mut wait,
+        let result = projection.recall_hot(
+            deadline, false, timings.lag.get().map(Arc::as_ref), &mut wait,
             |_, _| Ok(()),
             |tx, ()| {
                 timings.absorb_notes(true);
@@ -2605,6 +2608,9 @@ impl Retrieval {
                 Ok(Some(rows))
             },
         );
+        if wait.behind && matches!(result, Ok(Some(_))) {
+            timings.hot_behind();
+        }
         timings.index(&wait);
         if !matches!(result, Ok(None)) {
             timings.cut("hot", at.elapsed(), &wait, result.is_ok());

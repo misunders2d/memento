@@ -452,6 +452,11 @@ impl AppState {
         deadline: Instant,
         timings: &RecallTimings,
     ) -> Result<Vec<Value>> {
+        if !request.automatic && std::env::var("MEMENTO_EXPLICIT_LAG_WAIT").as_deref() == Ok("1")
+            && let Some(services) = &self.services
+        {
+            timings.lag.get_or_init(|| Arc::new(memento_ann::LagWait::new(services.stop.clone())));
+        }
         if !["cheap", "normal", "deep"].contains(&request.effort.as_str())
             || !(1..=100).contains(&request.limit)
             || request
