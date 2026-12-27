@@ -195,7 +195,7 @@ function loadLayout() {
   return sandbox.window.layout;
 }
 
-// A made-up map of any size: 40 children per circle, every memory linked to the next one.
+// A made-up map of any size: 40 children per cluster, every memory linked to the next one.
 function world(total, rev = 'one') {
   const nameOf = i => `Memory ${i} about a synthetic garden plan with enough words to need several lines`;
   const known = new Map();
@@ -212,9 +212,16 @@ function world(total, rev = 'one') {
       return size <= 40 ? lo : group(lo, hi, at.key, `Topic ${lo}`);
     });
   })();
+  // Where a link that leaves the group ends: in the nearest group around both ends.
+  const beyond = (at, i) => {
+    if (i < 0 || i >= total) return null;
+    while (i < at.lo || i >= at.hi) at = known.get(at.parent);
+    return at.children.find(c => c.lo <= i && i < c.hi).key;
+  };
   const reply = at => {
     const children = open(at), leaf = typeof children[0] === 'number', id = c => leaf ? 'm' + c : c.key;
-    return {key: at.key, parent: at.parent, label: at.name, count: at.hi - at.lo, outside: [],
+    return {key: at.key, parent: at.parent, label: at.name, count: at.hi - at.lo,
+      outside: [[id(children[0]), beyond(at, at.lo - 1), 1], [id(children.at(-1)), beyond(at, at.hi), 1]].filter(link => link[1] !== null),
       children: children.map(c => leaf ? {id: 'm' + c, type: 'knowledge', label: nameOf(c), at: '2026-01-01', count: 1, inside: 0, links: 2}
         : {key: c.key, type: 'person', label: c.name, count: c.hi - c.lo, inside: c.hi - c.lo - 1, links: c.hi - c.lo}),
       links: children.slice(1).map((c, i) => [id(children[i]), id(c), 1])};
@@ -265,24 +272,28 @@ async function mapPage(t, options = {}, clock = false) {
     }
     return route.fulfill({status: 503, json: {detail: 'offline'}});
   });
-  // Two frames first: a camera move is applied on the next frame, and may then ask for more circles.
+  // Two frames first: a camera move is applied on the next frame, and may then ask for more clusters.
   it.settled = async () => {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.waitForFunction(() => map && map.stats().marks && !map.stats().pending && !map.stats().flying);
+    await page.waitForFunction(() => map && map.stats().marks && !map.stats().pending && !map.stats().moving);
   };
   it.stats = () => page.evaluate(() => map.stats());
-  it.tap = async pick => {
-    const at = await page.evaluate(pick), box = await page.locator('#map canvas').boundingBox();
+  it.find = kind => page.evaluate(inFront, kind);
+  it.tap = async kind => {
+    const at = await it.find(kind), box = await page.locator('#map canvas').boundingBox();
     await (options.hasTouch ? page.touchscreen.tap(box.x + at.x, box.y + at.y) : page.mouse.click(box.x + at.x, box.y + at.y));
     await it.settled();
   };
   await page.goto('https://viewer.invalid/ui/');
   return it;
 }
-const closedCircle = () => map.stats().at.filter(c => typeof c.id === 'number' && !c.open)
-  .sort((a, b) => Math.hypot(a.x - 640, a.y - 370) - Math.hypot(b.x - 640, b.y - 370))[0];
-const memoryCircle = () => map.stats().at.filter(c => typeof c.id === 'string' && c.r > 12)
-  .sort((a, b) => Math.hypot(a.x - 640, a.y - 370) - Math.hypot(b.x - 640, b.y - 370))[0];
+// The most central cluster or memory that nothing nearer covers and no control hides.
+function inFront(kind) {
+  const all = map.stats().at.filter(c => !c.open && c.alpha > 0.5);
+  return all.filter(c => typeof c.id === (kind === 'memory' ? 'string' : 'number') && c.r > 8 && c.y > 70 && c.y < innerHeight - 190 && c.x > 60 && c.x < innerWidth - 90
+    && !all.some(o => o.depth < c.depth && Math.hypot(o.x - c.x, o.y - c.y) < o.r + 3))
+    .sort((a, b) => Math.hypot(a.x - innerWidth / 2, a.y - innerHeight / 2) - Math.hypot(b.x - innerWidth / 2, b.y - innerHeight / 2))[0];
+}
 
 test('the opening page is one map of every memory, down to a single one and back', async t => {
   const it = await mapPage(t), {page} = it;
@@ -292,8 +303,12 @@ test('the opening page is one map of every memory, down to a single one and back
   assert(!/version|evidence|scope:|processing|unprocessed|loops|behaviors|\bid\b/i.test(await page.innerText('body')));
   for (const selector of ['#tabs', '#mode', '#browse', '#all-control', '#panel', '#graph-view']) assert(await page.locator(selector).isHidden(), selector);
   assert(!it.requests.some(url => /history|graph|discover|status|vendor|explore|worker/.test(url)), it.requests.join('\n'));
-  for (let depth = 0; depth < 4 && !await page.evaluate(memoryCircle); depth++) await it.tap(closedCircle);
-  await it.tap(memoryCircle);
+  for (let depth = 0; depth < 4 && !await it.find('memory'); depth++) {
+    await it.tap('cluster');
+    // Every connection is in view exactly once, as a line or inside a closed cluster.
+    assert.equal((await it.stats()).hidden, 0);
+  }
+  await it.tap('memory');
   await page.locator('#map-links li').first().waitFor();
   const panel = await page.innerText('#panel');
   assert.match(panel, /Memory \d+ about a synthetic garden plan/);
@@ -322,10 +337,10 @@ test('the opening page is one map of every memory, down to a single one and back
   await canvas.press('0');
   await page.waitForFunction(() => map.stats().focus === 'All memories');
   // The wheel zooms on the spot under the pointer.
-  const box = await canvas.boundingBox(), before = await page.evaluate(closedCircle);
+  const box = await canvas.boundingBox(), before = await it.find('cluster');
   await page.mouse.move(box.x + before.x, box.y + before.y);
   await page.mouse.wheel(0, -200);
-  await page.waitForFunction(r => map.stats().at.some(c => c.r > r), before.r * 1.3);
+  await page.waitForFunction(([id, depth]) => map.stats().at.some(c => c.id === id && c.depth < depth), [before.id, before.depth / 1.3]);
   const after = (await it.stats()).at.find(c => c.id === before.id);
   assert(Math.hypot(after.x - before.x, after.y - before.y) < 1.5);
   // Search goes straight to a memory on the same map.
@@ -335,7 +350,7 @@ test('the opening page is one map of every memory, down to a single one and back
   await page.locator('text=Memory 41234 about').waitFor();
   await it.settled();
   const found = (await it.stats()).at.find(c => c.id === 'm41234'), list = await page.locator('#map-list').boundingBox();
-  assert(found.r > 60 && found.x - found.r > list.x + list.width - box.x, 'the memory is large and clear of the results');
+  assert(found.r > 30 && found.x - found.r > list.x + list.width - box.x, 'the memory is large and clear of the results');
   // Every other tool is one step away, and leaving drops the map.
   await page.click('#tools-toggle');
   for (const view of ['memories', 'behaviors', 'loops', 'unprocessed', 'processing']) {
@@ -347,6 +362,162 @@ test('the opening page is one map of every memory, down to a single one and back
   await page.click('#tools-toggle');
   await it.settled();
   assert(await page.locator('#tabs').isHidden());
+  assert.deepEqual(it.errors, []);
+});
+
+// Turn the view with real pointer drags of 0.007 radians per pixel.
+async function drag(page, dx, dy, steps = 6) {
+  const box = await page.locator('#map canvas').boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+  while (Math.abs(dx) > 1e-3 || Math.abs(dy) > 1e-3) {
+    const a = Math.max(-300, Math.min(300, dx)), b = Math.max(-200, Math.min(200, dy));
+    await page.mouse.move(x - a / 2, y - b / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + a / 2, y + b / 2, {steps});
+    await page.mouse.up();
+    dx -= a; dy -= b;
+  }
+}
+
+test('the map is a real volume: turning it moves near and far memories apart', async t => {
+  const it = await mapPage(t), {page} = it;
+  await it.settled();
+  const start = await it.stats();
+  assert(start.marks > 300 && start.marks <= 1000, `the first view already shows ${start.marks} spheres`);
+  for (const axis of [0, 1, 2]) {
+    const values = start.at.map(c => c.p[axis]);
+    assert(Math.max(...values) - Math.min(...values) > 0.7, `spread on axis ${axis}`);
+  }
+  await drag(page, 60, 0);
+  await it.settled();
+  const turned = await it.stats(), moved = {near: [], far: []};
+  assert(Math.abs(turned.cam.yaw - start.cam.yaw) > 0.3 && turned.cam.d === start.cam.d);
+  for (const c of turned.at) {
+    const was = start.at.find(o => o.id === c.id);
+    if (!was) continue;
+    assert.deepEqual(c.p, was.p, 'only the camera moved');
+    if (was.depth < start.cam.d - 0.25) moved.near.push(c.x - was.x);
+    if (was.depth > start.cam.d + 0.25) moved.far.push(c.x - was.x);
+  }
+  const mean = list => list.reduce((a, b) => a + b, 0) / list.length;
+  assert(mean(moved.near) > 20 && mean(moved.far) < -10, `near ${mean(moved.near)} px, far ${mean(moved.far)} px`);
+  // The same spheres look smaller when they are farther away.
+  const same = start.at.filter(c => !c.open).map(c => [c, turned.at.find(o => o.id === c.id)]).filter(([a, b]) => b && b.depth > a.depth * 1.15);
+  assert(same.length > 10 && same.every(([a, b]) => b.r < a.r));
+  // The same map version puts everything back in the same places, on any screen.
+  const places = async () => new Map((await it.stats()).at.map(c => [c.id, c.p])), known = await places();
+  for (const size of [{width: 1280, height: 800}, {width: 390, height: 844}]) {
+    await page.setViewportSize(size);
+    await page.reload();
+    await it.settled();
+    const same = [...await places()].filter(([id]) => known.has(id));
+    assert(same.length > 40);
+    for (const [id, p] of same) assert.deepEqual(p, known.get(id));
+  }
+  assert.deepEqual(it.errors, []);
+});
+
+test('a nearer memory covers a farther one, from either side', async t => {
+  const it = await mapPage(t), {page} = it;
+  const child = (id, type) => ({id, type, label: id, at: '2026-01-01', count: 1, inside: 0, links: 1});
+  it.hold = async () => ({json: {rev: 'pair', newer: false, memories: 2, links: 1, groups: [{key: 0, parent: null, label: 'All memories', count: 2,
+    children: [child('red', 'decision'), child('blue', 'knowledge')], links: [['red', 'blue', 1]], outside: []}]}});
+  await page.reload();
+  await it.settled();
+  const at = async id => (await it.stats()).at.find(c => c.id === id);
+  for (const [front, rear] of [['red', 'blue'], ['blue', 'red']]) {
+    const [a, b, {cam}] = [await at(front), await at(rear), await it.stats()];
+    const [x, y, z] = a.p.map((v, i) => v - b.p[i]), long = Math.hypot(x, y, z);
+    const yaw = Math.atan2(Math.sin(Math.atan2(x, z) - cam.yaw), Math.cos(Math.atan2(x, z) - cam.yaw));
+    await drag(page, -yaw / 0.007, (Math.asin(y / long) - cam.pitch) / 0.007);
+    await it.settled();
+    const [near, far] = [await at(front), await at(rear)];
+    assert(near.depth < far.depth && Math.hypot(near.x - far.x, near.y - far.y) < 3, 'they line up');
+    const pixel = await page.evaluate(({x, y}) => [...document.querySelector('#map canvas').getContext('2d')
+      .getImageData(Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio), 1, 1).data], far);
+    assert(front === 'red' ? pixel[0] > pixel[2] + 40 : pixel[2] > pixel[0] + 40, `${front} in front shows ${pixel}`);
+    const box = await page.locator('#map canvas').boundingBox();
+    await page.mouse.move(box.x + near.x, box.y + near.y);
+    await page.waitForFunction(id => map.stats().hover === id, front);
+  }
+  assert.deepEqual(it.errors, []);
+});
+
+test('flying travels through the map and loads what comes near', async t => {
+  const it = await mapPage(t), {page} = it;
+  await it.settled();
+  const canvas = page.locator('#map canvas'), gap = (a, b) => Math.hypot(a.eye.x - b.eye.x, a.eye.y - b.eye.y, a.eye.z - b.eye.z);
+  assert(await page.locator('#map-hint').isHidden());
+  await page.click('[data-map-flight=fly]');
+  await it.settled();
+  assert(await page.locator('#map-hint').isVisible());
+  assert.equal(await page.getAttribute('[data-map-flight=fly]', 'aria-pressed'), 'true');
+  assert.equal(await page.getAttribute('#map-in', 'aria-label'), 'Move forward');
+  // Looking around turns the head only.
+  const before = await it.stats();
+  await drag(page, 80, 20);
+  await it.settled();
+  const looked = await it.stats();
+  assert(gap(before, looked) < 1e-9 && Math.abs(looked.cam.yaw - before.cam.yaw) > 0.4);
+  await drag(page, -80, -20);
+  // Moving goes where the camera looks and opens clusters on the way.
+  const asked = it.requests.length;
+  await canvas.focus();
+  await page.keyboard.down('w');
+  await page.waitForFunction(() => map.stats().at.some(c => typeof c.id === 'string'), null, {timeout: 15000});
+  await page.keyboard.up('w');
+  await it.settled();
+  const inside = await it.stats();
+  assert(gap(looked, inside) > 0.2, 'the camera travelled');
+  assert(it.requests.slice(asked).some(url => /map\?.*group=/.test(url)), 'nearby clusters were loaded');
+  assert(inside.groups <= 48 && inside.open <= 16);
+  await page.mouse.wheel(0, 200);
+  await it.settled();
+  const backed = await it.stats();
+  assert(gap(inside, backed) > 1e-4 && backed.flying);
+  // Escape returns to orbit without moving the picture, and only then leaves the cluster.
+  await canvas.press('Escape');
+  await it.settled();
+  const orbit = await it.stats();
+  assert(!orbit.flying && gap(backed, orbit) < 1e-9);
+  assert(await page.locator('#map-hint').isHidden());
+  await canvas.press('0');
+  await it.settled();
+  assert(Math.abs((await it.stats()).cam.d - (await page.evaluate(() => (map.home(), map.stats().cam.d)))) < 1e-9);
+  assert.equal((await it.stats()).focus, 'All memories');
+  assert.deepEqual(it.errors, []);
+});
+
+test('with motion allowed the camera travels, coasts and stops', async t => {
+  const it = await mapPage(t, {reducedMotion: 'no-preference'}), {page} = it;
+  await it.settled();
+  // A slow machine may hold the pointer still before release; then there is nothing to continue.
+  let coasted = 0;
+  for (let i = 0; i < 5 && coasted < 0.05; i++) {
+    await drag(page, 90, 0);
+    const released = (await it.stats()).cam.yaw;
+    await it.settled();
+    coasted = released - (await it.stats()).cam.yaw;
+  }
+  assert(coasted > 0.05 && coasted < 2, `turned on by ${coasted} after release`);
+  const path = await page.evaluate(async () => {
+    const seen = [];
+    map.goTo('m41234');
+    const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+    for (let i = 0; i < 400; i++) {
+      await next();
+      const {cam, moving, pending, at, groups, open} = map.stats();
+      seen.push({d: cam.d, x: cam.x, groups, open});
+      if (i > 5 && !moving && !pending && at.some(c => c.id === 'm41234')) break;
+    }
+    return seen;
+  });
+  const steps = new Set(path.map(p => p.d.toPrecision(6)));
+  assert(steps.size > 12, `${steps.size} steps on the way`);
+  assert(path.every(p => p.groups <= 48 && p.open <= 16));
+  assert((await it.stats()).at.some(c => c.id === 'm41234' && c.r > 30));
+  await page.click('#map-home');
+  await it.settled();
+  assert.equal((await it.stats()).focus, 'All memories');
   assert.deepEqual(it.errors, []);
 });
 
@@ -367,7 +538,7 @@ test('a map view never outlives its scope or version', async t => {
   assert.match(await page.innerText('#map-status'), /^60,000/);
   assert(it.requests.some(url => url.includes('scope=professional')));
   // Something shown was forgotten: the old view goes at once and a fresh one replaces it.
-  await it.tap(closedCircle);
+  await it.tap('cluster');
   const fresh = world(300, 'two');
   it.hold = async q => q.get('rev') === 'one' ? {status: 409, json: {detail: 'The map changed. Reload it.'}} : {json: fresh.answer(q)};
   await page.evaluate(() => map.goTo('m5'));
@@ -402,7 +573,7 @@ test('a map view never outlives its scope or version', async t => {
     assert.equal(await page.evaluate(() => state.view), 'map');
   }
   await page.waitForTimeout(1050);
-  await it.tap(closedCircle);
+  await it.tap('cluster');
   assert(await page.locator('#map-state').isHidden());
   assert((await it.stats()).open > 1);
   // A service without a map keeps its lists.
@@ -444,9 +615,29 @@ test('the map works by touch on a small phone', async t => {
   for (const gap of [30, 45, 60, 80, 100]) await touch('touchMove', gap);
   await touch('touchEnd');
   await it.settled();
-  const near = await it.stats();
-  assert(near.cam.k > start.cam.k * 3, `pinch ${start.cam.k} to ${near.cam.k}`);
+  // The sphere between the fingers comes closer by about as much as they spread.
+  const near = await it.stats(), off = c => Math.max(0, Math.hypot(c.x - 160, c.y - box.height / 2) - c.r);
+  const spot = start.at.filter(c => !c.open && c.alpha > 0.5).sort((a, b) => off(a) - off(b) || a.depth - b.depth)[0];
+  const away = s => Math.hypot(s.eye.x - spot.p[0], s.eye.y - spot.p[1], s.eye.z - spot.p[2]);
+  assert(away(near) < away(start) / 3, `pinch ${away(start)} to ${away(near)}`);
   assert(await page.locator('#panel').isHidden(), 'a pinch is not a tap');
+  // In flight one finger looks around on the spot and a pinch travels.
+  await page.click('[data-map-flight=fly]');
+  await it.settled();
+  const gap = (a, b) => Math.hypot(a.eye.x - b.eye.x, a.eye.y - b.eye.y, a.eye.z - b.eye.z), flying = await it.stats();
+  const finger = (type, x) => session.send('Input.dispatchTouchEvent', {type, touchPoints: x ? [{x, y, id: 1}] : []});
+  await finger('touchStart', 120);
+  for (const x of [140, 170, 200]) await finger('touchMove', x);
+  await finger('touchEnd');
+  await it.settled();
+  const looked = await it.stats();
+  assert(gap(flying, looked) < 1e-9 && Math.abs(looked.cam.yaw - flying.cam.yaw) > 0.2, 'one finger turns the head');
+  await touch('touchStart', 20);
+  for (const gap of [30, 45, 60]) await touch('touchMove', gap);
+  await touch('touchEnd');
+  await it.settled();
+  assert(gap(looked, await it.stats()) > near.cam.d * 0.05, 'a pinch travels');
+  await page.click('[data-map-flight=orbit]');
   await page.click('#map-home');
   await it.settled();
   await page.click('#map-contents');

@@ -1082,8 +1082,26 @@ async function openMap() {
     covered: () => $('map-list').hidden || narrow.matches ? 0 : $('map-list').offsetWidth + 16,
     request: (params, signal) => mapRequest('api/map', params, signal),
     onInvalidate: () => { closePanel(); clearSearch(); },
+    overlays: mapOverlays, onFlight: syncMapFlight,
     onSelect: id => id ? openMemory(id) : closePanel(), onView: showMapView, onMessage: mapMessage});
   map.show(state.scope);
+}
+// Boxes the names on the map must keep clear of.
+function mapOverlays() {
+  const base = $('map').getBoundingClientRect(), boxes = [];
+  for (const id of ['map-trail', 'map-status', 'map-flight', 'map-hint', 'map-refresh', 'map-list', 'map-tools']) {
+    const rect = $(id).getBoundingClientRect();
+    if (rect.width && rect.height) boxes.push([rect.left - base.left, rect.top - base.top, rect.width, rect.height]);
+  }
+  return boxes;
+}
+function syncMapFlight(active) {
+  $('map-hint').hidden = !active;
+  for (const button of document.querySelectorAll('[data-map-flight]')) button.setAttribute('aria-pressed', String((button.dataset.mapFlight === 'fly') === active));
+  for (const [id, label] of [['map-in', active ? 'Move forward' : 'Zoom in'], ['map-out', active ? 'Move backward' : 'Zoom out']]) {
+    $(id).title = label;
+    $(id).setAttribute('aria-label', label);
+  }
 }
 function mapMessage(text, retry, small, error) {
   // The Python comparison service has no map; it keeps the lists it always had.
@@ -1105,7 +1123,7 @@ function showMapView(view) {
   $('map-refresh').hidden = !view.newer;
   if (mapView.listing) mapList();
 }
-// One list for two uses: search results, or what the current circle holds.
+// One list for two uses: search results, or what the current cluster holds.
 function mapList() {
   const list = $('map-list'), searching = Boolean(state.searchQuery);
   list.hidden = !searching && !mapView.listing;
@@ -1638,6 +1656,7 @@ $('panel-close').addEventListener('click', () => { map?.deselect(); select(null)
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
   if (inFlight) explorer.setFlight(false);
+  else if (map?.flying()) map.setFlight(false);
   else if (!$('panel').hidden) { map?.deselect(); select(null); }
   else if (onMap() && !$('map-list').hidden) { mapView.listing = false; clearSearch(); }
 });
@@ -1647,6 +1666,10 @@ $('tools-toggle').addEventListener('click', () => {
   document.body.classList.toggle('simple', !state.toolsOpen);
   $('tools-toggle').setAttribute('aria-expanded', String(state.toolsOpen));
   if (state.toolsOpen) document.querySelector('#tabs [aria-pressed="true"]').focus();
+});
+$('map-flight').addEventListener('click', event => {
+  const button = event.target.closest('[data-map-flight]');
+  if (button) map?.setFlight(button.dataset.mapFlight === 'fly');
 });
 $('map-in').addEventListener('click', () => map?.zoom(1.7));
 $('map-out').addEventListener('click', () => map?.zoom(1 / 1.7));
