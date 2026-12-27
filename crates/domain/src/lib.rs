@@ -302,7 +302,7 @@ impl TxGraph {
                 coalesce(json_extract(metadata,'$.evidence_eligible'),1)!=0 AND kind NOT IN \
                 ('native_record','native_hook','native_live_record') AND NOT EXISTS (SELECT 1 FROM \
                 forgotten_sources f WHERE f.source=episodes.source AND f.event_id=episodes.event_id) ORDER \
-                BY seq DESC LIMIT 1", params![origin, conversation, quote])?
+                BY julianday(coalesce(occurred_at,captured_at)) DESC, seq DESC LIMIT 1", params![origin, conversation, quote])?
                 .ok_or(Error::Validation("Evidence quote was not found in the current conversation"))?;
             let mut source = source.clone();
             source["episode_id"] = row["id"].clone();

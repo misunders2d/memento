@@ -98,6 +98,84 @@ impl Fixture {
 }
 
 #[test]
+fn quote_evidence_uses_message_time_even_when_a_fork_copy_arrives_last() {
+    let f = Fixture::new();
+    let capture = |id: &str, kind: &str, text: &str, occurred: Option<&str>, captured: &str| {
+        f.graph.store.write(|tx| {
+            tx.sql().execute("INSERT INTO episodes(id,source,event_id,conversation_id,kind,text,occurred_at,metadata,captured_at) \
+                VALUES (?1,'contract',?1,'child',?2,?3,?4,'{}',?5)",
+                params![id, kind, text, occurred, captured])?;
+            Ok(())
+        }).unwrap();
+    };
+    let save = |key: &str, evidence: Value| {
+        let mut command = f.command(key, key, "");
+        command["source"] = json!("contract");
+        command["conversation_id"] = json!("child");
+        command["evidence"] = evidence;
+        f.graph.remember(parse(command)).unwrap()
+    };
+    let citations =
+        |result: &Value| f.history(result["id"].as_str().unwrap())[0]["evidence"].clone();
+    let now = "2026-10-18T12:00:00Z";
+    capture("local", "user", "shared words", Some(now), now);
+    capture(
+        "copy",
+        "assistant",
+        "shared words and extra detail",
+        Some("2026-10-18T13:00:00+02:00"),
+        "2026-10-18T12:01:00Z",
+    );
+    let shared = json!([{"quote":"shared words"}]);
+    let extra = save("detail", json!([{"quote":"extra detail"}]));
+    assert_eq!(citations(&extra)[0]["episode_id"], "copy");
+    let second = save("shared", shared.clone());
+    assert_eq!(citations(&second)[0]["episode_id"], "local");
+    let both = save(
+        "both",
+        json!([{"quote":"extra detail"},{"quote":"shared words"}]),
+    );
+    let evidence = citations(&both);
+    assert_eq!(evidence.as_array().unwrap().len(), 2);
+    for item in evidence.as_array().unwrap() {
+        assert_eq!(
+            item["episode_id"],
+            if item["quote"] == "shared words" {
+                "local"
+            } else {
+                "copy"
+            }
+        );
+    }
+
+    // Equal instants use sequence. Missing message times use capture time.
+    capture(
+        "tie",
+        "assistant",
+        "shared words",
+        Some("2026-10-18T14:00:00+02:00"),
+        now,
+    );
+    assert_eq!(
+        citations(&save("equal time", shared.clone()))[0]["episode_id"],
+        "tie"
+    );
+    capture(
+        "untimed",
+        "user",
+        "shared words",
+        None,
+        "2026-10-18T12:02:00Z",
+    );
+    assert_eq!(
+        citations(&save("no time", shared.clone()))[0]["episode_id"],
+        "untimed"
+    );
+    assert_eq!(save("shared", shared), second);
+    assert_eq!(citations(&second)[0]["episode_id"], "local");
+}
+
+#[test]
 fn evidence_unicode_overlap_atomic_retry_and_command_conflict() {
     let f = Fixture::new();
     let first = f.remember("unicode", "brain", "🧠б");
