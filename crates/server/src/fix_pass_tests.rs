@@ -107,6 +107,45 @@ fn od2_lag(f: &Fixture) {
         .unwrap();
 }
 #[test]
+fn od2_file_parts_follow_the_live_scope_when_hot_lags() {
+    let f = Fixture::new();
+    let id = ranking_media_point(&f, "text", 0.98);
+    let text = "Synthetic attachment provenance";
+    let source = f.store.read(|tx| Ok(tx.sql().query_row(
+        "SELECT episode_id FROM graph_evidence WHERE target=?", [&id], |r| r.get::<_, String>(0),
+    )?)).unwrap();
+    let reclassify = |scope: &str| f.graph.supersede(serde_json::from_value(json!({
+        "command_id":scope, "actor":"owner", "why":"Correct file scope", "old":id, "kind":"correction",
+        "new":{"type":"media","text":text,"scope":[scope]},
+        "evidence":[{"episode_id":source,"quote":text}]
+    })).unwrap()).unwrap();
+    assert_eq!(reclassify("professional")["version"], 2);
+    gf_rebuild(&f, true);
+    assert_eq!(reclassify("personal")["version"], 3);
+    od2_lag(&f);
+    // The query matches only by vector. The old index can still propose this
+    // part for its former scope, and cannot yet find it by its new scope.
+    let found = |automatic, scope: Option<&str>| {
+        let request = RecallRequest {
+            query: "quartz".into(), effort: "cheap".into(), limit: 6, automatic,
+            scope: scope.map(str::to_owned), ..Default::default()
+        };
+        let timings = RecallTimings::default();
+        let rows = Retrieval::passes(&f.projection, &request, &fp_vector(), Instant::now() + 5 * SECOND, &ap_pass, &timings).unwrap();
+        (ids(&rows).contains(&id), timings.status())
+    };
+    for automatic in [false, true] {
+        assert_eq!(found(automatic, None), (true, "index_behind"));
+        assert_eq!(found(automatic, Some("professional")), (false, "index_behind"));
+        assert_eq!(found(automatic, Some("personal")), (false, "index_behind"));
+    }
+    while !f.projection.synchronize(Tier::Hot).unwrap() {}
+    for automatic in [false, true] {
+        assert_eq!(found(automatic, Some("personal")), (true, "complete"));
+        assert_eq!(found(automatic, Some("professional")), (false, "complete"));
+    }
+}
+#[test]
 fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
     let mut f = Fixture::new();
     let (p, kept) = gf_person_with_fact(&mut f, "Orla Venn", "Orla Venn maintains the kiln rota", "personal");

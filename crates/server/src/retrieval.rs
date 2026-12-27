@@ -1582,6 +1582,13 @@ impl Retrieval {
         let Some(mut record) = hydrated.current(tx, hit)? else {
             return Ok(None);
         };
+        // A file's scope can change while its segment vectors stay current.
+        if let Some(scope) = request.scope.as_deref() {
+            records::scope(&mut record)?;
+            if !record["scope"].as_array().is_some_and(|scopes| scopes.iter().any(|s| s == scope)) {
+                return Ok(None);
+            }
+        }
         let id = key(&record).to_owned();
         let keyword = keyword_targets.contains(&id);
         let cosine = hit.cosine as f64;

@@ -175,6 +175,10 @@ fn a_tool_reply_says_when_the_archive_part_is_missing() {
     assert_eq!(value["structuredContent"]["recall_status"], "index_behind");
     assert_eq!(value["structuredContent"]["recall_failure"], "index_lag");
     assert!(value["content"][0]["text"].as_str().unwrap().contains("Repeat the search in a few seconds."));
+    assert!(value["content"][0]["text"].as_str().unwrap().contains("archive of older conversations"));
+    let (_, both, _) = ap_deep(&p, 5 * SECOND, &ap_pass);
+    assert_eq!(ap_label(&both), ["index_behind", "index_lag", "hot"]);
+    assert_eq!(both["cold_failure"], "index_lag");
     while !p.f.projection.synchronize(Tier::Hot).unwrap() {}
     let value = reply(&p, "quartz", "deep");
     assert_eq!(value["structuredContent"]["recall_status"], "archive_incomplete", "{value}");

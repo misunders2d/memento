@@ -154,6 +154,8 @@ pub struct RecallTimings {
     // One entry per snapshot cut, in order: (pass, wall, index wait, ok, failed tier).
     cuts: std::cell::RefCell<Vec<Value>>,
     failure_tier: Cell<Option<&'static str>>,
+    // Keep the archive failure when Hot lag takes precedence in the response.
+    cold_failure: Cell<Option<&'static str>>,
     // A successful response that is knowingly partial: (status, failure class of the missing part).
     incomplete: Cell<Option<(&'static str, &'static str)>>,
     // Additive-phase failure class; the legacy offer and status were kept.
@@ -175,6 +177,7 @@ impl Default for RecallTimings {
             caught_up: Cell::new(false),
             cuts: Default::default(),
             failure_tier: Cell::new(None),
+            cold_failure: Cell::new(None),
             incomplete: Cell::new(None),
             additive_failed: Cell::new(None),
             name_coverage: Cell::new(None),
@@ -267,7 +270,13 @@ impl RecallTimings {
         self.incomplete("archive_incomplete", class);
         self.failure_tier.set(Some("cold"));
     }
+    pub fn archive_missing(&self) -> bool {
+        self.status() == "archive_incomplete" || self.cold_failure.get().is_some()
+    }
     pub fn hot_behind(&self) {
+        if self.status() == "archive_incomplete" {
+            self.cold_failure.set(self.incomplete_class());
+        }
         self.incomplete("index_behind", "index_lag");
         self.failure_tier.set(Some("hot"));
     }
@@ -352,6 +361,9 @@ impl RecallTimings {
         let mut value = self.json(request, total);
         value["failure"] = json!(error.map(failure_class).or(self.incomplete_class()));
         value["failure_tier"] = json!(self.failure_tier.get().filter(|_| error.is_some() || self.incomplete.get().is_some()));
+        if let Some(class) = self.cold_failure.get() {
+            value["cold_failure"] = json!(class);
+        }
         value["status"] = json!(if error.is_some() { "failed" } else { self.status() });
         value
     }
