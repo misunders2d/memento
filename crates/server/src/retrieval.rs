@@ -654,10 +654,9 @@ impl Retrieval {
         let cut = |archive: bool, deadline: Instant, label: &'static str| {
             let (at, mut wait) = (Instant::now(), SnapshotTiming::default());
             // A lagging cut still checks every hit live and is labelled below.
-            let value = projection.recall_hot(
+            let value = projection.snapshot_hot_timed(
                 deadline,
-                request.automatic,
-                timings.lag.get().map(Arc::as_ref),
+                true,
                 &mut wait,
                 |tx, view| {
                     let at = Instant::now();
@@ -678,7 +677,7 @@ impl Retrieval {
                         let most = if deep { part * 2 / 3 } else { part * 4 / 5 };
                         let enough = now + if deep { most } else { part / 2 };
                         let share = if deep { most } else { messages::ARCHIVE_SHARE };
-                        Some(projection.search_archive_with_wait(vector, n, pool, now + most, enough, share, timings.lag.get().cloned()))
+                        Some(projection.search_archive(vector, n, pool, now + most, enough, share))
                     } else {
                         Self::asks_messages(request, hot.period.is_some()).then(|| {
                             let until = now + messages::GLANCE.min(left / 3);
@@ -710,24 +709,23 @@ impl Retrieval {
             timings.index(&wait);
             timings.cut(label, at.elapsed(), &wait, value.is_ok());
             timings.count(Count::Passes, 1);
-            (value, at, wait.behind)
+            (value, at)
         };
-        let (value, at, mut behind) = cut(deep, deadline, if deep { "archive" } else { "hot" });
+        let (value, at) = cut(deep, deadline, if deep { "archive" } else { "hot" });
         timings.lap(Stage::FirstPass, at);
         timings.pass(if deep { "archive" } else { "hot" });
         let (mut results, need_archive) = value?;
         if need_archive && !deep && !request.automatic {
             // Explicit recall falls back to Cold raw history only when curated Hot memory was
             // insufficient, on a new cut.
-            let (value, at, archive_behind) = cut(true, deadline, "archive");
+            let (value, at) = cut(true, deadline, "archive");
             timings.lap(Stage::ArchivePass, at);
             timings.pass("archive");
             results = value?.0;
-            behind = archive_behind;
         }
         // OD2 (owner decision): indexed hits from a lagging index plus the live SQLite
         // keyword/name rows are delivered, labelled partial, never as complete recall.
-        if behind {
+        if timings.behind() {
             if !request.automatic {
                 timings.hot_behind();
             } else if timings.failed_part().is_none() {
@@ -2582,8 +2580,8 @@ impl Retrieval {
         }
         let at = Instant::now();
         let mut wait = SnapshotTiming::default();
-        let result = projection.recall_hot(
-            deadline, false, timings.lag.get().map(Arc::as_ref), &mut wait,
+        let result = projection.snapshot_hot_timed(
+            deadline, true, &mut wait,
             |_, _| Ok(()),
             |tx, ()| {
                 timings.absorb_notes(true);
@@ -3694,6 +3692,11 @@ mod tests {
         ).unwrap();
         assert_eq!(reference[0]["match"], "entity_name");
         assert_eq!(run(&request).unwrap(), reference);
+        od2_lag(&f);
+        let timings = RecallTimings::default();
+        let named = Retrieval::explicit_names(&f.projection, &request, Instant::now() + SECOND, &timings).unwrap();
+        assert_eq!(named.unwrap(), reference);
+        assert_eq!((timings.status(), timings.incomplete_class()), ("index_behind", Some("index_lag")));
         request.scope = Some("professional".into());
         assert!(run(&request).is_none());
         request.scope = None;

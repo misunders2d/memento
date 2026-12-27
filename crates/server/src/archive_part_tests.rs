@@ -109,12 +109,36 @@ fn deep_recall_keeps_its_memories_when_reading_raw_passages_runs_out_of_time() {
     assert!(matches!(rows, Err(Error::Unavailable("Text passage scoring returned invalid logits"))), "{rows:?}");
 }
 
-fn archive_reply(p: &ArchivePart, query: &str, effort: &str) -> Value {
+#[test]
+fn explicit_lag_status_comes_from_the_cut_that_answered() {
+    let p = ap_fixture(true);
+    od2_lag(&p.f);
+    while !p.f.projection.synchronize(Tier::Cold).unwrap() {}
+    // No exact keyword hit. Rejecting the Hot passage forces a second cut.
+    let request = RecallRequest { query: "mineral".into(), effort: "normal".into(), limit: 6, ..Default::default() };
+    for catch_up in [false, true] {
+        let timings = RecallTimings::default();
+        let score = |documents: &[&str], _: Instant| {
+            if catch_up {
+                while !p.f.projection.follow(Tier::Hot)? {}
+            }
+            Ok(vec![-100.; documents.len()])
+        };
+        let start = Instant::now();
+        Retrieval::passes(&p.f.projection, &request, &fp_vector(), start + 2 * SECOND, &score, &timings).unwrap();
+        let outcome = timings.json_outcome(&request, start.elapsed(), None);
+        assert_eq!(outcome["pass"], "archive", "{outcome}");
+        let expected = if catch_up { ["complete", "-", "-"] } else { ["index_behind", "index_lag", "hot"] };
+        assert_eq!(ap_label(&outcome), expected, "{outcome}");
+    }
+}
+
+#[test]
+fn a_tool_reply_says_when_the_archive_part_is_missing() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    {
+    let reply = |p: &ArchivePart, query: &str, effort: &str| {
         use tower::ServiceExt;
         let mut state = crate::AppState::new(p.f.store.clone()).unwrap();
-        state.services = Some(Arc::new(crate::runtime::Services::idle()));
         state.recall = Some(Arc::new(TimedRecall(p.f.projection.clone())));
         let request = axum::http::Request::post("/mcp/")
             .header("host", "127.0.0.1:8765")
@@ -131,91 +155,31 @@ fn archive_reply(p: &ArchivePart, query: &str, effort: &str) -> Value {
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
             serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
         })
-    }
-}
-
-#[test]
-fn explicit_lag_on_a_discarded_cut_does_not_label_the_final_answer() {
-    for names in [true, false] {
-        let p = ap_fixture(true);
-        let projection = &p.f.projection;
-        od2_lag(&p.f);
-        while !projection.follow(Tier::Cold).unwrap() {}
-        let request = RecallRequest {
-            // No exact keyword hit bypassing the passage scorer.
-            query: "mineral".into(), effort: "normal".into(), limit: if names { 1 } else { 6 },
-            ..Default::default()
-        };
-        let timings = RecallTimings::default();
-        timings.lag.get_or_init(|| Arc::new(memento_ann::LagWait::new(Arc::default())));
-        let start = Instant::now();
-        let deadline = start + 2 * SECOND;
-        if names {
-            assert!(Retrieval::explicit_names(projection, &request, deadline, &timings).unwrap().is_none());
-            while !projection.follow(Tier::Hot).unwrap() {}
-        }
-        let score = |documents: &[&str], _: Instant| {
-            // A rejected Hot passage sends the question to a fresh archive cut.
-            while !projection.follow(Tier::Hot)? {}
-            Ok(vec![if names { 1. } else { -100. }; documents.len()])
-        };
-        Retrieval::passes(projection, &request, &fp_vector(), deadline, &score, &timings).unwrap();
-        let outcome = timings.json(&request, start.elapsed());
-        assert_eq!(outcome["pass"], if names { "hot" } else { "archive" }, "{outcome}");
-        assert_eq!(timings.status(), "complete", "{outcome}");
-    }
-}
-
-#[test]
-fn explicit_lag_is_visible_over_http_and_mcp_and_clears_on_sync() {
-    const SETTING: &str = "MEMENTO_EXPLICIT_LAG_WAIT";
-    if std::env::var(SETTING).as_deref() != Ok("1") {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "retrieval::tests::explicit_lag_is_visible_over_http_and_mcp_and_clears_on_sync"])
-            .env(SETTING, "1").status().unwrap();
-        assert!(child.success());
-        return;
-    }
+    };
     let p = ap_fixture(true);
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let mut state = crate::AppState::new(p.f.store.clone()).unwrap();
-    state.services = Some(Arc::new(crate::runtime::Services::idle()));
     state.recall = Some(Arc::new(TimedRecall(p.f.projection.clone())));
-    let http = || runtime.block_on(call(&state, "GET", "/recall?q=quartz&effort=normal&limit=6&explain=true", None));
     od2_lag(&p.f);
-    let start = Instant::now();
-    let value = archive_reply(&p, "quartz", "deep");
-    // Hot and Cold together use one budget. The more general Hot warning wins.
-    assert!((3 * SECOND..5 * SECOND).contains(&start.elapsed()));
-    assert_eq!(value["isError"], false, "{value}");
-    let fields = &value["structuredContent"];
-    assert_eq!(fields["recall_status"], "index_behind", "{fields}");
-    assert_eq!(fields["recall_failure"], "index_lag");
-    assert!(value["content"][0]["text"].as_str().unwrap().contains("index is catching up"));
-    let response = http();
+    let response = runtime.block_on(call(&state, "GET", "/recall?q=quartz&effort=normal&limit=6", None));
     assert_eq!(response["recall_status"], "index_behind", "{response}");
     assert_eq!(response["recall_failure"], "index_lag");
     assert!(!response["memories"].as_array().unwrap().is_empty());
-    while !p.f.projection.follow(Tier::Hot).unwrap() {}
-    let value = archive_reply(&p, "quartz", "deep");
+    let empty = runtime.block_on(call(&state, "GET", "/recall?q=quartz&scope=professional&effort=normal", None));
+    assert_eq!(empty["memories"], json!([]), "{empty}");
+    assert_eq!(empty["recall_status"], "index_behind");
+    assert_eq!(empty["recall_failure"], "index_lag");
+    // Deep asks both tiers. Report Hot lag even if Cold is also behind.
+    let value = reply(&p, "quartz", "deep");
+    assert_eq!(value["isError"], false, "{value}");
+    assert!(value["content"][0]["text"].as_str().unwrap().contains(&p.memory));
+    assert_eq!(value["structuredContent"]["recall_status"], "index_behind");
+    assert_eq!(value["structuredContent"]["recall_failure"], "index_lag");
+    assert!(value["content"][0]["text"].as_str().unwrap().contains("Repeat the search in a few seconds."));
+    while !p.f.projection.synchronize(Tier::Hot).unwrap() {}
+    let value = reply(&p, "quartz", "deep");
     assert_eq!(value["structuredContent"]["recall_status"], "archive_incomplete", "{value}");
     assert_eq!(value["structuredContent"]["recall_failure"], "index_lag");
-    while !p.f.projection.follow(Tier::Cold).unwrap() {}
-    od2_lag(&p.f);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(150));
-            while !p.f.projection.follow(Tier::Hot).unwrap() {}
-        });
-        let response = http();
-        assert!(response.get("recall_status").is_none(), "{response}");
-        assert!(!response["memories"].as_array().unwrap().is_empty());
-    });
-}
 
-#[test]
-fn a_tool_reply_says_when_the_archive_part_is_missing() {
-    let reply = archive_reply;
     let label = "Partial result: the archive of older conversations was not searched in full, so something may be missing.";
     for (built, partial) in [(true, false), (false, true)] {
         let p = ap_fixture(built);

@@ -93,7 +93,7 @@ fn fix1_partial_context_is_rendered_from_a_fresh_cut_after_forget_and_retirement
 // a forgotten fact, a superseded version, a parked candidate and another scope are never
 // delivered; a fact written after the cursor arrives through the name path. A labels-only
 // Hot answer whose archive cut reads a lagging Cold index is labelled the same way.
-// The original explicit error stays available with the wait disabled.
+// Explicit recall also reports partial coverage, including in MCP.
 fn od2_lag(f: &Fixture) {
     f.store
         .write(|tx| {
@@ -156,15 +156,10 @@ fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
     assert_eq!(t["status"], "index_behind", "{t}");
     let scoped = fp_delivered(&scoped.unwrap());
     assert!(!scoped.contains(&professional) && !scoped.contains("supplier invoices"), "scope leak: {scoped}");
-    // The default still reports the distinct lag failure.
+    // Explicit results use the same live checks for forgotten and superseded facts.
     let explicit = RecallRequest { query: query.into(), effort: "cheap".into(), limit: 6, ..Default::default() };
     let timings = RecallTimings::default();
     let score = |documents: &[&str], _: Instant| Ok(vec![1.; documents.len()]);
-    let result = Retrieval::passes(&f.projection, &explicit, &fp_vector(), Instant::now() + 5 * SECOND, &score, &timings);
-    assert!(matches!(result, Err(Error::Unavailable(memento_ann::LAGGING))), "explicit recall: {result:?}");
-    // With the wait enabled the same live visibility rules protect explicit results.
-    let timings = RecallTimings::default();
-    timings.lag.get_or_init(|| Arc::new(memento_ann::LagWait::new(Arc::default())));
     let rows = Retrieval::passes(&f.projection, &explicit, &fp_vector(), Instant::now() + SECOND, &score, &timings).unwrap();
     assert_eq!((timings.status(), timings.incomplete_class()), ("index_behind", Some("index_lag")));
     let delivered = fp_delivered(&rows);
@@ -174,6 +169,11 @@ fn od2_index_behind_delivers_labelled_partial_with_live_fences() {
     for gone in [forgotten.as_str(), "glaze ledger", "studio at nine"] {
         assert!(!delivered.contains(gone), "{delivered}");
     }
+    let scoped = RecallRequest { scope: Some("personal".into()), ..explicit };
+    let rows = Retrieval::passes(&f.projection, &scoped, &fp_vector(), Instant::now() + SECOND, &score, &RecallTimings::default()).unwrap();
+    let delivered = fp_delivered(&rows);
+    assert!(delivered.contains(&fresh), "{delivered}");
+    assert!(!delivered.contains(&professional) && !delivered.contains("supplier invoices"), "{delivered}");
 }
 #[test]
 fn od2_archive_cut_over_a_lagging_cold_index_is_labelled_partial() {

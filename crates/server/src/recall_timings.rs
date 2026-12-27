@@ -147,7 +147,6 @@ keys!(
 );
 /// One request's clocks; single-threaded, shared by `&` across the pipeline's closures.
 pub struct RecallTimings {
-    pub(crate) lag: std::cell::OnceCell<std::sync::Arc<memento_ann::LagWait>>,
     stages: [Cell<Duration>; STAGES.len()],
     counts: [Cell<u64>; COUNTS.len()],
     pass: Cell<&'static str>,
@@ -161,6 +160,8 @@ pub struct RecallTimings {
     additive_failed: Cell<Option<&'static str>>,
     // Whole-prompt name index state when it could not propose names (`building`, `busy`).
     name_coverage: Cell<Option<&'static str>>,
+    // The latest cut searched a lagging index as last synchronized.
+    behind: Cell<bool>,
     // Names-first early pass: a bounded query stood in for a longer prompt, so the
     // semantic route on the full prompt is still pending (its own, later request).
     early: Cell<bool>,
@@ -168,7 +169,6 @@ pub struct RecallTimings {
 impl Default for RecallTimings {
     fn default() -> Self {
         Self {
-            lag: Default::default(),
             stages: std::array::from_fn(|_| Cell::new(Duration::ZERO)),
             counts: std::array::from_fn(|_| Cell::new(0)),
             pass: Cell::new("none"),
@@ -178,6 +178,7 @@ impl Default for RecallTimings {
             incomplete: Cell::new(None),
             additive_failed: Cell::new(None),
             name_coverage: Cell::new(None),
+            behind: Cell::new(false),
             early: Cell::new(false),
         }
     }
@@ -325,7 +326,13 @@ impl RecallTimings {
         self.add(Stage::EmbeddingInference, timing.inference);
         self.count(Count::QueryTokens, timing.tokens);
     }
+    /// The latest cut searched a lagging index as last synchronized.
+    pub fn behind(&self) -> bool {
+        self.behind.get()
+    }
     pub fn index(&self, wait: &memento_ann::SnapshotTiming) {
+        // A new cut replaces the earlier results, including their lag status.
+        self.behind.set(wait.behind);
         self.add(Stage::IndexHotLock, wait.hot_lock);
         self.add(Stage::IndexOpen, wait.open);
         self.add(Stage::IndexHotSync, wait.hot_sync);

@@ -395,7 +395,7 @@ fn call(state: &AppState, name: &str, arguments: Value, queued: Instant) -> Resu
                 if timings.status() == "raw_incomplete" {
                     text.push_str("\nPartial result: raw search timed out. Try a longer phrase or a later since.");
                 } else if timings.status() == "index_behind" {
-                    text.push_str("\nPartial result: the search index is catching up. Recent changes may be missing.");
+                    text.push_str("\nPartial result: the search index is catching up. Recent changes may be missing. Repeat the search in a few seconds.");
                 } else {
                     text.push_str(
                         "\nPartial result: the archive of older conversations was not searched in \

@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -197,8 +197,6 @@ struct Shard {
     wait: Mutex<()>,
     wake: Condvar,
     ready: AtomicBool,
-    // Retry hint only. Cleared as soon as the cursor moves, before a slow save.
-    lagging: AtomicBool,
     path: PathBuf,
 }
 impl Shard {
@@ -210,7 +208,6 @@ impl Shard {
             wait: Mutex::new(()),
             wake: Condvar::new(),
             ready: AtomicBool::new(false),
-            lagging: AtomicBool::new(false),
             path,
         }
     }
@@ -291,6 +288,8 @@ impl Shard {
         let (native, applied) = self.current()?;
         let advanced = saved.as_ref() != Some(&applied);
         if advanced || optimized {
+            #[cfg(test)]
+            save_tests::pause_flush();
             flush(&native)?; // Edge update acknowledgment alone is NOT durable.
         }
         if advanced {
@@ -302,52 +301,6 @@ impl Shard {
         Ok(applied.cursor)
     }
 }
-/// One budget shared by all cuts of an explicit recall, including the archive worker.
-pub struct LagWait {
-    stop: Arc<AtomicBool>,
-    waited_us: AtomicU64,
-    #[cfg(test)]
-    refusals: AtomicUsize,
-}
-impl LagWait {
-    pub fn new(stop: Arc<AtomicBool>) -> Self {
-        Self {
-            stop,
-            waited_us: AtomicU64::new(0),
-            #[cfg(test)]
-            refusals: AtomicUsize::new(0),
-        }
-    }
-
-    // Called only after dropping the cut and any archive turn. Poll one shared
-    // bit, not 513 event rows per waiting request on every tick.
-    fn retry(&self, shard: &Shard, deadline: Instant) -> Result<bool> {
-        #[cfg(test)]
-        self.refusals.fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
-        // Encoding and scoring between cuts do not spend the wait allowance.
-        let remaining = Duration::from_secs(3)
-            .saturating_sub(Duration::from_micros(self.waited_us.load(Ordering::Relaxed)));
-        let until = now + remaining.min(deadline.saturating_duration_since(now) / 2);
-        loop {
-            check(Some(deadline))?;
-            if self.stop.load(Ordering::Acquire) {
-                return Err(unavailable());
-            }
-            let started = Instant::now();
-            let left = until.saturating_duration_since(started);
-            if left.is_zero() {
-                return Ok(false);
-            }
-            if !shard.lagging.load(Ordering::Acquire) {
-                return Ok(true);
-            }
-            std::thread::sleep(left.min(Duration::from_millis(50)));
-            self.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-    }
-}
-
 pub struct Projection {
     store: Arc<Store>,
     signature: ModelSignature,
@@ -933,7 +886,6 @@ impl Projection {
             return Err(unavailable());
         }
         if deadline.is_some() && events.len() > FOREGROUND_EVENTS {
-            shard.lagging.store(true, Ordering::Release);
             return Err(Error::Unavailable(LAGGING));
         }
         let events = &events[..events.len().min(limit)];
@@ -975,7 +927,6 @@ impl Projection {
             upsert(&native, points)?;
             if chunks.peek().is_none() {
                 checkpoint.cursor = through.clone();
-                shard.lagging.store(false, Ordering::Release);
                 checkpoint.pending = checkpoint.pending.filter(|p| p.id > through.id);
                 state.checkpoint = Some(checkpoint.clone());
             }
@@ -1208,7 +1159,6 @@ impl Projection {
             if !(self.speech_only && tier == Tier::Cold) {
                 self.store.write(|writer| writer.acknowledge(tier, &final_checkpoint.cursor))?;
             }
-            target.lagging.store(false, Ordering::Release);
             target.ready.store(true, Ordering::Release);
             if retired.exists() {
                 std::fs::remove_dir_all(retired)?;
@@ -1360,34 +1310,6 @@ impl Projection {
             finish(tx, owned_hot)
         })
     }
-    /// Only a refused catch-up is retried. Neither callback has run at that point.
-    pub fn recall_hot<H, T>(
-        &self,
-        deadline: Instant,
-        automatic: bool,
-        lag: Option<&LagWait>,
-        timing: &mut SnapshotTiming,
-        collect: impl FnOnce(&ReadTxn<'_>, &SearchView<'_>) -> Result<H>,
-        finish: impl FnOnce(&ReadTxn<'_>, H) -> Result<T>,
-    ) -> Result<T> {
-        let Some(lag) = lag.filter(|_| !automatic) else {
-            return self.snapshot_hot_timed(deadline, automatic, timing, collect, finish);
-        };
-        let (mut collect, mut finish) = (Some(collect), Some(finish));
-        let start = Instant::now();
-        let mut partial = false;
-        loop {
-            let prior = start.elapsed();
-            let result = self.snapshot_hot_timed(deadline, partial, timing,
-                |tx, view| collect.take().unwrap()(tx, view),
-                |tx, hits| finish.take().unwrap()(tx, hits));
-            timing.hot_sync += prior;
-            if collect.is_none() || !matches!(result, Err(Error::Unavailable(LAGGING))) {
-                return result;
-            }
-            partial = !lag.retry(&self.hot, deadline)?;
-        }
-    }
     /// What the active index holds of the vectors `seqs`: in memory, where the database has each on
     /// a page of its own. `None` when the index stays busy until `until`, or has not applied all of
     /// the caller's snapshot. It may have applied more: a vector is written once for one version of
@@ -1431,13 +1353,7 @@ impl Projection {
         enough: Instant,
         share: Duration,
     ) -> ArchiveSearch {
-        self.search_archive_with_wait(vector, limit, pool, until, enough, share, None)
-    }
-    pub fn search_archive_with_wait(
-        self: &Arc<Self>, vector: &[f32; 768], limit: usize, pool: Pool,
-        until: Instant, enough: Instant, share: Duration, lag: Option<Arc<LagWait>>,
-    ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, enough.min(until), share, false, lag)
+        self.archive_thread(vector, limit, pool, until, enough.min(until), share, false)
     }
     /// One quick look at the archive as it stands, for a caller that reads and checks every hit
     /// itself: neither a catch-up nor a second step is waited for.
@@ -1448,7 +1364,7 @@ impl Projection {
         pool: Pool,
         until: Instant,
     ) -> ArchiveSearch {
-        self.archive_thread(vector, limit, pool, until, until, Duration::MAX, true, None)
+        self.archive_thread(vector, limit, pool, until, until, Duration::MAX, true)
     }
     fn archive_thread(
         self: &Arc<Self>,
@@ -1459,7 +1375,6 @@ impl Projection {
         enough: Instant,
         share: Duration,
         glance: bool,
-        lag: Option<Arc<LagWait>>,
     ) -> ArchiveSearch {
         let (found, steps) = mpsc::channel();
         let (projection, vector) = (self.clone(), *vector);
@@ -1467,18 +1382,7 @@ impl Projection {
         let _ = std::thread::Builder::new()
             .name("memento-archive-search".into())
             .spawn(move || {
-                let searched = loop {
-                    let result = projection.archive_steps(&vector, limit, pool, until, enough, share, glance, &found);
-                    let Some(wait) = &lag else { break result };
-                    if !matches!(result, Err(Error::Unavailable(LAGGING))) {
-                        break result;
-                    }
-                    match wait.retry(&projection.cold, until) {
-                        Ok(true) => continue,
-                        Ok(false) => break result,
-                        Err(error) => break Err(error),
-                    }
-                };
+                let searched = projection.archive_steps(&vector, limit, pool, until, enough, share, glance, &found);
                 if let Err(error) = searched {
                     let _ = found.send(Err(error));
                 }

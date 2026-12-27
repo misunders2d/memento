@@ -80,6 +80,58 @@ fn slow_save(index: &Arc<Projection>) -> (std::thread::JoinHandle<Result<EventFe
     (save, begun, go_on)
 }
 
+// Pause only the synchronizing thread, with the real save lock held.
+thread_local! {
+    static PAUSE: std::cell::Cell<Option<(Sender<()>, Receiver<()>)>> = const { std::cell::Cell::new(None) };
+}
+pub(super) fn pause_flush() {
+    if let Some((started, resume)) = PAUSE.take() {
+        started.send(()).unwrap();
+        resume.recv_timeout(20 * SECOND).unwrap();
+    }
+}
+
+#[test]
+fn explicit_lag_during_a_background_save() {
+    let (_dir, store, index) = fixture();
+    store.write(|tx| {
+        for _ in 0..4000 {
+            tx.touch_vector(1, Tier::Hot)?;
+        }
+        Ok(())
+    }).unwrap();
+    let ((started, saving), (resume, paused)) = (channel(), channel());
+    let worker = index.clone();
+    let save = std::thread::spawn(move || {
+        PAUSE.set(Some((started, paused)));
+        worker.synchronize(Tier::Hot)
+    });
+    saving.recv_timeout(10 * SECOND).unwrap();
+    let recall = |within| {
+        let mut query = [0f32; 768];
+        query[0] = 1.;
+        let mut timing = SnapshotTiming::default();
+        let hits = index.snapshot_hot_timed(
+            Instant::now() + within, true, &mut timing,
+            |_, view| view.search(Tier::Hot, &query, 1, "node", Pool::Ordinary, None, None),
+            |_, hits| Ok(hits),
+        )?;
+        assert!(timing.behind);
+        Ok::<_, Error>(hits)
+    };
+    std::thread::scope(|scope| {
+        let callers: Vec<_> = (0..8).map(|_| scope.spawn(|| recall(8 * SECOND))).collect();
+        // Catch-up waits for the save lock before checking lag in either mode.
+        assert!(matches!(nearest(&index, SECOND / 10), Err(Error::Unavailable(DEADLINE))));
+        assert!(matches!(recall(SECOND / 10), Err(Error::Unavailable(DEADLINE))));
+        resume.send(()).unwrap();
+        for caller in callers {
+            assert_eq!(caller.join().unwrap().unwrap()[0].target, "first");
+        }
+    });
+    assert!(!save.join().unwrap().unwrap());
+}
+
 #[test]
 fn a_save_holds_up_changes_but_no_search() {
     let (_dir, store, index) = fixture();
