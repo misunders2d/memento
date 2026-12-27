@@ -5,6 +5,12 @@ const test = require('node:test');
 const {chromium} = require('playwright-core');
 const explorerSource = require('node:fs').readFileSync(path.join(__dirname, '../src/memento/ui/explore.js'), 'utf8');
 
+// Everything that is not the map waits behind Tools.
+async function openLists(page) {
+  await page.click('#tools-toggle');
+  await page.click('[data-view=memories]');
+}
+
 test('memory browsing, delayed search, scope changes and spatial navigation', async t => {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium'});
   t.after(() => browser.close());
@@ -45,6 +51,7 @@ test('memory browsing, delayed search, scope changes and spatial navigation', as
   });
   await page.goto('https://viewer.invalid/ui/');
   const visible = selector => page.locator(selector).first().waitFor();
+  await openLists(page);
   await visible('#state');
   assert(!requests.some(url => /vendor|worker|explore\.js/.test(url)));
   assert(!/null/.test(await page.innerText('#state')));
@@ -128,6 +135,7 @@ test('attachment bursts cannot turn maps into disconnected filenames', async t =
     return route.fulfill({json:q.get('kind')==='connections' ? {nodes,edges} : {nodes:files,edges:[]}});
   });
   await page.goto('https://viewer.invalid/ui/');
+  await openLists(page);
   await page.locator('.memories li').first().waitFor();
   assert.equal(await page.locator('.memories li').count(),60);
   assert(!/a{20}/.test(await page.innerText('#list-view')));
@@ -186,6 +194,311 @@ function loadLayout() {
   require('node:vm').runInNewContext(explorerSource.replace('window.createExplorer =', 'window.layout = layout; window.createExplorer ='), sandbox);
   return sandbox.window.layout;
 }
+
+// A made-up map of any size: 40 children per circle, every memory linked to the next one.
+function world(total, rev = 'one') {
+  const nameOf = i => `Memory ${i} about a synthetic garden plan with enough words to need several lines`;
+  const known = new Map();
+  const group = (lo, hi, parent, name) => {
+    const at = {key: known.size, lo, hi, parent, name, children: null};
+    known.set(at.key, at);
+    return at;
+  };
+  group(0, total, null, 'All memories');
+  const open = at => at.children ??= (() => {
+    const size = at.hi - at.lo, parts = size <= 40 ? size : Math.min(40, Math.ceil(size / 40));
+    return Array.from({length: parts}, (_, k) => {
+      const lo = at.lo + Math.floor(k * size / parts), hi = at.lo + Math.floor((k + 1) * size / parts);
+      return size <= 40 ? lo : group(lo, hi, at.key, `Topic ${lo}`);
+    });
+  })();
+  const reply = at => {
+    const children = open(at), leaf = typeof children[0] === 'number', id = c => leaf ? 'm' + c : c.key;
+    return {key: at.key, parent: at.parent, label: at.name, count: at.hi - at.lo, outside: [],
+      children: children.map(c => leaf ? {id: 'm' + c, type: 'knowledge', label: nameOf(c), at: '2026-01-01', count: 1, inside: 0, links: 2}
+        : {key: c.key, type: 'person', label: c.name, count: c.hi - c.lo, inside: c.hi - c.lo - 1, links: c.hi - c.lo}),
+      links: children.slice(1).map((c, i) => [id(children[i]), id(c), 1])};
+  };
+  return {nameOf, answer(query) {
+    let list;
+    if (query.has('at')) {
+      const i = Number(query.get('at').slice(1));
+      list = [known.get(0)];
+      while (typeof open(list.at(-1))[0] !== 'number') list.push(list.at(-1).children.find(c => c.lo <= i && i < c.hi));
+    } else list = (query.get('group') || '0').split(',').map(key => known.get(Number(key)));
+    return {rev, newer: false, memories: total, links: total - 1, groups: list.map(reply)};
+  }};
+}
+// The page over intercepted replies. `hold` can delay or replace a map reply.
+async function mapPage(t, options = {}, clock = false) {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium'});
+  t.after(() => browser.close());
+  const context = await browser.newContext({reducedMotion: 'reduce', viewport: {width: 1280, height: 800}, ...options});
+  const page = await context.newPage();
+  if (clock) await page.clock.install();
+  page.setDefaultTimeout(6000);
+  const it = {page, errors: [], requests: [], world: world(60000), hold: null};
+  page.on('pageerror', error => it.errors.push(error.message));
+  await page.route('**/*', async route => {
+    const {pathname, searchParams: q} = new URL(route.request().url());
+    if (pathname === '/ui/' || pathname.startsWith('/ui/static/')) {
+      it.requests.push(pathname);
+      const file = pathname === '/ui/' ? 'index.html' : pathname.slice('/ui/static/'.length);
+      return route.fulfill({path: path.join(__dirname, '../src/memento/ui', file)});
+    }
+    it.requests.push(pathname + '?' + q);
+    if (pathname.endsWith('/map')) {
+      const own = it.hold && await it.hold(q);
+      return route.fulfill(own || {json: it.world.answer(q)}).catch(() => {});
+    }
+    if (pathname.endsWith('/search')) return route.fulfill({json: {results: [{id: 'm41234', type: 'knowledge', label: 'Found garden plan'}]}});
+    if (pathname.includes('/node/')) {
+      const id = pathname.split('/').pop(), after = Number(q.get('links_after') || 0);
+      return route.fulfill({json: {id, type: 'knowledge', scope: ['personal'], version: 7, text: it.world.nameOf(id.slice(1)), links_total: 450,
+        links_next: after < 400 ? after + 200 : null, links: Array.from({length: Math.min(200, 450 - after)}, (_, i) =>
+          ({id: 'm' + (after + i), rel: 'relates_to', label: `Linked ${after + i}`, outgoing: i % 2 === 0}))}});
+    }
+    if (pathname.includes('/history/')) return route.fulfill({json: {versions: []}});
+    if (pathname.endsWith('/graph') || pathname.endsWith('/discover')) {
+      return route.fulfill({json: {nodes: [], edges: [], total_nodes: 0, total_edges: 0,
+        loops: {open: 0, deferred: 0, unresolved: 0, items: [], candidates: {total: 0, items: []}}}});
+    }
+    return route.fulfill({status: 503, json: {detail: 'offline'}});
+  });
+  // Two frames first: a camera move is applied on the next frame, and may then ask for more circles.
+  it.settled = async () => {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForFunction(() => map && map.stats().marks && !map.stats().pending && !map.stats().flying);
+  };
+  it.stats = () => page.evaluate(() => map.stats());
+  it.tap = async pick => {
+    const at = await page.evaluate(pick), box = await page.locator('#map canvas').boundingBox();
+    await (options.hasTouch ? page.touchscreen.tap(box.x + at.x, box.y + at.y) : page.mouse.click(box.x + at.x, box.y + at.y));
+    await it.settled();
+  };
+  await page.goto('https://viewer.invalid/ui/');
+  return it;
+}
+const closedCircle = () => map.stats().at.filter(c => typeof c.id === 'number' && !c.open)
+  .sort((a, b) => Math.hypot(a.x - 640, a.y - 370) - Math.hypot(b.x - 640, b.y - 370))[0];
+const memoryCircle = () => map.stats().at.filter(c => typeof c.id === 'string' && c.r > 12)
+  .sort((a, b) => Math.hypot(a.x - 640, a.y - 370) - Math.hypot(b.x - 640, b.y - 370))[0];
+
+test('the opening page is one map of every memory, down to a single one and back', async t => {
+  const it = await mapPage(t), {page} = it;
+  await it.settled();
+  assert.equal(await page.innerText('#map-status'), '60,000 memories · 59,999 connections');
+  // Only memories and connections: nothing technical is shown, fetched or loaded.
+  assert(!/version|evidence|scope:|processing|unprocessed|loops|behaviors|\bid\b/i.test(await page.innerText('body')));
+  for (const selector of ['#tabs', '#mode', '#browse', '#all-control', '#panel', '#graph-view']) assert(await page.locator(selector).isHidden(), selector);
+  assert(!it.requests.some(url => /history|graph|discover|status|vendor|explore|worker/.test(url)), it.requests.join('\n'));
+  for (let depth = 0; depth < 4 && !await page.evaluate(memoryCircle); depth++) await it.tap(closedCircle);
+  await it.tap(memoryCircle);
+  await page.locator('#map-links li').first().waitFor();
+  const panel = await page.innerText('#panel');
+  assert.match(panel, /Memory \d+ about a synthetic garden plan/);
+  assert.match(panel, /450 connections/i);
+  assert(!/relates_to|version|personal|m\d|Knowledge/.test(panel), panel);
+  // Every connection is listed, in steps that never pile up.
+  await page.getByRole('button', {name: 'Next'}).click();
+  await page.locator('text=Linked 200').waitFor();
+  await page.getByRole('button', {name: 'Next'}).click();
+  await page.locator('text=Linked 449').waitFor();
+  assert.equal(await page.locator('#map-links li').count(), 50);
+  await page.getByRole('button', {name: 'Previous'}).click();
+  await page.locator('text=Linked 200').waitFor();
+  assert(!it.requests.some(url => url.includes('/history/')));
+  await page.click('.technical summary');
+  await page.locator('.technical code').first().waitFor();
+  assert(it.requests.some(url => url.includes('/history/')));
+  // Back out with the keyboard, one level at a time.
+  const canvas = page.locator('#map canvas');
+  await page.click('#panel-close');
+  for (let i = 0; i < 6 && (await it.stats()).focus !== 'All memories'; i++) { await canvas.press('Escape'); await it.settled(); }
+  assert.equal((await it.stats()).focus, 'All memories');
+  await canvas.press('ArrowRight');
+  await canvas.press('Enter');
+  await page.waitForFunction(() => map.stats().focus !== 'All memories');
+  await canvas.press('0');
+  await page.waitForFunction(() => map.stats().focus === 'All memories');
+  // The wheel zooms on the spot under the pointer.
+  const box = await canvas.boundingBox(), before = await page.evaluate(closedCircle);
+  await page.mouse.move(box.x + before.x, box.y + before.y);
+  await page.mouse.wheel(0, -200);
+  await page.waitForFunction(r => map.stats().at.some(c => c.r > r), before.r * 1.3);
+  const after = (await it.stats()).at.find(c => c.id === before.id);
+  assert(Math.hypot(after.x - before.x, after.y - before.y) < 1.5);
+  // Search goes straight to a memory on the same map.
+  await page.fill('#q', 'garden');
+  await page.press('#q', 'Enter');
+  await page.locator('#map-list li', {hasText: 'Found garden plan'}).click();
+  await page.locator('text=Memory 41234 about').waitFor();
+  await it.settled();
+  const found = (await it.stats()).at.find(c => c.id === 'm41234'), list = await page.locator('#map-list').boundingBox();
+  assert(found.r > 60 && found.x - found.r > list.x + list.width - box.x, 'the memory is large and clear of the results');
+  // Every other tool is one step away, and leaving drops the map.
+  await page.click('#tools-toggle');
+  for (const view of ['memories', 'behaviors', 'loops', 'unprocessed', 'processing']) {
+    await page.click(`#tabs [data-view=${view}]`);
+    assert(await page.locator('#map-view').isHidden());
+    assert.equal(await page.locator('#map canvas').count(), 0);
+    assert.equal(await page.getAttribute(`#tabs [data-view=${view}]`, 'aria-pressed'), 'true');
+  }
+  await page.click('#tools-toggle');
+  await it.settled();
+  assert(await page.locator('#tabs').isHidden());
+  assert.deepEqual(it.errors, []);
+});
+
+test('a map view never outlives its scope or version', async t => {
+  const it = await mapPage(t), {page} = it;
+  await it.settled();
+  // A reply for the previous scope arrives after the switch.
+  const gate = Promise.withResolvers();
+  const late = world(50, 'late');
+  it.hold = async q => q.get('scope') === 'personal' ? (await gate.promise, {json: late.answer(q)}) : null;
+  await page.selectOption('#scope', 'personal');
+  await page.waitForFunction(() => map.stats().marks === 0, null, {timeout: 2000});
+  await page.selectOption('#scope', 'professional');
+  await it.settled();
+  gate.resolve();
+  await page.waitForTimeout(150);
+  assert.equal((await it.stats()).rev, 'one');
+  assert.match(await page.innerText('#map-status'), /^60,000/);
+  assert(it.requests.some(url => url.includes('scope=professional')));
+  // Something shown was forgotten: the old view goes at once and a fresh one replaces it.
+  await it.tap(closedCircle);
+  const fresh = world(300, 'two');
+  it.hold = async q => q.get('rev') === 'one' ? {status: 409, json: {detail: 'The map changed. Reload it.'}} : {json: fresh.answer(q)};
+  await page.evaluate(() => map.goTo('m5'));
+  await page.waitForFunction(() => map.stats().rev === 'two');
+  await it.settled();
+  assert.match(await page.innerText('#map-status'), /^300 memories/);
+  // Additions only offer an update; the view stays until it is asked for.
+  it.hold = async q => ({json: {...fresh.answer(q), newer: Boolean(q.get('rev'))}});
+  await page.evaluate(() => map.goTo('m7'));
+  await page.locator('#map-refresh').waitFor();
+  const added = world(301, 'three');
+  it.hold = async q => ({json: added.answer(q)});
+  await page.click('#map-refresh');
+  await page.waitForFunction(() => map.stats().rev === 'three');
+  assert(await page.locator('#map-refresh').isHidden());
+  // Lost connection: say so, keep what is there, and recover on request.
+  it.hold = async () => ({status: 503, json: {detail: 'offline'}});
+  await page.evaluate(() => map.goTo('m9'));
+  await page.locator('#map-state button').waitFor();
+  assert.match(await page.innerText('#map-state'), /Could not load the map/);
+  it.hold = null;
+  it.world = added;
+  await page.click('#map-state button');
+  await it.settled();
+  assert(await page.locator('#map-state').isHidden());
+  // A result that left the scope says so, even before the first load, and the map stays usable.
+  it.hold = async q => q.get('at') === 'm1' ? {status: 404, json: {detail: 'Memory not found in this scope'}} : null;
+  for (const early of [false, true]) {
+    await page.evaluate(early => { if (early) map.show(''); map.goTo('m1'); }, early);
+    await page.locator('text=This memory is not in the selected scope').waitFor();
+    await it.settled();
+    assert.equal(await page.evaluate(() => state.view), 'map');
+  }
+  await page.waitForTimeout(1050);
+  await it.tap(closedCircle);
+  assert(await page.locator('#map-state').isHidden());
+  assert((await it.stats()).open > 1);
+  // A service without a map keeps its lists.
+  it.hold = async () => ({status: 404, json: {detail: 'Not Found'}});
+  await page.reload();
+  await page.waitForFunction(() => state.view === 'memories' && state.legacy);
+  assert(await page.locator('#tools-toggle').isHidden());
+  assert.deepEqual(it.errors, []);
+});
+
+test('an idle map drops a forgotten memory within about a minute', async t => {
+  const it = await mapPage(t, {}, true), {page} = it;
+  await it.settled();
+  await page.fill('#q', 'garden');
+  await page.press('#q', 'Enter');
+  await page.locator('#map-list li', {hasText: 'Found garden plan'}).waitFor();
+  await page.evaluate(() => map.goTo('m5'));
+  await page.locator('#map-links li').first().waitFor();
+  const fresh = world(300, 'two');
+  it.hold = async q => q.get('rev') === 'one' ? {status: 409, json: {detail: 'The map changed. Reload it.'}} : {json: fresh.answer(q)};
+  await page.clock.runFor(40000);
+  assert.equal((await it.stats()).rev, 'one');
+  await page.clock.runFor(26000);
+  await page.waitForFunction(() => map.stats().rev === 'two');
+  assert(await page.locator('#panel').isHidden(), 'the forgotten memory is no longer shown');
+  assert.equal(await page.locator('#map-list li').count(), 0, 'old search results were dropped too');
+  assert.deepEqual(it.errors, []);
+});
+
+test('the map works by touch on a small phone', async t => {
+  const it = await mapPage(t, {viewport: {width: 320, height: 640}, isMobile: true, hasTouch: true}), {page} = it;
+  await it.settled();
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  assert(await fits());
+  const session = await page.context().newCDPSession(page), box = await page.locator('#map canvas').boundingBox();
+  const start = await it.stats(), y = box.y + box.height / 2;
+  const touch = (type, gap) => session.send('Input.dispatchTouchEvent', {type, touchPoints: gap ? [{x: 160 - gap, y, id: 1}, {x: 160 + gap, y, id: 2}] : []});
+  await touch('touchStart', 20);
+  for (const gap of [30, 45, 60, 80, 100]) await touch('touchMove', gap);
+  await touch('touchEnd');
+  await it.settled();
+  const near = await it.stats();
+  assert(near.cam.k > start.cam.k * 3, `pinch ${start.cam.k} to ${near.cam.k}`);
+  assert(await page.locator('#panel').isHidden(), 'a pinch is not a tap');
+  await page.click('#map-home');
+  await it.settled();
+  await page.click('#map-contents');
+  for (let depth = 0; depth < 5 && await page.locator('#map-list li .meta').count(); depth++) {
+    await page.locator('#map-list li').first().click();
+    await it.settled();
+    await page.click('#map-contents');
+    assert(await fits());
+  }
+  await page.locator('#map-list li').first().click();
+  await page.locator('#map-links li').first().waitFor();
+  assert(await fits());
+  await page.click('#panel-close');
+  await page.click('#tools-toggle');
+  await page.locator('[data-view=processing]').waitFor();
+  assert(await fits());
+  assert.deepEqual(it.errors, []);
+});
+
+// MEMENTO_MAP_URL points this at the synthetic server in viewer_map_tests.rs instead.
+test('200 trips across the map stay within fixed limits', async t => {
+  const it = await mapPage(t), {page} = it;
+  const live = process.env.MEMENTO_MAP_URL;
+  if (live) { await page.unroute('**/*'); await page.goto(live); }
+  await it.settled();
+  const session = await page.context().newCDPSession(page), heaps = [], peak = {groups: 0, open: 0, marks: 0, lines: 0};
+  for (let trip = 1; trip <= 200; trip++) {
+    const id = (live ? 'memory' : 'm') + trip * 7919 % 50000;
+    const seen = await page.evaluate(async ([id, trip]) => {
+      await map.goTo(id);
+      if (map.stats().groups > 48) throw new Error('cache exceeded its bound before drawing ' + id);
+      const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+      do await next(); while (map.stats().pending);
+      const near = map.stats();
+      if (!near.at.some(c => c.id === id && c.r > 30)) throw new Error('not reached ' + id);
+      if (trip % 4 === 0) { map.home(); do await next(); while (map.stats().pending); }
+      const far = map.stats();
+      return Object.fromEntries(['groups', 'open', 'marks', 'lines'].map(key => [key, Math.max(near[key], far[key])]));
+    }, [id, trip]);
+    for (const key in peak) peak[key] = Math.max(peak[key], seen[key]);
+    if (trip % 50 === 0) {
+      await page.evaluate(() => map.home());
+      await it.settled();
+      await session.send('HeapProfiler.collectGarbage');
+      heaps.push(Math.round((await session.send('Runtime.getHeapUsage')).usedSize / 1024));
+    }
+  }
+  t.diagnostic(`heap after 50/100/150/200 trips: ${heaps.join(', ')} KB; most held at once: ${JSON.stringify(peak)}`);
+  assert(peak.groups <= 48 && peak.open <= 16 && peak.marks <= 1000 && peak.lines <= 1500, JSON.stringify(peak));
+  assert(heaps[3] < heaps[1] * 1.15 + 512, `heap keeps growing: ${heaps} KB`);
+  assert.deepEqual(it.errors, []);
+});
 
 test('disconnected pairs occupy the interior of the 3D map', () => {
   const nodes = Array.from({length:200}, (_, i) => ({id:'test'+i}));

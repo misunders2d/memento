@@ -454,6 +454,204 @@ select:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px var(--
 
 #mode button[aria-pressed="true"] .icon { color: var(--accent-text); }
 
+#tools-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#tools-toggle:hover { border-color: var(--line-strong); color: var(--text); }
+
+/* The default page: name, search, scope and the map. The tool rail appears on request. */
+.simple #tabs { display: none; }
+.simple .rail {
+  grid-row: 1;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 0 0 12px;
+  background: var(--surface);
+  border-right: none;
+  border-bottom: 1px solid var(--line);
+}
+.simple .brand { padding: 0 8px; margin: 0; }
+body.simple { grid-template-columns: auto minmax(0, 1fr); }
+.simple main { grid-column: 1 / -1; }
+
+/* Memory map */
+#map-view { position: absolute; inset: 0; background: var(--canvas-glow); }
+#map { position: absolute; inset: 0; }
+#map canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; outline-offset: -3px; }
+.map-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#map-trail {
+  position: absolute;
+  left: 16px;
+  top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100% - 32px);
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+#map-trail:empty { display: none; }
+#map-trail button {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 9px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+#map-trail button:hover { background: var(--accent-soft); }
+#map-trail button + button::before { content: "›"; margin: 0 9px 0 -5px; color: var(--muted); }
+#map-trail button[aria-current] { color: var(--text); font-weight: 650; }
+#map-status {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  max-width: calc(100% - 96px);
+  padding: 4px 11px;
+  border-radius: 11px;
+  background: var(--glass-bg);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 2;
+}
+#map-status:empty { display: none; }
+#map-refresh {
+  position: absolute;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  padding: 7px 15px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  z-index: 3;
+}
+#map-state {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 14px;
+  width: max-content;
+  max-width: min(460px, calc(100% - 32px));
+  padding: 14px 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-md);
+  z-index: 4;
+}
+#map-state.small { top: 74px; padding: 7px 14px; font-size: 13px; }
+#map-state button {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+  cursor: pointer;
+}
+#map-tools {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-md);
+  z-index: 3;
+}
+#map-tools button {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+#map-tools button:first-child { border-top: none; }
+#map-tools button:hover, #map-tools button[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
+#map-tools button:focus-visible { outline-offset: -2px; }
+#map-list {
+  position: absolute;
+  left: 16px;
+  top: 60px;
+  width: min(360px, calc(100% - 32px));
+  max-height: calc(100% - 120px);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  z-index: 4;
+}
+#map-list h2 { margin: 2px 40px 8px 4px; font-size: 13.5px; font-weight: 650; overflow-wrap: anywhere; }
+#map-list .rows { clear: both; }
+#map-list .rows li { display: flex; align-items: baseline; gap: 9px; padding: 9px 6px; font-size: 13.5px; overflow-wrap: anywhere; cursor: pointer; }
+#map-list .rows li span:nth-child(2) { flex: 1; min-width: 0; }
+.map-list-close {
+  position: sticky;
+  top: -4px;
+  float: right;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.map-list-close:hover { background: var(--surface-2); color: var(--text); }
+#panel .technical { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--line); }
+
 /* Compact integrated collection toolbar (Memories only) */
 #browse {
   grid-column: 2;
@@ -1514,6 +1712,7 @@ blockquote {
 
 /* Desktop side-panel coordination */
 @media (min-width: 761px) {
+  main:has(#panel:not([hidden])) #map-view,
   main:has(#panel:not([hidden])) #graph-view:not(.listing) { right: min(440px, 40vw); }
   #graph-view:not(.listing):has(#flight:not([hidden])) #status { max-width: calc(100% - 188px); }
   #graph-view:not(.listing):has(#sidelist:not([hidden])) #flight-hint {
@@ -1549,7 +1748,7 @@ blockquote {
 
   header {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
     align-items: center;
     gap: 8px;
     padding: 8px 10px;
@@ -1559,7 +1758,7 @@ blockquote {
     z-index: 5;
   }
 
-  .rail, .topbar { display: contents; }
+  .rail, .topbar, .simple .rail { display: contents; }
 
   .brand {
     grid-column: 1;
@@ -1569,6 +1768,9 @@ blockquote {
     gap: 7px;
     font-size: 15px;
   }
+  .simple .brand { padding: 0; }
+  #tools-toggle { grid-column: 4; grid-row: 1; height: 38px; padding: 0 10px; }
+  #tools-toggle span { display: none; }
   .mark { width: 26px; height: 26px; border-radius: 7px; }
 
   #search {
@@ -1577,7 +1779,7 @@ blockquote {
     max-width: none;
     margin-right: 0;
   }
-  header:has(#filters-toggle[hidden]) #search { grid-column: 2 / -1; }
+  header:has(#filters-toggle[hidden]) #search { grid-column: 2 / 4; }
 
   input[type="search"] { height: 38px; font-size: 16px; }
   select, input[type="date"] { font-size: 16px; }
@@ -1680,6 +1882,13 @@ blockquote {
   #trail { order: 1; flex-basis: 100%; padding-inline: 0; }
 
   main { flex: 1; min-height: 0; }
+  #map-trail { left: 10px; top: 10px; max-width: calc(100% - 20px); flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  #map-trail button { flex: none; max-width: 150px; padding-block: 7px; }
+  #map-status { left: 10px; bottom: 10px; max-width: calc(100% - 76px); font-size: 12px; }
+  #map-tools { right: 10px; bottom: 10px; }
+  #map-tools button { width: 44px; height: 44px; }
+  #map-list { left: 0; right: 0; top: auto; bottom: 0; width: auto; max-height: 62%; border-radius: 16px 16px 0 0; }
+  #map-list .rows li { padding-block: 12px; }
 
   #status { left: 10px; top: 10px; max-width: calc(100% - 70px); font-size: 12px; padding: 4px 10px; }
   #flight {

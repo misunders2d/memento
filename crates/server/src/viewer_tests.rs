@@ -207,8 +207,8 @@ fn graph_scope_views_loop_counts_xss_and_forgotten_boundaries() {
             let around = graph(tx.sql(), &parse(json!({"view":"around","id":f.a})), NOW)?;
             assert_eq!(around["nodes"].as_array().unwrap().len(), 2);
             assert_eq!(node(tx.sql(), &f.a, NOW)?["links"][0]["outgoing"], true);
-            assert_eq!(scoped_node(tx.sql(), &f.a, NOW, Some("personal"))?["links"], json!([]));
-            assert!(scoped_node(tx.sql(), &f.a, NOW, Some("professional")).is_err());
+            assert_eq!(scoped_node(tx.sql(), &f.a, NOW, &parse(json!({"scope":"personal"})))?["links"], json!([]));
+            assert!(scoped_node(tx.sql(), &f.a, NOW, &parse(json!({"scope":"professional"}))).is_err());
             let page = discover(tx.sql(), &parse(json!({"kind":"recent","links":true})))?;
             assert_eq!(page["nodes"].as_array().unwrap().len(), 3);
             assert_eq!(page["edges"].as_array().unwrap().len(), 1);
@@ -1490,3 +1490,5 @@ fn lite_graph_selects_the_same_nodes_and_neighborhood_without_annotations() {
         })
         .unwrap();
 }
+#[path = "viewer_map_tests.rs"]
+mod map_tests;

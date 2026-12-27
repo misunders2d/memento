@@ -10,14 +10,16 @@ function css(name) {
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   colors.clear();
+  map?.refresh();
   if (state.data && state.mode !== 'list') renderData();
 });
 const $ = id => document.getElementById(id);
 
-const state = {view: 'memories', mode: 'list', scope: '', responsibility: '', all: false, data: null, graph: null, renderer: null,
+const state = {view: 'map', mode: 'list', scope: '', responsibility: '', all: false, data: null, graph: null, renderer: null,
   selected: null, matches: new Set(), focus: new Set(), moved: new Set(), dragging: null, dragged: false,
   conv: 0, cand: 0, candQuery: '', searchQuery: '', searchResults: null, allCandidates: false, totals: {}, sideCollapsed: false, returnFocus: null};
 let worker = null;
+let map = null;
 let layoutRun = 0;
 let graphFetch = null;
 const GRAPH_TIMEOUT_MS = 45000;
@@ -405,6 +407,7 @@ async function prepareMode(mode) {
   }
 }
 const isMemory = () => state.view === 'memories';
+const onMap = () => state.view === 'map';
 function clearJourney() {
   browse.trail = []; browse.anchor = null; browse.start = browse.end = null; browse.picking = false;
 }
@@ -414,7 +417,8 @@ function toolsForView() {
   document.querySelector('[data-mode="explore"]').hidden = !isMemory();
   $('graph-view').classList.toggle('spatial', state.mode === 'explore');
   $('graph-view').classList.toggle('listing', state.mode === 'list');
-  $('all-control').hidden = isMemory() && !state.legacy;
+  $('tools-toggle').hidden = document.querySelector('[data-view=map]').hidden = Boolean(state.legacy);
+  $('all-control').hidden = onMap() || (isMemory() && !state.legacy);
   $('collection').value = browse.kind;
   $('dates').hidden = browse.kind !== 'timeline';
   $('surprise').hidden = browse.kind !== 'revisit' || !state.data?.nodes.length;
@@ -900,7 +904,7 @@ function nodePanel(detail, history) {
         b.exceptions.length ? [el('dt', {}, 'Except'), el('dd', {}, b.exceptions.join('\n'))] : null));
   }
   if (detail.links.length) {
-    parts.push(el('h3', {}, `Connections (${detail.links.length})`), el('ol', {class: 'rows'}, detail.links.map(link =>
+    parts.push(el('h3', {class: 'links'}, `Connections (${detail.links_total ?? detail.links.length})`), el('ol', {class: 'rows'}, detail.links.map(link =>
       row(() => reveal(link.id), el('span', {class: 'meta'}, link.outgoing ? `${link.rel} → ` : `← ${link.rel} `),
         el('span', {class: 'badge'}, link.type), link.label))));
   }
@@ -909,7 +913,7 @@ function nodePanel(detail, history) {
 }
 
 function historyPanel(versions) {
-  const visible = versions.filter(v => !v.forgotten && (!graphView() || !state.scope || !v.scope || v.scope.includes(state.scope)));
+  const visible = versions.filter(v => !v.forgotten && (!(graphView() || onMap()) || !state.scope || !v.scope || v.scope.includes(state.scope)));
   const complete = visible.length === versions.length;
   versions = visible;
   if (!versions.length) return [el('p', {class: 'meta'}, 'No history recorded.')];
@@ -970,6 +974,8 @@ function cover(open) {
 narrow.addEventListener('change', () => cover(!$('panel').hidden));
 function closePanel() {
   claim('panel');
+  panelRequest?.abort();
+  panelRequest = null;
   const panel = $('panel'), wasOpen = !panel.hidden, hadFocus = panel.contains(document.activeElement);
   panel.hidden = true;
   cover(false);
@@ -994,6 +1000,7 @@ function clearSearch() {
   updateSearchView();
 }
 function updateSearchView() {
+  if (onMap()) return mapList();
   if (!graphView()) return;
   updateFocus();
   if (state.renderer) {
@@ -1021,7 +1028,7 @@ function updateSearchView() {
 }
 async function runSearch(q) {
   if (!q) return clearSearch();
-  if (!graphView()) { setView('memories'); $('q').value = q; }
+  if (!graphView() && !onMap()) { setView(state.legacy ? 'memories' : 'map'); $('q').value = q; }
   searchFetch?.abort();
   const request = searchFetch = new AbortController();
   state.searchQuery = q; state.sideCollapsed = false;
@@ -1041,7 +1048,122 @@ async function runSearch(q) {
   } catch (error) {
     if (request === searchFetch) $('feedback').textContent = 'Search failed: ' + error.message;
   } finally {
-    if (request === searchFetch) searchFetch = null;
+    if (request === searchFetch) { searchFetch = null; if (onMap()) mapList(); }
+  }
+}
+
+// The map is the default view: only memories and their connections. Everything technical is one
+// explicit step away, in a memory's Details or behind Tools.
+const mapView = {listing: false, view: null, key: ''};
+let panelRequest = null;
+// A quick trip across the map can finish many requests within one timeout period.
+// Release each deadline as soon as its body has been read.
+async function mapRequest(path, params, signal) {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), GRAPH_TIMEOUT_MS);
+  try {
+    return await api(path, params, AbortSignal.any([signal, deadline.signal]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function openMap() {
+  const current = claim('map');
+  mapView.listing = false; mapView.view = null; mapView.key = '';
+  $('map-trail').replaceChildren(); $('map-status').textContent = ''; $('map-refresh').hidden = true;
+  mapList();
+  closePanel();
+  try { await script('map.js'); } catch (error) {
+    if (current()) mapMessage('Could not load the map: ' + error.message, openMap);
+    return;
+  }
+  if (!current() || !onMap()) return;
+  map ??= window.createMap($('map'), {css, color: typeColor, name: displayName, reducedMotion: () => reducedMotion.matches,
+    covered: () => $('map-list').hidden || narrow.matches ? 0 : $('map-list').offsetWidth + 16,
+    request: (params, signal) => mapRequest('api/map', params, signal),
+    onInvalidate: () => { closePanel(); clearSearch(); },
+    onSelect: id => id ? openMemory(id) : closePanel(), onView: showMapView, onMessage: mapMessage});
+  map.show(state.scope);
+}
+function mapMessage(text, retry, small, error) {
+  // The Python comparison service has no map; it keeps the lists it always had.
+  if (error?.code === 404 && !small) { state.legacy = true; return setView('memories'); }
+  const box = $('map-state');
+  box.hidden = !text;
+  box.classList.toggle('small', Boolean(small));
+  box.replaceChildren(...(text ? [el('span', {}, text), retry ? el('button', {type: 'button', onclick: retry}, 'Retry') : null].filter(Boolean) : []));
+}
+function showMapView(view) {
+  mapView.view = view;
+  const key = JSON.stringify([view.trail, view.memories, view.links, view.hidden, view.newer]);
+  if (key === mapView.key) return;
+  mapView.key = key;
+  $('map-trail').replaceChildren(...view.trail.map((step, i) => el('button', {type: 'button', onclick: () => map.open(step.key),
+    ...(i === view.trail.length - 1 ? {'aria-current': 'location'} : {})}, step.name)));
+  $('map-status').textContent = view.trail.length ? [count(view.memories, 'memory', 'memories'), count(view.links, 'connection', 'connections'),
+    view.hidden ? `${view.hidden.toLocaleString()} not drawn at this zoom` : ''].filter(Boolean).join(' · ') : '';
+  $('map-refresh').hidden = !view.newer;
+  if (mapView.listing) mapList();
+}
+// One list for two uses: search results, or what the current circle holds.
+function mapList() {
+  const list = $('map-list'), searching = Boolean(state.searchQuery);
+  list.hidden = !searching && !mapView.listing;
+  $('map-contents').setAttribute('aria-expanded', String(mapView.listing && !searching));
+  if (list.hidden) return list.replaceChildren();
+  const go = action => () => { if (narrow.matches) { mapView.listing = false; clearSearch(); } action(); };
+  const close = el('button', {type: 'button', class: 'map-list-close', 'aria-label': 'Close list',
+    onclick: () => { mapView.listing = false; clearSearch(); }}, '×');
+  const dot = type => { const mark = el('span', {class: 'dot'}); mark.style.background = typeColor(type); return mark; };
+  if (searching) {
+    const found = state.searchResults;
+    const heading = found ? (found.length ? (found.length === SEARCH_LIMIT ? `First ${SEARCH_LIMIT} matches` : count(found.length, 'match', 'matches')) : 'No matches in this scope')
+      : searchFetch ? 'Searching…' : $('feedback').textContent;
+    return list.replaceChildren(close, el('h2', {}, heading), el('ol', {class: 'rows'}, (found || []).map(item =>
+      row(go(() => map?.goTo(item.id)), dot(item.type), el('span', {}, item.label)))));
+  }
+  const view = mapView.view;
+  list.replaceChildren(close, el('h2', {}, view?.trail.at(-1)?.name || 'All memories'), el('ol', {class: 'rows'}, (view?.here || []).map(child =>
+    row(go(() => map?.enter(child)), dot(child.type), el('span', {}, child.name), child.key === undefined ? null : el('span', {class: 'meta'}, child.count.toLocaleString())))));
+}
+async function openMemory(id, after = [null]) {
+  const current = claim('panel');
+  panelRequest?.abort();
+  const request = panelRequest = new AbortController();
+  if (after.length === 1) { openPanel([el('p', {class: 'loading'}, 'Loading…')]); $('panel').scrollTop = 0; }
+  try {
+    const detail = await mapRequest(`api/node/${encodeURIComponent(id)}`, {scope: state.scope, links_after: after.at(-1)}, request.signal);
+    if (!current()) return;
+    const technical = el('div');
+    const more = el('details', {class: 'technical', ontoggle: () => { if (more.open && !technical.childNodes.length) technicalDetails(detail, technical); }},
+      el('summary', {}, 'Details'), technical);
+    const first = (after.length - 1) * 200, total = detail.links_total ?? detail.links.length;
+    openPanel([el('div', {class: 'text'}, displayName({...detail, label: detail.text})),
+      el('h3', {}, total ? count(total, 'connection', 'connections') : 'No connections'),
+      total ? el('ol', {class: 'rows', id: 'map-links'}, detail.links.map(link => {
+        const rel = el('span', {class: 'meta'}, link.rel.replaceAll('_', ' ') + (link.outgoing ? '' : ' this'));
+        return row(() => map?.goTo(link.id), ...(link.outgoing ? [rel, ' ', link.label] : [link.label, ' ', rel]));
+      })) : null,
+      total > detail.links.length ? el('div', {class: 'pager'},
+        after.length > 1 ? el('button', {type: 'button', onclick: () => openMemory(id, after.slice(0, -1))}, 'Previous') : null,
+        el('span', {class: 'meta'}, `${(first + 1).toLocaleString()}–${(first + detail.links.length).toLocaleString()}`),
+        detail.links_next ? el('button', {type: 'button', onclick: () => openMemory(id, [...after, detail.links_next])}, 'Next') : null) : null,
+      more]);
+    $('panel').scrollTop = 0;
+  } catch (error) {
+    if (current()) openPanel([el('p', {}, error.code === 404 ? 'This memory is no longer here.' : `Could not load this memory: ${error.message}`)]);
+  }
+}
+// Loaded only when asked for: type, scope, id, follow-ups, learned behavior, history and evidence.
+async function technicalDetails(detail, box) {
+  const history = el('div', {class: 'history'}, 'Loading history…');
+  const [head, , ...rest] = nodePanel(detail, history);
+  box.replaceChildren(head, el('code', {}, detail.id), ...rest.filter(part => part && !part.matches?.('.actions, .rows, h3.links')).flat());
+  try {
+    const {versions} = await mapRequest(`../history/${encodeURIComponent(detail.id)}`, {}, panelRequest.signal);
+    if (box.isConnected) history.replaceChildren(...historyPanel(versions).flat(Infinity));
+  } catch (error) {
+    if (box.isConnected) history.textContent = 'Could not load history: ' + error.message;
   }
 }
 
@@ -1164,7 +1286,8 @@ function setView(view) {
   if (isMemory() && state.mode !== 'list' && ['recent','notes'].includes(browse.kind)) browse.kind = 'connections';
   if (!isMemory() && state.mode === 'explore') state.mode = 'list';
   switchTabs();
-  if (graphView()) loadGraph();
+  if (onMap()) openMap();
+  else if (graphView()) loadGraph();
   if (query && !graphView()) $('q').value = query;
 }
 function switchTabs() {
@@ -1176,12 +1299,18 @@ function switchTabs() {
   for (const button of document.querySelectorAll('#tabs button')) button.setAttribute('aria-pressed', String(button.dataset.view === view));
   centerActiveTab();
   const unprocessed = view === 'unprocessed', processing = view === 'processing', graphless = unprocessed || processing;
-  if (graphless) {
+  if (!onMap()) { map?.destroy(); map = null; }
+  if (onMap()) document.body.classList.toggle('simple', !state.toolsOpen);
+  else { document.body.classList.remove('simple'); state.toolsOpen = false; }
+  $('tools-toggle').lastElementChild.textContent = onMap() ? 'Tools' : 'Back to map';
+  $('tools-toggle').setAttribute('aria-expanded', String(!document.body.classList.contains('simple')));
+  if (graphless || onMap()) {
     abortGraph();
     dropRenderer();
     state.data = null;
   }
-  $('graph-view').hidden = graphless;
+  $('graph-view').hidden = graphless || onMap();
+  $('map-view').hidden = !onMap();
   $('unprocessed-view').hidden = !unprocessed;
   $('processing-view').hidden = !processing;
   $('responsibility').hidden = view !== 'loops';
@@ -1390,7 +1519,7 @@ document.querySelectorAll('#tabs button').forEach(button => button.addEventListe
 window.addEventListener('resize', centerActiveTab);
 $('search').addEventListener('submit', search);
 $('q').addEventListener('input', event => { if (!event.target.value && state.searchQuery) runSearch(''); });
-const graphView = () => state.view !== 'unprocessed' && state.view !== 'processing';
+const graphView = () => !['map', 'unprocessed', 'processing'].includes(state.view);
 function syncMode() {
   for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
 }
@@ -1426,7 +1555,8 @@ $('scope').addEventListener('change', event => {
   clearSearch();
   state.scope = event.target.value;
   markFilters();
-  if (graphView()) loadGraph();
+  if (onMap()) openMap();
+  else if (graphView()) loadGraph();
   if (q) { $('q').value = q; runSearch(q); }
 });
 function resetCollection() {
@@ -1504,11 +1634,29 @@ $('all').addEventListener('change', event => {
   if (state.view === 'loops') state.allCandidates = event.target.checked; else state.all = event.target.checked;
   markFilters(); graphView() && loadGraph();
 });
-$('panel-close').addEventListener('click', () => select(null));
+$('panel-close').addEventListener('click', () => { map?.deselect(); select(null); });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
   if (inFlight) explorer.setFlight(false);
-  else if (!$('panel').hidden) select(null);
+  else if (!$('panel').hidden) { map?.deselect(); select(null); }
+  else if (onMap() && !$('map-list').hidden) { mapView.listing = false; clearSearch(); }
+});
+$('tools-toggle').addEventListener('click', () => {
+  if (!onMap()) return setView('map');
+  state.toolsOpen = !state.toolsOpen;
+  document.body.classList.toggle('simple', !state.toolsOpen);
+  $('tools-toggle').setAttribute('aria-expanded', String(state.toolsOpen));
+  if (state.toolsOpen) document.querySelector('#tabs [aria-pressed="true"]').focus();
+});
+$('map-in').addEventListener('click', () => map?.zoom(1.7));
+$('map-out').addEventListener('click', () => map?.zoom(1 / 1.7));
+$('map-home').addEventListener('click', () => map?.home());
+$('map-refresh').addEventListener('click', () => map?.reload());
+$('map-contents').addEventListener('click', () => {
+  const show = !mapView.listing;
+  clearSearch();
+  mapView.listing = show;
+  mapList();
 });
 $('filters-toggle').addEventListener('click', () => {
   const open = document.querySelector('header').classList.toggle('filters-open');
@@ -1531,4 +1679,4 @@ try {
   if (saved === 'list' || saved === 'graph' || saved === 'explore') state.mode = saved;
 } catch { /* storage unavailable: use the default list mode */ }
 for (const button of document.querySelectorAll('#mode button')) button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
-setView('memories');
+setView('map');

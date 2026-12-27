@@ -1,7 +1,10 @@
 //! Existing read-only viewer DTOs. Caller owns snapshot/HTTP Host/security headers.
 mod discovery;
+mod map;
 pub use discovery::{DiscoveryQuery, discover};
+pub use map::{CHILDREN, MapCache, MapQuery, map};
 use crate::query_rows::{self, ACTIVE_CANDIDATE, one, rows};
+use memento_ann::eligibility::visible_sql;
 use memento_core::{Error, Result};
 use memento_domain::loops;
 use rusqlite::{Connection, params};
@@ -14,6 +17,7 @@ pub const CSP: &str = "default-src 'self'; img-src 'self' data:; object-src 'non
 pub const STATIC_FILES: &[&str] = &[
     "app.js",
     "explore.js",
+    "map.js",
     "app.css",
     "memento.png",
     "layout-worker.js",
@@ -930,16 +934,22 @@ fn graph_timed(
 #[derive(Deserialize, Default)]
 pub struct NodeQuery {
     pub scope: Option<String>,
+    /// Continue the links after this cursor, from the previous reply's `links_next`.
+    pub links_after: Option<i64>,
 }
 pub fn node(db: &Connection, id: &str, now: &str) -> Result<Value> {
-    scoped_node(db,id,now,None)
+    scoped_node(db,id,now,&NodeQuery::default())
 }
-pub fn scoped_node(db: &Connection, id: &str, now: &str, inside: Option<&str>) -> Result<Value> {
+/// Links returned at once; `links_total` always counts all of them.
+const NODE_LINKS: usize = 200;
+pub fn scoped_node(db: &Connection, id: &str, now: &str, q: &NodeQuery) -> Result<Value> {
+    let inside = q.scope.as_deref();
     scope(inside)?;
     let row = one(
         db,
         &format!(
-            "SELECT n.id,n.type,n.text,n.scope FROM node_versions n WHERE n.id=?2 AND {CURRENT_NODE} AND {IN_SCOPE}"
+            "SELECT n.id,n.type,n.text,n.scope FROM node_versions n WHERE n.id=?2 AND {CURRENT_NODE} AND {IN_SCOPE} AND {}",
+            visible_sql("n.id")
         ),
         params![inside,id],
     )?
@@ -954,15 +964,24 @@ pub fn scoped_node(db: &Connection, id: &str, now: &str, inside: Option<&str>) -
     if let Some(event) = event.as_mut() {
         event["responsibility"] = json!(loops::responsibility(db, id)?);
     }
-    let links = rows(
+    let linked = format!(
+        "FROM edge_versions e JOIN \
+        node_versions n ON n.id=CASE WHEN e.src=?2 THEN e.dst ELSE e.src END WHERE (e.src=?2 OR \
+        e.dst=?2) AND {CURRENT_EDGE} AND {CURRENT_NODE} AND {IN_SCOPE} AND {}",
+        visible_sql("n.id")
+    );
+    let links_total: i64 =
+        db.query_row(&format!("SELECT count(*) {linked}"), params![inside, id], |r| r.get(0))?;
+    let mut links = rows(
         db,
         &format!(
-            "SELECT e.rel,e.src,e.dst,n.id,n.type,substr(n.text,1,240) AS text FROM edge_versions e JOIN \
-        node_versions n ON n.id=CASE WHEN e.src=?2 THEN e.dst ELSE e.src END WHERE (e.src=?2 OR \
-        e.dst=?2) AND {CURRENT_EDGE} AND {CURRENT_NODE} AND {IN_SCOPE} LIMIT 200"
+            "SELECT e.rowid AS cursor,e.rel,e.src,e.dst,n.id,n.type,substr(n.text,1,240) AS text {linked} \
+            AND e.rowid>?3 ORDER BY e.rowid LIMIT ?4"
         ),
-        params![inside,id],
+        params![inside, id, q.links_after.unwrap_or(0), NODE_LINKS as i64 + 1],
     )?;
+    let links_next = (links.len() > NODE_LINKS).then(|| links[NODE_LINKS - 1]["cursor"].clone());
+    links.truncate(NODE_LINKS);
     let behavior = if row["type"] == "experience" {
         behavior_map(db, &[id.to_owned()])?.remove(id)
     } else {
@@ -981,7 +1000,9 @@ pub fn scoped_node(db: &Connection, id: &str, now: &str, inside: Option<&str>) -
             "id":l["id"],
             "type":l["type"],
             "label":label(l["text"].as_str().unwrap())
-        })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>(),
+        "links_total":links_total,
+        "links_next":links_next
     }))
 }
 pub fn literal_match(q: &str) -> Option<String> {
@@ -1008,7 +1029,8 @@ pub fn search(db: &Connection, q: &SearchQuery) -> Result<Value> {
             "SELECT n.id,n.type,substr(n.text,1,240) AS text,n.scope FROM node_fts JOIN node_versions n \
         ON n.id=node_fts.id AND n.version=node_fts.version WHERE node_fts MATCH ?1 AND \
         {CURRENT_NODE} AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(n.scope) WHERE value=?2)) \
-        ORDER BY bm25(node_fts),n.id LIMIT ?3"
+        AND {} ORDER BY bm25(node_fts),n.id LIMIT ?3",
+            visible_sql("n.id")
         ),
         params![query, q.scope, q.limit],
     )?;

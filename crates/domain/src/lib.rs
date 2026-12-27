@@ -21,6 +21,7 @@ pub mod recovery;
 /// Frozen source-runtime word and casefold data, shared with retrieval.
 pub mod unicode;
 mod util;
+pub use util::{ENTITIES, TYPES};
 pub mod work_timing;
 pub use authority::behavior_ground_truth;
 pub use demand::{demand_extract, source_text_ranges};

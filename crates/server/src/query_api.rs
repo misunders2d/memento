@@ -332,6 +332,32 @@ query!(discover, viewer::DiscoveryQuery, discover);
 query!(search, viewer::SearchQuery, search);
 query!(conversations, viewer::PageQuery, conversations);
 query!(candidates, viewer::CandidatesQuery, candidates);
+pub async fn map(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: std::result::Result<Query<viewer::MapQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if host(&state, &headers).is_err() {
+        return denied();
+    }
+    let Ok(Query(query)) = query else {
+        return protect(
+            ApiError(Error::Validation("Invalid viewer query")).into_response(),
+            "no-store",
+        );
+    };
+    let admission = state.viewer_admission.clone();
+    let deadline = std::time::Instant::now() + VIEWER_DEADLINE;
+    result(
+        viewer_blocking(admission, deadline, move |deadline| {
+            state.store.read_until(deadline, |tx| {
+                viewer::map(tx.sql(), &state.viewer_map, &query, deadline)
+            })
+        })
+        .await,
+        &headers,
+    )
+}
 pub async fn graph(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -375,7 +401,7 @@ pub async fn node(
     result(
         viewer_blocking(admission, deadline, move |deadline| {
             state.store.read_until(deadline, |tx| {
-                viewer::scoped_node(tx.sql(), &id, &memento_core::now_utc(), query.scope.as_deref())
+                viewer::scoped_node(tx.sql(), &id, &memento_core::now_utc(), &query)
             })
         })
         .await,

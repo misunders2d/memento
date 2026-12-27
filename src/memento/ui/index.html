@@ -7,14 +7,18 @@
 <link rel="icon" type="image/png" href="static/memento.png">
 <link rel="stylesheet" href="static/app.css">
 </head>
-<body>
+<body class="simple">
 <header>
   <div class="rail">
     <strong class="brand"><img class="mark" src="static/memento.png" alt="" width="28" height="28"><span class="brand-name">Memento</span></strong>
     <nav id="tabs" aria-label="Views">
-      <button type="button" data-view="memories" aria-pressed="true">
+      <button type="button" data-view="map" aria-pressed="true">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="3"/><circle cx="15.5" cy="14.5" r="2"/></svg>
+        <span>Map</span>
+      </button>
+      <button type="button" data-view="memories" aria-pressed="false">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="12" cy="17.5" r="2.5"/><path d="M8 8.3 10.6 15.2M16.4 7.7 13.4 15.2M8.2 6.8 15.8 6.2"/></svg>
-        <span>Memories</span>
+        <span>Lists and 3D</span>
       </button>
       <button type="button" data-view="behaviors" aria-pressed="false">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><polygon points="15.5 8.5 13.6 13.6 8.5 15.5 10.4 10.4 15.5 8.5"/></svg>
@@ -55,9 +59,9 @@
         <option value="other">Other person</option>
         <option value="unknown">Unresolved, no assignee</option>
       </select>
-      <label id="all-control" class="toggle"><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
+      <label id="all-control" class="toggle" hidden><input id="all" type="checkbox"> <span id="all-label">Show all</span></label>
     </div>
-    <div id="mode" role="group" aria-label="Display as">
+    <div id="mode" role="group" aria-label="Display as" hidden>
       <button type="button" data-mode="list" aria-pressed="true">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7h11M8.5 12h11M8.5 17h11"/><circle cx="4.5" cy="7" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17" r="1"/></svg>
         <span>List</span>
@@ -71,9 +75,13 @@
         <span>Explore 3D</span>
       </button>
     </div>
+    <button type="button" id="tools-toggle" aria-expanded="false" aria-controls="tabs">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      <span>Tools</span>
+    </button>
   </div>
 </header>
-<section id="browse" aria-label="Browse memories">
+<section id="browse" aria-label="Browse memories" hidden>
   <button id="overview" type="button" title="Return to the opening view in this scope"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></svg><span>Overview</span></button>
   <select id="collection" aria-label="Memory collection">
     <option value="notes">Recent</option>
@@ -98,7 +106,21 @@
   <button id="path" type="button" aria-pressed="false">Find path</button>
 </section>
 <main>
-  <section id="graph-view">
+  <section id="map-view" aria-label="Memory map">
+    <div id="map"></div>
+    <nav id="map-trail" aria-label="Where you are"></nav>
+    <div id="map-status" role="status"></div>
+    <button type="button" id="map-refresh" hidden>Updated memories available · Show</button>
+    <div id="map-state" role="status" aria-live="polite">Loading memories…</div>
+    <aside id="map-list" hidden></aside>
+    <div id="map-tools" role="group" aria-label="Map view">
+      <button type="button" id="map-in" aria-label="Zoom in" title="Zoom in"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>
+      <button type="button" id="map-out" aria-label="Zoom out" title="Zoom out"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
+      <button type="button" id="map-home" aria-label="Show everything" title="Show everything"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg></button>
+      <button type="button" id="map-contents" aria-label="List what is here" title="List what is here" aria-expanded="false" aria-controls="map-list"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7h11M8.5 12h11M8.5 17h11"/><circle cx="4.5" cy="7" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="17" r="1"/></svg></button>
+    </div>
+  </section>
+  <section id="graph-view" hidden>
     <div id="canvas"></div>
     <div id="feedback" role="status" hidden></div>
     <div id="list-view" hidden></div>

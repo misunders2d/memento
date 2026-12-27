@@ -225,6 +225,7 @@ pub struct AppState {
     status_counts: Arc<status_counts::StatusCounts>,
     /// Viewer reads share two blocking workers so browsing cannot crowd out recall.
     viewer_admission: Arc<tokio::sync::Semaphore>,
+    viewer_map: Arc<viewer::MapCache>,
     explicit_recall: Arc<tokio::sync::Semaphore>,
     recall_repairs: Arc<std::sync::Mutex<std::collections::HashSet<Vec<String>>>>,
     processing_watch: Arc<processing_watch::Watch>,
@@ -273,6 +274,7 @@ impl AppState {
             status_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             status_counts,
             viewer_admission: Arc::new(tokio::sync::Semaphore::new(2)),
+            viewer_map: Arc::default(),
             explicit_recall: Arc::new(tokio::sync::Semaphore::new(8)),
             recall_repairs: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             processing_watch,
@@ -699,6 +701,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui", get(query_api::redirect))
         .route("/ui/", get(query_api::index))
         .route("/ui/api/graph", get(query_api::graph))
+        .route("/ui/api/map", get(query_api::map))
         .route("/ui/api/discover", get(query_api::discover))
         .route("/ui/api/node/{id}", get(query_api::node))
         .route("/ui/api/search", get(query_api::search))
