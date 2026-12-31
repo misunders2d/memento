@@ -1211,7 +1211,7 @@ fn automatic_role_uncertainty_does_not_reject_valid_processing() {
     for stage in ["extract", "consolidate"] {
         for role in ["owner", "other", "unknown"] {
             let f = Fixture::new();
-            let source = "native:role-pipeline:codex";
+            let source = "imported-role-pipeline";
             let text = "tool_call inspect the pending launch report";
             let episode = f.capture(
                 "attempt",
@@ -2021,7 +2021,7 @@ fn stale_consolidation_graph_snapshot_is_atomic_and_retains_candidate_for_retry(
 }
 
 #[test]
-fn inferred_technical_selection_uses_actual_attempt_and_result_before_later_report() {
+fn legacy_native_tools_are_absent_from_extraction_and_lesson_context() {
     let f = Fixture::new();
     let source = "native:synthetic-device:codex";
     let conversation = "technical";
@@ -2064,69 +2064,45 @@ fn inferred_technical_selection_uses_actual_attempt_and_result_before_later_repo
         json!({"native_id":"r2","extraction_mode":"tool_output","evidence_eligible":true}),
         "2026-10-18T12:00:03Z",
     );
-    let report = "Narrow exact phrase search after irrelevant broad matches.";
+    let feedback = "For new lookups use the exact observatory name first.";
     f.capture(
-        "report",
+        "feedback",
         conversation,
-        &format!("tool_call report: {report}"),
-        "assistant",
+        feedback,
+        "user",
         source,
-        json!({"native_id":"a3","extraction_mode":"message","evidence_eligible":false}),
+        json!({"native_id":"u1","extraction_mode":"message"}),
         "2026-10-18T12:00:04Z",
     );
-    f.extract(source, conversation, report, "experience", false);
+    let extraction = f.claim(source, conversation, Some(vec!["extract".into()]));
+    let extract = &extraction["work"][0];
+    let windows = extract["input"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["text"], feedback);
+    f.complete(
+        extract,
+        json!({"windows":[{"id":windows[0]["id"],
+        "candidates":[draft(feedback, "experience", false)]}]}),
+    )
+    .unwrap();
     let claimed = f.claim(source, conversation, Some(vec!["consolidate".into()]));
     let work = &claimed["work"][0];
     let windows = work["input"]["raw_windows"].as_array().unwrap();
-    assert!(windows.iter().any(|window| {
-        window["start"].as_u64().unwrap() > 0
-            && window["text"]
-                .as_str()
-                .unwrap()
-                .contains("tool_call search broad copper")
-    }));
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["text"], feedback);
+    let packet = work["input"].to_string();
+    assert!(!packet.contains(&attempt_id) && !packet.contains(&result_id));
     let candidate = &work["input"]["candidates"][0];
-    let mut learned = action(candidate, "remember");
-    learned["text"] = json!(
-        "When a broad source search yields irrelevant matches, narrow to the exact phrase before \
-            concluding no evidence exists."
-    );
-    learned["behavior"] = json!({
-        "applicability":"Source search with irrelevant broad matches",
-        "conduct":"Try the exact source phrase before concluding evidence is absent.",
-        "rationale":"The observed narrower query found the original note.",
+    let mut lesson = action(candidate, "remember");
+    lesson["behavior"] = json!({
+        "applicability":"Looking up observatories",
+        "conduct":"Use the exact observatory name first.",
+        "rationale":"The user requested it.",
         "exceptions":[],
-        "authority":"inferred"
+        "authority":"explicit_user"
     });
-    learned["evidence"].as_array_mut().unwrap().extend([
-        json!({"episode_id":attempt_id,"quote":attempt,"occurrence":null}),
-        json!({"episode_id":result_id,"quote":result,"occurrence":null}),
-    ]);
-    let error = f
-        .complete(work, json!({"actions":[learned.clone()]}))
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "consolidation_behavior_requires_user_ground_truth"
-    );
-    let mut explicit = learned.clone();
-    explicit["behavior"]["authority"] = json!("explicit_user");
-    assert_eq!(
-        f.complete(work, json!({"actions":[explicit]}))
-            .unwrap_err()
-            .to_string(),
-        "consolidation_behavior_requires_user_ground_truth"
-    );
-    learned["technical_evidence"] = json!([attempt_id, result_id]);
-    let committed = f.complete(work, json!({"actions":[learned]})).unwrap();
-    let node = committed["results"][candidate["id"].as_str().unwrap()]["id"]
-        .as_str()
-        .unwrap();
-    let history = f.graph.history(node).unwrap();
-    assert_eq!(history[0]["behavior"]["authority"], "inferred");
-    assert_eq!(history[0]["evidence"].as_array().unwrap().len(), 3);
-    // Structural provenance/order only. No claim that a real model inferred
-    // causality correctly, or that arbitrary later output proves success.
+    let saved = f.complete(work, json!({"actions":[lesson]})).unwrap();
+    assert!(saved["results"][candidate["id"].as_str().unwrap()]["id"].is_string());
 }
 
 #[test]

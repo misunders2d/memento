@@ -159,6 +159,9 @@ class FakeNative:
             return self.health
         if method == 'GET' and path == '/status':
             return self.status()
+        if method == 'POST' and path == '/episodes/batch':
+            batch = json.loads(body)
+            return {'results': [self.route('POST', '/episodes', event) for event in batch['episodes']]}
         if method == 'POST' and path == '/episodes':
             assert set(body) <= {'source', 'event_id', 'conversation_id', 'kind', 'text', 'occurred_at', 'metadata'}
             identifier = hashlib.sha256((body['source'] + body['event_id']).encode()).hexdigest()[:16]
@@ -356,6 +359,7 @@ def test_complete_fake_run_reports_server_summary_defects_without_hiding_them(tm
                 for offer in (result.get('offers') or {}).values():
                     assert offer['context_bytes'] <= offer['budget']
     capture = report['capture']
+    assert capture['episodes_uploaded'] == 2
     assert capture['evidence_kind'] == 'replay_native_projection' and capture['compaction_markers_withheld'] == 1
     assert capture['reimport'] == {'records_added': 0, 'episodes_queued': 0, 'compaction_markers_withheld': 1}
     assert all(all(item['checks'].values()) for item in capture['verified'].values())

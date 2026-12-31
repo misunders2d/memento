@@ -307,3 +307,29 @@ fn captured_model_signature_failure_rolls_back_admission() {
     assert_eq!(f.count("jobs"), 0);
     assert_eq!(f.count("graph_evidence"), 0);
 }
+
+#[test]
+fn legacy_tool_files_wait_until_a_user_supplies_the_same_attachment() {
+    let f = Fixture::new();
+    let file = f.blob("a shared file", true);
+    let event=f.store.capture(serde_json::from_value(json!({
+        "source":"native:fixture:pi","event_id":"output","conversation_id":"thread",
+        "kind":"tool","text":"result","metadata":{"extraction_mode":"tool_output","artifacts":[
+            {"type":"file","sha256":file.sha256,"artifact_status":"available"}]}
+    })).unwrap()).unwrap();
+    assert!(f.captured.discover().unwrap());
+    assert_eq!(f.count("captured_media"), 0);
+    f.store.write(|tx| {
+        tx.sql().execute("INSERT INTO captured_media(sha256,kind,filename,state) VALUES (?,'document','source.txt','ready')",[&file.sha256])?;
+        tx.sql().execute("INSERT INTO captured_media_refs VALUES (?,?,0,6,'result')",params![file.sha256,event.id])?;
+        Ok(())
+    }).unwrap();
+    assert!(!f.captured.admit().unwrap());
+    let user = f.carrier("upload", &file);
+    assert!(f.captured.admit().unwrap());
+    let source = f
+        .store
+        .read(|tx| super::stage::active_source(tx.sql(), &file.sha256))
+        .unwrap();
+    assert_eq!(source["episode_id"], user);
+}

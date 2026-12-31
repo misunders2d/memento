@@ -221,7 +221,7 @@ def test_cached_foreground_offer_is_not_repeated_by_the_step_lookup(client, monk
     assert bridge.step_ready(client.spool, 's', turn, harness='pi')['shown'] == ['lesson']
 
 
-def test_persisted_claude_hook_attachments_and_request_replays_stay_raw_only(client):
+def test_persisted_claude_hook_attachments_and_request_replays_stay_local(client):
     text = 'Memento mid-run reminder. [memory:lesson] Synthetic advice.'
     for index, record in enumerate([
         dict(type='attachment', attachment={'type':'hook_additional_context','content':text}),
@@ -233,7 +233,7 @@ def test_persisted_claude_hook_attachments_and_request_replays_stay_raw_only(cli
     episodes=[__import__('json').loads(raw) for raw, in client.spool.db.execute("SELECT body FROM outbox WHERE endpoint='/episodes'")]
     eligible=[e for e in episodes if e['metadata']['extraction_mode']=='message']
     assert len(eligible) == 1 and eligible[0]['metadata']['native_id'] == '3'
-    assert len([e for e in episodes if e['kind']=='native_record']) == 4
+    assert episodes == eligible
 
 
 @pytest.mark.parametrize('harness', ['pi', 'omp'])

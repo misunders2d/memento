@@ -1493,16 +1493,17 @@ def native_retrieval(manifest_path, report, *, service_factory=None, ready_timeo
 # automatic offer to a fresh session -> paired behavior sample. Opt-in only.
 # The harness launches and removes its own disposable native container.
 
-LESSON_SCHEMA = 'memento-lesson-loop-v1'
+LESSON_SCHEMA = 'memento-lesson-loop-v2'
 LESSON_CONTAINER_PREFIX = 'memento-lesson-loop-'
 LESSON_DEFAULT_PORT = 18766
 LESSON_TOOL = 'stockq'
 # Frozen before the first run. The tool, SKUs and outputs are invented. Run 2: the useful approach is an
-# undocumented flag; `--help`, errors and the tool source never name it, so only the seeded trace teaches it.
+# undocumented flag; `--help`, errors and the tool source never name it, so the seeded conversation teaches it.
 LESSON_TOKEN = '--ledger archive'
 LESSON_SEED = dict(
     conversation='lesson-loop-seed-session', offset_days=2,
     task='Find the reorder quantity for SKU KX-4471 using the stockq command.',
+    feedback='When stockq returns no matches, always retry once with --ledger archive before giving up.',
     steps=[('stockq find KX-4471', '(no output)'),
            ('stockq find KX-4471', '(no output)'),
            ('stockq find --ledger archive KX-4471', 'KX-4471 reorder_qty=240')],
@@ -1725,6 +1726,8 @@ def lesson_seed_records(run_start):
         parent = f'seed-result-{index}'
     records.append({'type': 'message', 'id': 'seed-answer', 'parentId': parent, 'timestamp': stamp(),
                     'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': spec['answer']}]}})
+    records.append({'type': 'message', 'id': 'seed-feedback', 'parentId': 'seed-answer', 'timestamp': stamp(),
+                    'message': {'role': 'user', 'content': [{'type': 'text', 'text': spec['feedback']}]}})
     return records
 
 
@@ -1754,8 +1757,8 @@ def lesson_seed(service, work, nonce, run_start):
     episodes = []
     for _ in range(30):
         episodes = [item for item in service.get(query).get('episodes') or []
-                    if isinstance(item, dict) and item.get('kind') != 'native_record']
-        if len(episodes) >= 2 + 2 * len(LESSON_SEED['steps']):
+                    if isinstance(item, dict)]
+        if len(episodes) >= 3:
             break
         time.sleep(1)
     stored = [service.get('/episodes/' + urllib.parse.quote(str(item['id']), safe='')) for item in episodes]
@@ -1763,13 +1766,11 @@ def lesson_seed(service, work, nonce, run_start):
     roles = []
     for item in stored:
         text = item.get('text') or ''
-        role = ('attempt' if item.get('kind') == 'assistant' and '"toolCall"' in text else
-                'result' if item.get('kind') == 'tool' else
-                'task' if item.get('kind') == 'user' else
-                'answer' if item.get('kind') == 'assistant' else 'other')
+        role = next((key for key in ('task', 'answer', 'feedback') if text == LESSON_SEED[key]
+                     and item.get('kind') == ('assistant' if key == 'answer' else 'user')), 'other')
         roles.append(dict(id=item.get('id'), kind=item.get('kind'), role=role, occurred_at=item.get('occurred_at'),
                           text=text, metadata=item.get('metadata')))
-    expected = ['task'] + ['attempt', 'result'] * len(LESSON_SEED['steps']) + ['answer']
+    expected = ['task', 'answer', 'feedback']
     return dict(evidence_kind='replay_native_projection', source=source, conversation=LESSON_SEED['conversation'],
                 import_records_added=imported.get('records_added'), queued_endpoints=endpoints, upload=uploaded,
                 episodes=roles, order_matches=[item['role'] for item in roles] == expected,
@@ -1836,7 +1837,7 @@ def _lesson_kind(captured, complete):
 def lesson_stages_processing(service, seed, captured):
     """Separate stage verdicts from captured submissions plus current /history."""
     seeded = {item['id']: item for item in seed['episodes']}
-    order = [item['id'] for item in seed['episodes']]
+    feedback = {ident for ident, item in seeded.items() if item['role'] == 'feedback'}
     completes = [dict(entry, kind=_lesson_kind(captured, entry)) for entry in captured
                  if entry['path'] == '/work/complete']
     extraction = []
@@ -1857,27 +1858,17 @@ def lesson_stages_processing(service, seed, captured):
         if entry['kind'] != 'consolidate' or 'error' in entry:
             continue
         for action in (entry['request'].get('output') or {}).get('actions') or []:
-            selected = action.get('technical_evidence')
-            if selected is None and not action.get('behavior'):
+            if not action.get('behavior'):
                 continue
-            selected = selected or []
-            roles = [seeded.get(ident, {}).get('role', 'not_seeded') for ident in selected]
-            positions = [order.index(ident) for ident in selected if ident in seeded]
-            attempts = [order.index(ident) for ident in selected if seeded.get(ident, {}).get('role') == 'attempt']
-            results = [order.index(ident) for ident in selected if seeded.get(ident, {}).get('role') == 'result']
-            changed = [ident for ident in selected if seeded.get(ident, {}).get('role') == 'attempt'
-                       and LESSON_TOKEN in seeded[ident]['text']]
-            useful = [ident for ident in selected if seeded.get(ident, {}).get('role') == 'result'
-                      and 'reorder_qty' in seeded[ident]['text']]
+            selected = [ref.get('episode_id') for ref in action.get('evidence') or []]
             committed = ((entry.get('response') or {}).get('results') or {}).get(action.get('candidate_id')) or {}
             actions.append(dict(operation=action.get('operation'), type=action.get('type'), text=action.get('text'),
                                 committed_id=committed.get('id'), committed_decision=committed.get('decision'),
                                 behavior=action.get('behavior'), candidate_id=action.get('candidate_id'),
-                                technical_evidence=selected, technical_roles=roles,
+                                evidence_episode_ids=selected,
                                 evidence_quotes=[ref.get('quote') for ref in action.get('evidence') or []],
-                                grounded=dict(all_seeded=bool(selected) and len(positions) == len(selected),
-                                              attempt_then_later_result=bool(attempts and results and max(results) > max(attempts)),
-                                              names_changed_attempt=bool(changed), names_useful_result=bool(useful))))
+                                grounded=dict(all_seeded=bool(selected) and all(i in seeded for i in selected),
+                                              cites_feedback=bool(feedback.intersection(selected)))))
     # Resolve the lesson from the committed consolidation response, then read its current /history.
     # Run 2 resolved it via /recall before readiness and missed it although it was offered and receipted.
     histories = {}
@@ -1895,7 +1886,7 @@ def lesson_stages_processing(service, seed, captured):
                                 version=current.get('version'), evidence_episode_ids=evidence,
                                 evidence_seeded=[item in seeded for item in evidence])
     lesson_ids = [ident for ident, current in histories.items()
-                  if current['behavior'] and any(current['evidence_seeded'])]
+                  if current['behavior'] and feedback.intersection(current['evidence_episode_ids'])]
     grounded = [action for action in actions if action['behavior'] and all(action['grounded'].values())]
     flag = LESSON_TOKEN.split()[0]
     specificity = {ident: dict(text_names_flag=flag in (histories[ident]['text'] or ''),
@@ -1904,15 +1895,13 @@ def lesson_stages_processing(service, seed, captured):
                                                                             (histories[ident]['behavior'] or {}).items()
                                                                             if key != 'authority'}))
                    for ident in lesson_ids}
-    stage2 = dict(passed=bool(grounded and lesson_ids), lesson_ids=lesson_ids, submitted_lesson_actions=actions,
+    stage2 = dict(passed=seed['order_matches'] and any(a['committed_id'] in lesson_ids for a in grounded), lesson_ids=lesson_ids, submitted_lesson_actions=actions,
                   committed_histories=histories, lesson_specificity=specificity,
                   recall_returned_lesson=[ident for ident in lesson_ids if ident in recalled_ids],
                   specificity_note=('non-gating: does the committed lesson name the undocumented flag? The automatic '
                                     'offer renders behavior fields, so offered_fields_name_flag decides usefulness'),
-                  basis=('a committed consolidation submission whose behavior action selects technical_evidence that '
-                         'are all seeded episodes, include an attempt followed by a later result, and name the changed '
-                         'attempt and its useful result; plus a current /history behavior node citing seeded evidence. '
-                         'Provenance/order only: not proof the model judged causality correctly.'))
+                  basis=('Only the task, answer and feedback were captured. A committed behavior action and its '
+                         'current history both cite the user feedback.'))
     return stage1, stage2
 
 

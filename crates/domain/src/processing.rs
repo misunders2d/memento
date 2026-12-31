@@ -24,7 +24,10 @@ pub const PARKED_ERROR: &str = "historical_parked";
 const PROGRESS: &str = "FROM processing_progress p LEFT JOIN historical_parking h ON h.source=p.source AND \
     h.conversation_id=p.conversation_id";
 /// Episode rows (alias `e`) that extraction reads: the one shared input predicate.
-pub const EXTRACTION_INPUT: &str = "coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')!='skip' AND NOT \
+pub const EXTRACTION_INPUT: &str = "coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')!='skip' AND \
+    (e.source NOT GLOB 'native:*' OR (e.kind IN ('user','assistant','custom') AND \
+    coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 AND \
+    coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message')) AND NOT \
     legacy_native_context(e.source,e.kind,e.text,e.metadata) AND NOT EXISTS (SELECT 1 FROM \
     forgotten_sources f WHERE f.source=e.source AND f.event_id=e.event_id)";
 /// Last sequence extraction may admit now for one progress row (`latest_seq`,

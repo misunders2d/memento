@@ -1373,3 +1373,57 @@ async fn a_capture_batch_answers_per_record_and_recall_says_what_is_still_on_its
         assert_eq!(send(bad).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
+
+#[tokio::test]
+async fn legacy_batch_skips_execution_but_keeps_mixed_speech_and_literal_json() {
+    let (_dir, state) = fixture();
+    let mut tool = capture("discarded");
+    tool["kind"] = json!("tool");
+    let (_, skipped) = request(&state, "POST", "/episodes", Some(tool.clone())).await;
+    assert_eq!(skipped, json!({"skipped":true}));
+    let blocks = r#"[{"type":"text","text":"git status"},{"type":"tool_use","name":"run"}]"#;
+    let mut mixed = capture(blocks);
+    mixed["kind"] = json!("assistant");
+    mixed["metadata"] =
+        json!({"native_id":"one","extraction_mode":"message","evidence_eligible":false});
+    let mut literal = capture(blocks);
+    literal["kind"] = json!("assistant");
+    literal["event_id"] = json!("two");
+    let (_, batch) = request(
+        &state,
+        "POST",
+        "/episodes/batch",
+        Some(json!({"episodes":[tool,mixed,literal]})),
+    )
+    .await;
+    let rows = &batch["results"];
+    assert_eq!(rows[0], json!({"skipped":true}));
+    for (i, expected) in [(1, "git status"), (2, blocks)] {
+        let id = rows[i]["id"].as_str().unwrap();
+        let (_, saved) = request(&state, "GET", &format!("/episodes/{id}"), None).await;
+        assert_eq!(saved["text"], expected);
+    }
+}
+
+#[tokio::test]
+async fn upgrading_a_mixed_turn_preserves_identity_and_still_rejects_changed_text() {
+    let (_dir, state) = fixture();
+    let mut event =
+        capture(r#"[{"type":"text","text":"visible"},{"type":"tool_use","name":"shell"}]"#);
+    event["kind"] = json!("assistant");
+    event["metadata"] = json!({"native_id":"one","evidence_eligible":false});
+    let old = state
+        .store
+        .capture(serde_json::from_value(event.clone()).unwrap())
+        .unwrap();
+    event["metadata"] = json!({"native_id":"one"});
+    event["text"] = json!("visible");
+    let (status, replayed) = request(&state, "POST", "/episodes", Some(event.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed, json!({"id":old.id}));
+    event["text"] = json!("changed");
+    assert_eq!(
+        request(&state, "POST", "/episodes", Some(event)).await.0,
+        StatusCode::CONFLICT
+    );
+}

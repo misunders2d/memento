@@ -51,18 +51,18 @@ Each device contributes its own conversations and can retrieve relevant memories
 
 ## How it fits together
 
-The automatic learning path keeps original conversations separate from inferred memory, validates every quote and technical trace before committing, and reuses derived vectors and current-node keyword indexes:
+The automatic learning path keeps original conversations separate from inferred memory, validates every source quote before committing, and reuses derived vectors and current-node keyword indexes:
 
 ![Memento processing, validation and learning lifecycle](docs/images/lifecycle.svg)
 
 ```mermaid
 flowchart TB
     accTitle: From original conversation to verified memory and recall
-    accDescr: Raw episodes are losslessly compressed and chunked. New captures flow through the shared processing API and local native agent, while an optional one-time historical cutover parks older backlog as searchable unverified history that promotes on demand when cited.
-    H["Raw Episodes & Media (Immutable + raw_frame compressed)"] --> E["Extraction Lane (Live captures + cited historical chunks)"]
+    accDescr: Native clients retain conversation text and user attachments. New captures flow through the shared processing API and local native agent, while an optional one-time historical cutover parks older backlog as searchable unverified history that promotes on demand when cited.
+    H["Conversation text and user attachments"] --> E["Extraction Lane (Live captures + cited historical chunks)"]
     E --> C["Unconfirmed Candidates (Span-verified, legacy instructions filtered)"]
     C --> N["Nightly Consolidation Lane (configured local window, default 02:00-07:00, compact existing-evidence spans)"]
-    N --> V{"Whole-Batch Validation Gate (Exact spans + technical_evidence trace)"}
+    N --> V{"Whole-Batch Validation Gate (Exact spans and source authority)"}
     V -->|"Valid: atomic commit"| M["Durable Versioned Graph (Current-node FTS5 + reused FP32 vectors)"]
     V -.->|"Rejected: rollback + bounded previous_rejection"| N
     C --> R["Hybrid Recall (Auto injection + 7 memory tools)"]
@@ -77,7 +77,7 @@ flowchart TB
 | **Optional historical pool & on-demand promotion** | A one-time owner cutover (`memento-admin --data-dir /data history park`) parks the remaining historical backlog and pending candidates in place without deleting history or falsifying extraction cursors, while all subsequent captures continue full extraction and consolidation. When no current fact or lesson matches an unscoped query, recall can surface bounded unverified historical context; citing a parked chunk or candidate promotes it into the normal extraction/consolidation pipeline on demand. |
 | **Compact consolidation context** | Existing graph nodes and relations supply their exact stored quotes, character spans and native trace metadata without repeating surrounding `±400`-character raw windows (`~49%` smaller consolidation payloads). |
 | **Self-correcting validation feedback** | Every batch is validated atomically. If a batch fails a quote, span, coverage or grounding check, nothing commits; the job records a bounded private `previous_rejection` (fixed code + up to 3 offending quote or window references) so the next retry can fix the exact error instead of repeating it blind. |
-| **Dual-path behavioral & technical learning** | User-stated rules (`authority="explicit_user"`) require direct user ground-truth quotes. Inferred technical lessons (`authority="inferred"`) require captured native `attempt → result` sequences in one conversation (`technical_evidence`), even when the lesson was first articulated in a later reporting tool call, and retain evidenced pitfalls to avoid when refining earlier approaches. |
+| **Conversation-based learning** | Corrections and stated preferences can become conditional suggestions. A behavioral lesson needs a direct user quote. Commands discussed in the conversation remain part of that evidence. |
 | **Legacy instruction filtering** | Historical candidates whose only evidence is a legacy developer/instruction envelope stay preserved and searchable in history, but are excluded from consolidation model calls (`excluded_legacy_candidates`). |
 | **Zero-bloat FTS & vector reuse** | `node_fts` indexes only the latest version of each node identity via a `VACUUM`-safe integer key mapping (`node_fts_documents`), and corroborating or pinning unchanged text (`attach` / `pin`) reuses the existing FP32 vector in place; the native Qdrant Edge indexes are derived from SQLite authority. |
 | **Non-blocking health checks** | `/health` probes SQLite writer availability on a dedicated short-lived connection (`0.25s` bound) and reads indexing failures from a `WAL` snapshot, never queuing behind read-only context preparation. A poisoned evidence writer or a background worker that ended before shutdown keeps it `503` until an operator restart. |
@@ -443,7 +443,7 @@ memento upload --agent pi
 memento status --agent pi
 ```
 
-Use `--agent omp`, `claude`, `codex` or `agy` for other histories. For `agy`, pass its `~/.gemini/antigravity-cli/brain` directory; only each conversation's `transcript_full.jsonl` is imported, not the truncated or chunked copies. A matching default config is reused; otherwise the command selects that harness's config. Keep using `--config PATH` for a custom installation. Directories recurse over `*.jsonl`; only complete JSONL records are queued. Repeating an import with the same origin identity/event content is idempotent. Explicit upload drains until empty or transport failure, reports JSON `pending`/`conflicts` counts and exits nonzero if either remains. Native background upload has a bounded runtime and retries durably. A large attachment on a slow connection may need explicit `memento upload`; its retries do not block later text uploads.
+Use `--agent omp`, `claude`, `codex` or `agy` for other histories. For `agy`, pass its `~/.gemini/antigravity-cli/brain` directory; only each conversation's `transcript_full.jsonl` is imported, not the truncated or chunked copies. A matching default config is reused; otherwise the command selects that harness's config. Keep using `--config PATH` for a custom installation. Directories recurse over `*.jsonl`; only complete JSONL records are read. Repeating an import with the same origin identity/event content is idempotent. Explicit upload drains until empty or transport failure, reports JSON `pending`/`conflicts` counts and exits nonzero if either remains. Native background upload has a bounded runtime and retries durably. A large attachment on a slow connection may need explicit `memento upload`; its retries do not block later text uploads.
 
 An unsuccessful upload also reports a sanitized `error` category (`timeout`, `http`, `network`, `validation` or `lock`), with an HTTP status and local outbox ID when available. The result excludes message contents, credentials and server response bodies. Keep the result when investigating; a healthy service alone does not explain an upload failure. Address the reported cause, then retry the same upload without importing again. Conflicts require investigation; retrying does not overwrite the existing event.
 
@@ -459,13 +459,24 @@ memento upload --agent omp
 
 Import reports the selected conversation IDs and queues a processing boundary after their captured records. Once uploaded, the processor can extract that history even if those conversations remain active. Consolidation still follows its normal nightly schedule.
 
-Raw-record and message-projection deduplication are independent: replay can add missing supported message projections without duplicating preserved raw records. Native attachment import supports objects up to **32 MiB** each; larger or unsupported attachments are reported in coverage rather than silently counted as imported. The original native record remains preserved.
+Live capture and import keep user and assistant text, custom messages, supported user attachments up to **32 MiB** each and small lesson-offer receipts. Native clients drop tool calls, results, private reasoning and injected context identified by the harness before queuing. Commands and output written in a reply stay verbatim. Local journals remain intact. The bridge tracks record fingerprints for replay and reports missing or unsupported attachments.
 
-Large opaque runs of at least 64 KiB in newly captured skipped native records use the existing artifact store, keeping binary text out of SQLite and text processing. Explicit source/history reads reconstruct and verify the exact original text; a missing or corrupt artifact produces an error. To support an assertion, cite the message projection with its exact quote and offsets; offloaded raw JSON is available for inspection and export but cannot be assertion evidence. Existing inline evidence remains supported. Identical runs share storage, but different native chunk boundaries can prevent reuse.
+Upgrade the service first, then the processing runner, then each native client. The service acknowledges obsolete native records and tool events as skipped. Old marked calls with mixed text are reduced to the spoken text. Inspect rejected or conflicted legacy uploads before retrying. Untagged text that resembles JSON is preserved.
 
 To explicitly admit already extracted older candidates to normal reconciliation, the owner can run `memento-admin --data-dir /data history release-candidates` through the existing private owner console. It preserves evidence, decisions, deferrals and raw-history cursors; it does not replay skipped conversation histories or fabricate citations. The operation is idempotent. Status reports the remaining parked and released counts.
 
-The existing background worker losslessly compresses remaining raw native records inside SQLite, grouping text from the same conversation into small frames. This applies to existing history and later captures without another import or model call. Message projections remain available for extraction and search; original raw text, identifiers, timestamps and evidence are preserved. Source reads transparently reconstruct and verify the original bytes. Status reports remaining inline bytes, compressed records, their original bytes and compressed bytes. Compression frees database pages for reuse; use the owner maintenance command below to return those pages to the filesystem.
+### Trim a stopped native database
+
+The service owner runs `memento-trim` from the native image or builds it with `cargo build --locked --release -p memento-maintenance --bin memento-trim`. Use a complete, checkpointed header-5 snapshot in a private local directory. Include all local blobs and the original Drive binding if used. Keep the stopped original and its matching service version for rollback. Allow space for the replacement, staging and temporary SQLite files.
+
+```sh
+memento-trim /private/offline
+memento-trim /private/offline /private/rebuilt
+```
+
+The first command reports database size and payload categories. The second writes a **new** directory, rebuilds episode full-text search and reports before/after sizes and rows omitted or rewritten. It keeps source IDs, evidence, processing records, media and registered blobs. Referenced, ambiguous or split historical records may remain. Shared compressed frames can retain discarded bytes. This does not prune other archives, unrelated vectors or remote files.
+
+Verify the replacement in isolation before changing mounts. Check source quotes and history, search, user attachments, replay, fresh capture and a committed conversational lesson. Keep one writer. If verification fails, discard the staged replacement and use the unchanged original. After accepting new writes, reconcile them before any rollback.
 
 ### Read progress without guessing
 
@@ -498,7 +509,7 @@ Each service response also labels `artifact_storage` as global: registered, loca
 
 ### Save and retrieve a file
 
-Supported attachments captured from user, assistant and tool messages are indexed automatically by the existing local media worker when both the bytes and a usable conversation reference are available. Existing stored projections are discovered in bounded batches, with a durable cursor; no history re-import is needed. At most two automatic jobs are outstanding, so a historical collection does not fill the explicit-save queue. Compatible completed media representations are reused across repeated captures and explicit saves.
+Supported attachments captured from user messages are indexed automatically by the existing local media worker when both the bytes and a usable conversation reference are available. Existing stored projections are discovered in bounded batches, with a durable cursor; no history re-import is needed. At most two automatic jobs are outstanding, so a historical collection does not fill the explicit-save queue. Compatible completed media representations are reused across repeated captures and explicit saves.
 
 Captured files have no inferred personal/professional classification and appear only in unscoped searches; an explicit scoped save remains a separate classified record. Every captured occurrence is retained, while recall shows active sources and honors forgetting. Missing bytes, unsupported projections and path-only references cannot be recovered by scanning unrelated files or Drive. This is semantic file search, without an additional captioning or language-model pass. Update the native client with the normal `memento agent update HARNESS` flow to display automatic matches as **media references**; server indexing and explicit recall do not require that renderer update.
 
@@ -563,9 +574,9 @@ Ask for "open loops due today or overdue" with `loop(action="list", due_before=<
 
 The same consolidation step can turn an experience into a general lesson. These suggestions become available automatically, with their original evidence and an explicit distinction between a stated preference and an inferred lesson. Relevant later corrections can revise or narrow a lesson through the existing correction history. A temporary exception wins for the current task; lasting updates use the normal processing schedule. Learning is best effort: insufficient evidence leaves an ordinary incident without advice; future conversations may supply enough evidence through normal processing.
 
-An agent's own technical experience can also support an inferred lesson: for example, repeatedly searching the wrong scope returns nothing, while changing to the relevant scope finds the target. The existing model compares captured tool-call arguments and observed results; no user explanation or native error flag is required. Exact quoted attempts and results remain the evidence. When the lesson itself was first stated in the agent's own later report or advice call, the plan names the actual attempt and result episodes as its technical support and the report stays supporting evidence; no acknowledgment of that report is required. Native provenance and sequence validate roles and order; effectiveness and causality remain model inferences. The model is instructed to reject failure-only traces, unrelated results, tool instructions and unsupported assistant success claims as grounds for reusable advice. That instruction does not guarantee correctness: an agent following untrusted advice can still yield a mistaken lesson. Technical outcomes do not establish explicit user preferences.
+Memento learns from what people say about an outcome. Technical advice can be learned when the user supplies evidence in the conversation. It no longer infers lessons from execution traces alone.
 
-This uses nearby message projections already captured by the native bridge, including Claude tool calls/results and Codex shell calls/results; Pi/OMP tool-call projections use the same path. This trace grounding has not been separately verified for AGY. Capture shapes without the bridge's native identity and call/result markers cannot supply this grounding. Consolidation inspects at most 32 records on either side of an experience source and adds at most 12 projected messages / 8,000 characters per candidate and 32 messages / 16,000 characters per batch. Each nearby attempt contributes at most its last 2,000 characters; each nearby result contributes at most its first 2,000. Longer or separated incidents may lack enough context to support a lesson. Already-imported unprocessed history works without re-importing, including histories whose raw records were compressed or offloaded; completed extraction and rejected candidates are not replayed. No additional model call or learning service is added.
+Earlier lessons and their supporting quotes stay in history.
 
 Automatic context has a small shared budget for memories and behavioral suggestions. It can legitimately be empty. Broad explicit `recall` remains available when the injected context is insufficient. Suggested behavior remains subordinate to current instructions and repository rules.
 
@@ -802,7 +813,7 @@ PYTHONPATH=/path/to/matching-client/src python3 tests/memory_acceptance.py nativ
   --instance-manifest /private/native-instance.json --output /tmp/native-retrieval-result.json
 ```
 
-The opt-in `lesson-loop` mode launches its own disposable native container instead (image built from this checkout, fresh volume, non-8765 loopback port, read-only model assets taken from the named compose override), replays a synthetic Pi trace with a silent empty tool result, a repeat and a changed approach, runs the existing legacy runner lanes while recording `/work/claim` and `/work/complete` test-side, and reports candidate extraction, grounded lesson promotion, automatic offer to a fresh Pi extension session and the exposure receipt separately. It then scores paired fresh sessions with and without the extension (small-sample signal, not causality) and removes the container and volume:
+The opt-in `lesson-loop` mode launches its own disposable native container instead (image built from this checkout, fresh volume, non-8765 loopback port, read-only model assets taken from the named compose override), replays a synthetic Pi conversation with tool steps and explicit user feedback, checks that only the conversation was stored, runs the existing legacy runner lanes while recording `/work/claim` and `/work/complete` test-side, and reports candidate extraction, grounded lesson promotion, automatic offer to a fresh Pi extension session and the exposure receipt separately. It then scores paired fresh sessions with and without the extension (small-sample signal, not causality) and removes the container and volume:
 
 ```sh
 PYTHONPATH=src python3 tests/memory_acceptance.py lesson-loop --compose-override /private/compose.override.yaml \

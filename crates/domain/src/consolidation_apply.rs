@@ -1,6 +1,6 @@
 use super::context_builder::{LESSON_SUBJECTS, lesson_texts, named_entities};
 use super::{
-    Consolidator, VERSION, continuation, ineligible, native_trace, strings, unique, word_terms,
+    Consolidator, VERSION, continuation, ineligible, strings, unique, word_terms,
 };
 use crate::util::*;
 use crate::{
@@ -117,89 +117,6 @@ fn visible_link_endpoint(db: &Connection, target: &str) -> Result<bool> {
     )?
     .is_some())
 }
-fn technical_grounding(
-    action: &Value,
-    candidate: &Value,
-    episodes: &Map<String, Value>,
-    traces: &[Value],
-) -> Result<bool> {
-    if action["behavior"]["authority"] != "inferred" {
-        return Ok(false);
-    }
-    let evidence = action["evidence"].as_array().unwrap();
-    for source in evidence {
-        let episode = &episodes[get_str(source, "episode_id")?];
-        let (start, end) = span(episodes, source)?;
-        if native_trace(episode).is_none()
-            && !behavior_ground_truth(episode, Some(start), Some(end))
-        {
-            return Ok(false);
-        }
-    }
-    let cited = evidence
-        .iter()
-        .map(|source| source["episode_id"].as_str().unwrap().to_owned())
-        .collect::<BTreeSet<_>>();
-    let selected = if action["technical_evidence"].is_null() {
-        cited.clone()
-    } else {
-        strings(&action["technical_evidence"])?
-            .into_iter()
-            .collect()
-    };
-    let original = candidate["evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|source| source["episode_id"].as_str().unwrap().to_owned())
-        .filter(|id| cited.contains(id))
-        .collect::<BTreeSet<_>>();
-    for anchor in original {
-        let episode = &episodes[&anchor];
-        if native_trace(episode).is_none() {
-            continue;
-        }
-        if cited.iter().any(|id| {
-            episodes[id]["source"] != episode["source"]
-                || episodes[id]["conversation_id"] != episode["conversation_id"]
-        }) {
-            continue;
-        }
-        let mut trace = Map::new();
-        for item in traces {
-            if item["episode_id"]
-                .as_str()
-                .is_some_and(|id| selected.contains(id))
-                && item["native_trace"].as_str().is_some()
-                && item["source"] == episode["source"]
-                && item["conversation_id"] == episode["conversation_id"]
-            {
-                trace.insert(get_str(item, "episode_id")?.into(), item.clone());
-            }
-        }
-        if !action["technical_evidence"].is_null()
-            && trace.keys().cloned().collect::<BTreeSet<_>>() != selected
-        {
-            continue;
-        }
-        let attempts = trace
-            .values()
-            .filter(|item| item["native_trace"] == "attempt")
-            .filter_map(|item| item["sequence"].as_i64())
-            .max();
-        let results = trace
-            .values()
-            .filter(|item| item["native_trace"] == "result")
-            .filter_map(|item| item["sequence"].as_i64())
-            .max();
-        if let (Some(attempt), Some(result)) = (attempts, results) {
-            if attempt < result {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
 struct Prepared {
     selected: Map<String, Value>,
     nodes: Map<String, Value>,
@@ -224,7 +141,6 @@ const SET_ASIDE_SECONDS: f64 = 7.0 * 86400.0;
 struct Supplied<'a> {
     windows: &'a Vec<Value>,
     spans: HashMap<String, Vec<(usize, usize)>>,
-    traces: Vec<Value>,
     ids: BTreeSet<String>,
 }
 impl Supplied<'_> {
@@ -396,7 +312,6 @@ fn supplied_evidence<'a>(
     edges: &Map<String, Value>,
 ) -> Result<Supplied<'a>> {
     let mut spans: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    let mut traces = windows.clone();
     for item in nodes.values().chain(edges.values()) {
         for reference in item["evidence"].as_array().unwrap() {
             spans
@@ -406,9 +321,6 @@ fn supplied_evidence<'a>(
                     reference["start"].as_u64().unwrap() as usize,
                     reference["end"].as_u64().unwrap() as usize,
                 ));
-            if reference["native_trace"].as_str().is_some() {
-                traces.push(reference.clone());
-            }
         }
     }
     let mut supplied = windows
@@ -419,7 +331,6 @@ fn supplied_evidence<'a>(
     Ok(Supplied {
         windows,
         spans,
-        traces,
         ids: supplied,
     })
 }
@@ -475,7 +386,7 @@ fn validate_action(
         }
     }
     resolve_action_due(action, context, episodes, &original)?;
-    validate_behavior(action, candidate, episodes, &supplied.traces).map_err(
+    validate_behavior(action, candidate, episodes).map_err(
         |error| match error {
             Error::Validation(code) => reject_item(code, action, None),
             other => other.into(),
@@ -716,7 +627,7 @@ fn validate_repair(
     } else if !repair["responsibility"].is_null() {
         return Err(reject("consolidation_schema_invalid", vec![]));
     }
-    validate_behavior(repair, &nodes[&target], episodes, &supplied.traces)?;
+    validate_behavior(repair, &nodes[&target], episodes)?;
     Ok(())
 }
 // Endpoint, relation and version checks of a link repair; adds its destination to `affected`.
@@ -840,21 +751,12 @@ fn validate_behavior(
     action: &Value,
     candidate: &Value,
     episodes: &Map<String, Value>,
-    traces: &[Value],
 ) -> Result<()> {
     let evidence = action["evidence"].as_array().unwrap();
     if !action["technical_evidence"].is_null() {
-        let selected = strings(&action["technical_evidence"])?;
-        if action["behavior"]["authority"] != "inferred"
-            || selected.iter().collect::<BTreeSet<_>>().len() != selected.len()
-            || selected
-                .iter()
-                .any(|id| !evidence.iter().any(|source| source["episode_id"] == *id))
-        {
-            return Err(Error::Validation(
-                "consolidation_technical_evidence_invalid",
-            ));
-        }
+        return Err(Error::Validation(
+            "consolidation_technical_evidence_invalid",
+        ));
     }
     if !action["behavior"].is_null() {
         if !matches!(action["operation"].as_str(), Some("remember" | "supersede"))
@@ -895,7 +797,7 @@ fn validate_behavior(
                 }
             }
         }
-        if !grounded && !technical_grounding(action, candidate, episodes, traces)? {
+        if !grounded {
             return Err(Error::Validation(
                 "consolidation_behavior_requires_user_ground_truth",
             ));

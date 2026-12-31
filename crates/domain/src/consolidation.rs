@@ -11,9 +11,12 @@ mod apply;
 pub(crate) use apply::step;
 #[path = "consolidation_context.rs"]
 mod context_builder;
-pub const VERSION: &str = "consolidate-v16";
+pub const VERSION: &str = "consolidate-v17";
 pub const ELIGIBLE: &str = "EXISTS (SELECT 1 FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE \
-    g.target=c.id AND g.version=1 AND NOT (CASE WHEN e.kind='developer' THEN \
+    g.target=c.id AND g.version=1 AND \
+    (e.source NOT GLOB 'native:*' OR (e.kind IN ('user','assistant','custom') AND \
+    coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0 AND \
+    coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message')) AND NOT (CASE WHEN e.kind='developer' THEN \
     legacy_native_context(e.source,e.kind,NULL,NULL) WHEN e.kind='user' AND e.source GLOB \
     'native:*:codex' THEN legacy_native_context(e.source,e.kind,e.text,e.metadata) ELSE 0 END))";
 pub const UNPARKED: &str = "NOT EXISTS (SELECT 1 FROM historical_parked_candidates h WHERE h.candidate_id=c.id AND \
@@ -360,38 +363,6 @@ pub(super) fn unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
         .into_iter()
         .filter(|value| seen.insert(value.clone()))
         .collect()
-}
-pub fn native_trace(episode: &Value) -> Option<&'static str> {
-    let source = episode["source"].as_str()?;
-    let parts = source.split(':').collect::<Vec<_>>();
-    if parts.len() != 3
-        || parts[0] != "native"
-        || parts[1].is_empty()
-        || !["pi", "omp", "claude", "codex", "agy"].contains(&parts[2])
-    {
-        return None;
-    }
-    let metadata = &episode["metadata"];
-    if metadata["native_id"].as_str().is_none_or(str::is_empty)
-        || metadata.get("native_context_kinds").is_some()
-        || metadata.get("content_item_kinds").is_some()
-    {
-        return None;
-    }
-    if episode["kind"] == "tool"
-        && metadata["extraction_mode"] == "tool_output"
-        && metadata["evidence_eligible"] != false
-    {
-        return Some("result");
-    }
-    if episode["kind"] == "assistant" && metadata["extraction_mode"] == "message" {
-        return Some(if metadata["evidence_eligible"] == false {
-            "attempt"
-        } else {
-            "assistant"
-        });
-    }
-    None
 }
 pub(super) fn word_terms(text: &str, minimum: usize, limit: usize) -> Vec<String> {
     let folded = crate::unicode::casefold(text);

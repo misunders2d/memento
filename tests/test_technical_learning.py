@@ -1,4 +1,4 @@
-"""Native trace grounding contracts; semantic pattern recognition needs model acceptance."""
+"""Historical trace grounding in the legacy Python comparison service."""
 
 import json
 from datetime import datetime, timezone
@@ -57,7 +57,28 @@ def captured_trace(tmp_path, store, harness='claude', *, transform=None, records
     spool = bridge.Spool(tmp_path / 'runner.json', dict(client_uid='technical-fixture'))
     try:
         for index, record in enumerate(records if records is not None else native_records(harness)):
-            spool.record(harness, 'lookup', record, identity=f'record-{index}')
+            # Recreate pre-dialogue rows independently of today's capture policy.
+            key = f'record-{index}'
+            spool.episode(harness, 'lookup', 'raw:' + key, 'native_record', bridge.encode(record).decode(),
+                          metadata={'native_id': key, 'extraction_mode': 'skip'})
+            msg = record.get('message', record.get('payload', {}))
+            role, content = msg.get('role'), msg.get('content')
+            if msg.get('type') == 'function_call':
+                role, content = 'assistant', msg
+            elif msg.get('type') == 'function_call_output':
+                role, content = 'tool', msg['output']
+            elif role == 'toolResult':
+                role, content = 'tool', content[0]['text']
+            elif role == 'user' and isinstance(content, list) and content[0]['type'] == 'tool_result':
+                role, content = 'tool', content[0]['content']
+            if not role:
+                continue
+            meta = dict(native_id=key, extraction_mode='tool_output' if role == 'tool' else 'message')
+            if role == 'assistant' and (isinstance(content, dict) or isinstance(content, list)
+                                        and any(b['type'] in ('tool_use', 'toolCall') for b in content)):
+                meta['evidence_eligible'] = False
+            text = content if isinstance(content, str) else bridge.encode(content).decode()
+            spool.episode(harness, 'lookup', 'message:' + key, role, text, metadata=meta)
         bodies = [json.loads(row[0]) for row in spool.db.execute(
             "SELECT body FROM outbox WHERE endpoint='/episodes' ORDER BY id")]
         episodes = []

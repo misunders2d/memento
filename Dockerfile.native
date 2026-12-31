@@ -51,8 +51,8 @@ RUN --mount=type=cache,id=memento-native-cargo-amd64,target=/usr/local/cargo/reg
     && cp target/release/memento /out/bin/memento \
     && cargo build --locked --release -p memento-owner --features legacy-import \
     && cp target/release/memento-admin target/release/memento-restore target/release/memento-drive /out/bin/ \
-    && cargo build --locked --release -p memento-maintenance --features legacy-import --bin memento-import \
-    && cp target/release/memento-import /out/bin/
+    && cargo build --locked --release -p memento-maintenance --features legacy-import --bin memento-import --bin memento-trim \
+    && cp target/release/memento-import target/release/memento-trim /out/bin/
 COPY packaging/native_sanity.c /opt/memento-build/
 RUN cc -O2 -I/opt/memento-native-sdk/include /opt/memento-build/native_sanity.c -ldl -o /out/memento-native-sanity
 

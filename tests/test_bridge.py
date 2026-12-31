@@ -151,7 +151,7 @@ def test_exact_unicode_chunks_survive_restart(tmp_path):
     spool.close()
 
 
-def test_only_complete_lines_and_unknown_records_retained(tmp_path):
+def test_only_complete_lines_and_unknown_records_advance_only_locally(tmp_path):
     spool = spool_at(tmp_path)
     journal = tmp_path / 'journal.jsonl'
     unknown = {'type': 'new_native_record', 'opaque': {'payload': 'whole value'}}
@@ -160,7 +160,7 @@ def test_only_complete_lines_and_unknown_records_retained(tmp_path):
     second = bridge.encode(message)
     journal.write_bytes(first + second[:30])
     spool.journal(journal, 'claude', 's')
-    assert [part['text'] for part in pending(spool)] == [first.decode()]
+    assert not pending(spool) and spool.status()['captured_records'] == 1
     assert not pending(spool, '/usage')
     with journal.open('ab') as stream:
         stream.write(second[30:] + b'\n')
@@ -194,7 +194,7 @@ def test_native_roles_and_channel_text_preserved(tmp_path):
     spool.close()
 
 
-def test_live_full_content_is_raw_until_committed(tmp_path):
+def test_live_full_content_stays_local_until_committed(tmp_path):
     spool = spool_at(tmp_path)
     live = {'entry_id': 'live:1', 'committed': False, 'message': {'role': 'assistant', 'content': 'full [memory:m]'}}
     bridge.native(spool, {'harness': 'omp', 'session_id': 's', 'action': 'capture', 'live': [live]})
@@ -208,18 +208,14 @@ def test_live_full_content_is_raw_until_committed(tmp_path):
     spool.close()
 
 
-def test_tool_output_stays_full_and_calls_are_not_summarized(tmp_path):
+def test_tool_output_and_calls_stay_out_of_capture(tmp_path):
     spool = spool_at(tmp_path)
     block = {'type': 'tool_use', 'id': 't', 'name': 'shell', 'input': {'command': 'bad\\ncommand'}}
     spool.record('claude', 's', {'type': 'assistant', 'uuid': 'call', 'message': {'role': 'assistant', 'content': [block]}})
     full_output = 'entire tool output\\n' * 1000
     spool.record('claude', 's', {'type': 'user', 'uuid': 'result', 'message': {'role': 'user', 'content': [
         {'type': 'tool_result', 'tool_use_id': 't', 'is_error': True, 'content': full_output}]}})
-    call = next(part for part in pending(spool) if part['kind'] == 'assistant')
-    assert call['text'] == bridge.encode([block]).decode('utf-8')
-    output = next(part for part in pending(spool) if part['kind'] == 'tool')
-    assert output['text'] == full_output
-    assert output['metadata']['extraction_mode'] == 'tool_output'
+    assert not pending(spool) and spool.status()['captured_records'] == 2
     spool.close()
 
 
@@ -650,15 +646,14 @@ def test_client_identity_separates_devices_with_same_os_uid(tmp_path):
         {'uid': 1000, 'client_uid': 'device-two'}, 'pi')
 
 
-def test_claude_provider_request_blobs_are_raw_only(tmp_path):
+def test_claude_provider_request_blobs_stay_local(tmp_path):
     spool = spool_at(tmp_path)
     snapshot = {'type': 'api-request-blob', 'sessionId': 's', 'hash': 'snapshot',
                 'message': {'role': 'assistant', 'content': [
                     {'type': 'text', 'text': 'replayed context [memory:replayed]'}]}}
     spool.record('claude', 's', snapshot)
     assert not pending(spool, '/usage')
-    assert all(part['metadata']['extraction_mode'] == 'skip' for part in pending(spool))
-    assert pending(spool)[0]['text'] == bridge.encode(snapshot).decode('utf-8')
+    assert not pending(spool)
     spool.record('claude', 's', {'type': 'assistant', 'uuid': 'committed',
                                'message': snapshot['message']})
     assert len(pending(spool, '/usage')) == 1
@@ -681,7 +676,7 @@ def test_claude_fork_chain_skips_only_known_parents_even_on_replay(tmp_path):
     path.write_bytes(bridge.encode(claude_line('a', 'a1', picture)) + b'\n')
     spool.journal(path, 'claude', 'a')
     path.unlink()
-    assert len(pending(spool)) == 2
+    assert len(pending(spool)) == 1
     assert spool.db.execute("SELECT count(*) FROM outbox WHERE endpoint='/blobs'").fetchone()[0] == 1
     # The file was sent, but the parent's message is still pending.
     spool.db.execute("DELETE FROM outbox WHERE endpoint='/blobs'")
@@ -704,8 +699,7 @@ def test_claude_fork_chain_skips_only_known_parents_even_on_replay(tmp_path):
     spool.journal(third, 'claude', 'c')
     bridge.import_history(spool, 'claude', [child, third])
     assert [(r['conversation_id'], r['kind']) for r in pending(spool)] == [
-        ('a', 'native_record'), ('a', 'user'), ('b', 'native_record'), ('b', 'user'),
-        ('b', 'native_record'), ('b', 'user')]
+        ('a', 'user'), ('b', 'user')]
     assert not spool.db.execute("SELECT 1 FROM outbox WHERE endpoint='/blobs'").fetchone()
     for table in ('records', 'projections'):
         assert spool.db.execute(f"SELECT count(*) FROM {table} WHERE identity IN ('b1','c1')").fetchone()[0] == 2
@@ -839,7 +833,7 @@ def test_claude_fork_quote_failure_keeps_one_retry_and_no_hook_rewrite(tmp_path,
     assert bridge.hook(spool, 'claude', hook) == {}
     assert len(calls) == 2 and calls[0] == calls[1]
     assert calls[0]['conversation_id'] == 'child' and calls[0]['kind'] == 'user'
-    assert any(r['kind'] == 'native_hook' for r in pending(spool))
+    assert not any(r['kind'] == 'native_hook' for r in pending(spool))
     spool.close()
 
 
@@ -863,7 +857,7 @@ def test_quote_only_native_save_flushes_only_current_conversation(tmp_path, monk
     assert calls[-1][1]['source'] == 'native:test-device:pi'
     assert calls[-1][1]['evidence'] == [{'quote': 'exact current quote'}]
     assert [(body['conversation_id'], body['kind']) for body in pending(spool)] == [
-        ('other', 'user'), ('current', 'native_record')]
+        ('other', 'user')]
     spool.close()
 
 
@@ -881,7 +875,7 @@ def test_quote_only_native_save_fails_closed_when_capture_cannot_upload(tmp_path
         bridge.native(spool, {'harness': 'pi', 'session_id': 's', 'action': 'tool',
             'tool': 'remember', 'arguments': {'command': {'evidence': [{'quote': 'quote'}]}}})
     assert calls == ['/episodes']
-    assert len(pending(spool)) == 2
+    assert len(pending(spool)) == 1
     spool.close()
 
 
@@ -932,7 +926,7 @@ def test_quote_flush_ignores_large_backlog_and_uses_latest_eligible_projection(t
     spool.close()
 
 
-def test_quote_flush_finds_all_message_chunks_and_codex_mcp_result_keys(tmp_path, monkeypatch):
+def test_quote_flush_finds_all_message_chunks_but_skips_codex_mcp_result(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     monkeypatch.setattr(bridge, 'MAX_BODY', 1024)
     spool.record('codex', 'current', {'type': 'response_item', 'payload': {
@@ -945,16 +939,15 @@ def test_quote_flush_finds_all_message_chunks_and_codex_mcp_result_keys(tmp_path
         'type': 'item_completed', 'item': {'type': 'McpToolCall', 'id': 'mcp-item',
             'server': 'example', 'tool': 'lookup', 'arguments': {},
             'result': {'content': [{'type': 'text', 'text': 'Actual MCP result evidence.'}]}}}}, identity='mcp')
-    result_body = next(body for body in pending(spool) if body['kind'] == 'tool')
+    assert pending(spool) == chunks
     # Exact full chunks distinguish the later fragment from the first fragment.
-    quotes = [chunks[0]['text'], chunks[-1]['text'], result_body['text']]
+    quotes = [chunks[0]['text'], chunks[-1]['text'], 'Actual MCP result evidence.']
     uploaded = []
     monkeypatch.setattr(bridge, 'http', lambda _config, _endpoint, body, **_kwargs:
                         uploaded.append(body) or {'id': body['event_id']})
     result = bridge.flush_conversation(spool, 'codex', 'current', quotes)
-    assert result['status'] == 'uploaded' and not result['unmatched_quotes']
-    assert len(result['evidence']) == 3
-    assert result['evidence'][-1]['event_id'] == result_body['event_id']
+    assert result['status'] == 'partial' and result['unmatched_quotes'] == [2]
+    assert len(result['evidence']) == 2
     assert any(body['event_id'] == chunks[-1]['event_id'] for body in uploaded)
     assert all(body['kind'] in ('assistant', 'tool') and body['metadata'].get('evidence_eligible', True)
                for body in uploaded)
@@ -973,7 +966,7 @@ def test_quote_flush_does_not_claim_unmatched_or_embedded_tool_output_is_uploade
     for harness, quote in (('claude', 'Embedded tool evidence.'), ('codex', 'Injected context.')):
         assert bridge.flush_conversation(spool, harness, 'current', [quote]) == {
             'status': 'not_found', 'evidence': [], 'unmatched_quotes': [0]}
-    assert len(pending(spool)) == 4
+    assert not pending(spool)
     spool.close()
 
 
@@ -1119,12 +1112,7 @@ def test_codex_hook_context_and_tool_call_json_are_not_quote_evidence(tmp_path, 
         'internal_chat_message_metadata_passthrough': {'content_item_kinds': [marker]}}}, identity='context')
     spool.record('pi', 's', {'type': 'message', 'id': 'call', 'message': {
         'role': 'assistant', 'content': [{'type': 'toolCall', 'id': 'tool', 'name': 'memento_remember', 'arguments': {'quote': 'echo'}}]}})
-    projected = [body for body in pending(spool) if body['kind'] != 'native_record']
-    assert all(body['metadata']['evidence_eligible'] is False for body in projected)
-    context = next(body for body in projected if body['kind'] == 'user')
-    assert context['metadata']['extraction_mode'] == 'skip'
-    assert context['metadata']['native_context_kinds'] == [marker]
-    assert next(body for body in projected if body['kind'] == 'assistant')['metadata']['extraction_mode'] == 'message'
+    assert not pending(spool)
     spool.close()
 
 
@@ -1192,7 +1180,7 @@ def test_codex_explicit_thread_wins_over_shared_session_before_transcript_exists
             'transcript_path': str(tmp_path / 'child.jsonl')}
     result = bridge.hook(spool, 'codex', data)
     assert '"conversation_id":"child"' in result['hookSpecificOutput']['additionalContext']
-    assert pending(spool)[0]['conversation_id'] == 'child'
+    assert not pending(spool)
     assert spool.db.execute('SELECT conversation FROM journals').fetchone() == ('child',)
     assert bridge.hook_conversation('claude', data) == 'parent'
     spool.close()
@@ -1426,9 +1414,8 @@ def test_claude_workflow_journal_is_distinct_from_its_agents(tmp_path):
     captured = pending(spool)
     agent_conversation = next(part['conversation_id'] for part in captured
                               if part['kind'] == 'assistant')
-    workflow_conversations = {part['conversation_id'] for part in captured
-                              if part['kind'] == 'native_record'
-                              and json.loads(part['text']).get('type') == 'started'}
+    workflow_conversations = {row[0] for row in spool.db.execute(
+        "SELECT conversation FROM journals WHERE path=?", (str(journal.resolve()),))}
     assert agent_conversation == 'first-agent'
     assert agent_conversation not in workflow_conversations
     assert len(workflow_conversations) == 1
@@ -1464,7 +1451,7 @@ def test_history_replay_backfills_missing_projection_without_repeating_raw(tmp_p
 
 
 @pytest.mark.parametrize('canonical_first', [True, False])
-def test_codex_canonical_user_notifications_remain_raw_without_suppressing_repeated_provider_turns(tmp_path, canonical_first):
+def test_codex_canonical_user_notifications_stay_local_without_suppressing_repeated_provider_turns(tmp_path, canonical_first):
     spool = spool_at(tmp_path)
     for number in range(2):
         identifier = 'user-' + str(number)
@@ -1480,11 +1467,11 @@ def test_codex_canonical_user_notifications_remain_raw_without_suppressing_repea
             spool.record('codex', 's', record, identity=str(record['ordinal']))
     users = [part for part in pending(spool) if part['kind'] == 'user']
     assert [part['text'] for part in users] == ['Repeat this exact request.'] * 2
-    assert len([part for part in pending(spool) if part['kind'] == 'native_record']) == 4
+    assert all(part['kind'] == 'user' for part in pending(spool))
     spool.close()
 
 
-def test_codex_canonical_assistant_and_mcp_result_are_projected_once(tmp_path):
+def test_codex_canonical_assistant_projects_once_without_mcp_results(tmp_path):
     spool = spool_at(tmp_path)
     items = [
         {'type': 'AgentMessage', 'id': 'answer', 'content': [{'type': 'Text', 'text': 'answer [memory:m]'}],
@@ -1499,9 +1486,7 @@ def test_codex_canonical_assistant_and_mcp_result_are_projected_once(tmp_path):
         'id': 'answer', 'type': 'message', 'role': 'assistant',
         'content': [{'type': 'output_text', 'text': 'answer [memory:m]'}]}}, identity='provider-answer')
     assert any(part['kind'] == 'assistant' and part['text'] == 'answer [memory:m]' for part in pending(spool))
-    result = next(part for part in pending(spool) if part['kind'] == 'tool')
-    assert result['text'] == 'complete tool output'
-    assert result['metadata']['extraction_mode'] == 'tool_output'
+    assert len(pending(spool)) == 1
     assert len(pending(spool, '/usage')) == 1
     assert len([part for part in pending(spool) if part['kind'] == 'assistant' and part['text'] == 'answer [memory:m]']) == 1
     spool.close()
@@ -1539,7 +1524,7 @@ def test_codex_assistant_realtime_transcript_is_exact_and_replays_once(tmp_path)
                 'native:test-device:codex', 'conversation', 'assistant', timestamp, text)
     assert messages[0]['metadata']['native_id'] == '1'
     assert messages[0]['metadata']['extraction_mode'] == 'message'
-    assert [part['text'] for part in captured if part['kind'] == 'native_record'] == lines
+    assert captured == messages
     spool.reconcile(str(journal.resolve()), force=True)
     assert pending(spool) == captured
     spool.close()
@@ -1558,9 +1543,9 @@ def test_inline_artifact_projection_keeps_bytes_out_of_text_and_queues_exact_ori
     record = {'type': 'message', 'id': 'image', 'message': {'role': 'user',
               'content': [{'type': 'text', 'text': 'Remember this image.'}, block]}}
     spool.record('pi', 's', record)
-    raw = next(part for part in pending(spool) if part['kind'] == 'native_record')
+    assert len(pending(spool)) == 1
     user = next(part for part in pending(spool) if part['kind'] == 'user')
-    assert json.loads(raw['text']) == record
+    assert user['text'] == 'Remember this image.'
     assert encoded not in user['text'] and 'Remember this image.' in user['text']
     artifact = user['metadata']['artifacts'][0]
     assert artifact['sha256'] == bridge.digest(data) and artifact['size'] == len(data)
@@ -1663,7 +1648,7 @@ def test_codex_ordinary_hook_defers_unread_transcript_until_detached_upload(tmp_
     assert kicked == [(config_path, [str(path)])]
     spool = bridge.Spool(config_path, config)
     assert spool.db.execute('SELECT conversation,offset FROM journals').fetchone() == ('current', 0)
-    assert [body['kind'] for body in pending(spool)] == ['native_hook']
+    assert not pending(spool)
     spool.close()
 
     reads_allowed = True
@@ -1673,14 +1658,14 @@ def test_codex_ordinary_hook_defers_unread_transcript_until_detached_upload(tmp_
     monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
     assert bridge.upload(config_path, config, background=True, paths=[str(path)]) == {'pending': 0, 'conflicts': 0}
     assert [body['text'] for endpoint, body in uploaded
-            if endpoint == '/episodes' and body['kind'] == 'native_record'] == [raw.decode()]
+            if endpoint == '/episodes' and body['kind'] == 'native_record'] == []
     assert [body['text'] for endpoint, body in uploaded
             if endpoint == '/episodes' and body['kind'] == 'user'] == [json.loads(raw)['payload']['content']]
     with original_open(path, 'ab') as stream:
         stream.write(tail[20:])
     bridge.upload(config_path, config, background=True, paths=[str(path)])
     assert [body['text'] for endpoint, body in uploaded
-            if endpoint == '/episodes' and body['kind'] == 'native_record'] == [raw.decode(), tail.decode()]
+            if endpoint == '/episodes' and body['kind'] == 'native_record'] == []
     spool = bridge.Spool(config_path, config)
     assert spool.db.execute('SELECT offset FROM journals').fetchone()[0] == path.stat().st_size
     assert spool.db.execute('SELECT COUNT(*) FROM records').fetchone()[0] == 2
@@ -1717,7 +1702,7 @@ def test_codex_busy_hook_returns_promptly_and_retries_registered_transcript(tmp_
                         uploaded.append((endpoint, body)) or {})
     monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
     bridge.upload(config_path, config, background=True, paths=kicked[0][1])
-    assert [body['text'] for endpoint, body in uploaded if body.get('kind') == 'native_record'] == [raw.decode()]
+    assert [body['text'] for endpoint, body in uploaded if body.get('kind') == 'user'] == [json.loads(raw)['payload']['content']]
 
 
 @pytest.mark.parametrize('event', ['PreCompact', 'PostCompact', 'SessionStart', 'PreToolUse'])
@@ -1850,7 +1835,7 @@ def test_shipped_flush_repeatable_quotes_reports_only_actual_acknowledgements(tm
     assert bridge.main(args) == 0
     assert json.loads(capsys.readouterr().out) == {'status': 'not_found', 'evidence': [], 'unmatched_quotes': [0, 1, 2]}
     spool = spool_at(tmp_path)
-    assert [body['kind'] for body in pending(spool)] == ['native_record', 'native_record']
+    assert not pending(spool)
     spool.close()
 
 
@@ -1989,11 +1974,15 @@ def test_terminal_refusal_at_queue_head_parks_visibly_and_later_records_upload(t
     assert json.loads(capsys.readouterr().out) == {'pending': 0, 'conflicts': 0}
 
 
+def _codex_user(identifier):
+    return dict(id=identifier, type='response_item', payload=dict(type='message', role='user', content=identifier))
+
+
 def test_codex_record_reaches_service_after_rejected_head_in_background(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     spool.episode('pi', 's', 'head', 'user', 'synthetic refused head')
     journal = tmp_path / 'codex.jsonl'
-    line = json.dumps({'id': 'c1', 'type': 'synthetic_codex_item'}) + '\n'
+    line = json.dumps(_codex_user('c1')) + '\n'
     journal.write_text(line, encoding='utf-8')
     spool.journal(journal, 'codex', 'conversation', defer=True)
     spool.commit()
@@ -2011,13 +2000,13 @@ def test_codex_record_reaches_service_after_rejected_head_in_background(tmp_path
     config = json.loads((tmp_path / 'runner.json').read_bytes())
     result = bridge.upload(tmp_path / 'runner.json', config, background=True, paths=[str(journal.resolve())])
     assert result == {'pending': 0, 'conflicts': 0, 'rejected': 1, 'error': result['error']}
-    assert [body['text'] for body in uploaded if body.get('kind') == 'native_record'] == [line]
+    assert [body['text'] for body in uploaded if body.get('kind') == 'user'] == ['c1']
 
 
 def test_background_reconcile_runs_in_bounded_slices_between_uploads(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     journal = tmp_path / 'codex.jsonl'
-    lines = [json.dumps({'id': 'r' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    lines = [json.dumps(_codex_user('r' + str(index))) + '\n' for index in range(4)]
     journal.write_text(''.join(lines), encoding='utf-8')
     spool.journal(journal, 'codex', 'conversation', defer=True)
     spool.commit()
@@ -2027,7 +2016,7 @@ def test_background_reconcile_runs_in_bounded_slices_between_uploads(tmp_path, m
     seen = []
 
     def transport(_config, _endpoint, body, **_kwargs):
-        if body.get('kind') == 'native_record':
+        if body.get('kind') == 'user':
             with contextlib.closing(sqlite3.connect(database)) as probe:
                 seen.append((body['text'], probe.execute('SELECT count(*) FROM records').fetchone()[0]))
         return {}
@@ -2038,7 +2027,7 @@ def test_background_reconcile_runs_in_bounded_slices_between_uploads(tmp_path, m
     assert bridge.upload(tmp_path / 'runner.json', config, background=True,
                          paths=[str(journal.resolve())]) == {'pending': 0, 'conflicts': 0}
     # Each record uploads before the next slice is read; the cursor resumes, never rereads.
-    assert seen == [(line, index) for index, line in enumerate(lines, 1)]
+    assert seen == [(f'r{i}', i+1) for i in range(4)]
     spool = spool_at(tmp_path)
     assert spool.db.execute('SELECT offset FROM journals').fetchone()[0] == journal.stat().st_size
     spool.close()
@@ -2047,7 +2036,7 @@ def test_background_reconcile_runs_in_bounded_slices_between_uploads(tmp_path, m
 def test_background_outage_still_captures_every_slice_locally(tmp_path, monkeypatch):
     spool = spool_at(tmp_path)
     journal = tmp_path / 'codex.jsonl'
-    lines = [json.dumps({'id': 'o' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    lines = [json.dumps(_codex_user('o' + str(index))) + '\n' for index in range(4)]
     journal.write_text(''.join(lines), encoding='utf-8')
     spool.journal(journal, 'codex', 'conversation', defer=True)
     spool.commit()
@@ -2064,7 +2053,7 @@ def test_background_outage_still_captures_every_slice_locally(tmp_path, monkeypa
     assert result['error']['category'] == 'network'
     spool = spool_at(tmp_path)
     assert spool.db.execute('SELECT count(*) FROM records').fetchone()[0] == 4
-    assert [body['text'] for body in pending(spool) if body['kind'] == 'native_record'] == lines
+    assert [body['text'] for body in pending(spool) if body['kind'] == 'user'] == [f'o{i}' for i in range(4)]
     assert spool.db.execute('SELECT offset FROM journals').fetchone()[0] == journal.stat().st_size
     spool.close()
 
@@ -2083,13 +2072,13 @@ def test_rewritten_journal_progresses_through_bounded_slices_across_restarts(tmp
     # Review-B #2: a replaced or same-size rewritten journal must not restart at its
     # first slice forever; every later record reaches the outbox and the service.
     journal = tmp_path / 'codex.jsonl'
-    old = [json.dumps({'id': 'r' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    old = [json.dumps(_codex_user('r' + str(index))) + '\n' for index in range(4)]
     journal.write_text(''.join(old), encoding='utf-8')
     spool = spool_at(tmp_path)
     spool.journal(journal, 'codex', 'conversation')  # Full read: EOF fingerprint recorded.
     spool.commit()
     spool.close()
-    new = [json.dumps({'id': 'n' + str(index), 'type': 'synthetic_codex_item'}) + '\n' for index in range(4)]
+    new = [json.dumps(_codex_user('n' + str(index))) + '\n' for index in range(4)]
     assert len(''.join(new)) == len(''.join(old))
     if rewrite == 'replaced':
         staged = tmp_path / 'codex.jsonl.tmp'
@@ -2103,15 +2092,15 @@ def test_rewritten_journal_progresses_through_bounded_slices_across_restarts(tmp
         assert journal.stat().st_size == before.st_size
     _bounded_restarts(tmp_path, journal, len(new) + 2)
     spool = spool_at(tmp_path)
-    captured = [body['text'] for body in pending(spool) if body['kind'] == 'native_record']
-    assert captured[len(old):] == new, captured
+    captured = [body['text'] for body in pending(spool) if body['kind'] == 'user']
+    assert captured[len(old):] == [f'n{i}' for i in range(4)], captured
     spool.close()
     uploaded = []
     monkeypatch.setattr(bridge, 'http', lambda _config, _endpoint, body, **_kwargs: uploaded.append(body) or {})
     monkeypatch.setattr(bridge.time, 'sleep', lambda *_: None)
     config = json.loads((tmp_path / 'runner.json').read_bytes())
     assert bridge.upload(tmp_path / 'runner.json', config, background=True, paths=[]) == {'pending': 0, 'conflicts': 0}
-    assert [body['text'] for body in uploaded if body.get('kind') == 'native_record'][-1] == new[-1]
+    assert [body['text'] for body in uploaded if body.get('kind') == 'user'][-1] == 'n3'
 
 
 def test_recall_hooks_defer_journal_reconciliation_for_claude_agy_and_pi(tmp_path, monkeypatch):
@@ -2381,8 +2370,7 @@ def test_codex_child_partly_read_under_its_parent_recovers_only_its_dropped_mess
     added = pending(spool)[len(before):]
     assert [(b['conversation_id'], b['text']) for b in added if b['kind'] == 'assistant'] == [
         ('child', 'child two'), ('child', 'child four')]
-    # Raw copies already captured under the parent are not sent twice.
-    assert len([b for b in added if b['kind'] == 'native_record']) == 1
+    assert len(added) == 2
     spool.close()
 
 
@@ -2624,3 +2612,34 @@ def test_a_queue_kept_by_an_older_client_counts_as_left_behind(tmp_path):
         db.execute("CREATE TABLE journals(path TEXT PRIMARY KEY,harness TEXT,conversation TEXT,offset INTEGER)")
         db.commit()
     assert bridge.left_behind(spool)
+
+
+@pytest.mark.parametrize('harness', ['pi', 'omp', 'claude', 'codex'])
+def test_dialogue_filters_typed_blocks_only_and_never_visits_tool_files(tmp_path, harness):
+    spool = spool_at(tmp_path)
+    literal = '[{"type":"tool_use","input":"git status"}]\nOutput: clean 🧪 [memory:abc]'
+    image = dict(type='image', data='YWJj', mimeType='image/png')
+    blocks = [dict(type='thinking', thinking='private', signature='signature'),
+              dict(type='text', text=literal),
+              dict(type='tool_use', input=dict(file=image)),
+              dict(type='tool_result', content=[image])]
+    msg = dict(type='message', role='assistant', content=blocks)
+    record = dict(type='response_item', payload=msg) if harness == 'codex' else dict(type='assistant', message=msg)
+    for _ in range(2):
+        spool.record(harness, 'chat', record, identity='reply')
+    assert [part['text'] for part in pending(spool)] == [literal]
+    assert pending(spool, '/usage')[0]['ids'] == ['abc']
+    assert not spool.db.execute("SELECT 1 FROM outbox WHERE endpoint='/blobs'").fetchone()
+    assert spool.project(harness, 'chat', 'reply', msg, record, quotes=[literal]) == pending(spool)
+    spool.close()
+
+
+def test_attachment_only_turn_retains_reference_and_ignores_embedded_result(tmp_path):
+    spool = spool_at(tmp_path)
+    spool.record('claude', 'chat', claude_line('chat', 'u', [
+        dict(type='tool_result', content=[dict(type='image', data='ZGVm')]),
+        dict(type='image', data='YWJj', mimeType='image/png')]))
+    body, = pending(spool)
+    assert body['kind'] == 'user' and bridge.digest(b'abc') in body['text']
+    assert spool.db.execute("SELECT body FROM outbox WHERE endpoint='/blobs'").fetchall() == [(b'abc',)]
+    spool.close()

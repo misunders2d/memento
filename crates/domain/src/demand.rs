@@ -8,6 +8,16 @@ pub fn legacy_native_context(source: &str, kind: &str, text: &str, metadata: &Va
     memento_core::raw::legacy_native_context(source, kind, Some(text), Some(metadata))
 }
 
+/// Also guard old leased windows and on-demand historical extraction.
+pub fn excluded_native(source: &str, kind: &str, metadata: &Value) -> bool {
+    source.starts_with("native:")
+        && (!matches!(kind, "user" | "assistant" | "custom")
+            || metadata["evidence_eligible"] == false
+            || metadata
+                .get("extraction_mode")
+                .is_some_and(|mode| mode != "message"))
+}
+
 pub fn source_text_ranges(text: &str) -> Vec<(usize, usize)> {
     let full = vec![(0, text.chars().count())];
     if !text.trim_start().starts_with(['[', '{']) {
@@ -139,7 +149,8 @@ pub fn demand_extract(
         episode["metadata"].clone()
     };
     let kind = get_str(episode, "kind")?;
-    if metadata["extraction_mode"] == "skip"
+    if excluded_native(source, kind, &metadata)
+        || metadata["extraction_mode"] == "skip"
         || [
             "developer",
             "native_record",

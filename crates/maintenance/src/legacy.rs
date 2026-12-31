@@ -1,6 +1,6 @@
 //! Optional statically linked vec0 compatibility is confined to this offline importer.
 //! It never registers an automatic extension or reads undocumented vec0 shadow layouts.
-use crate::{copy_verified, digest_rows, hash_file, quote};
+use crate::{copy_verified, digest_rows, hash_file, quote, source_uri};
 use memento_core::{Error, Result, Store, raw};
 use rusqlite::{Connection, OpenFlags, ffi, params};
 use serde::Serialize;
@@ -68,19 +68,6 @@ fn plain_file(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
-}
-// Only explicitly offline, no-WAL sources reach this URI. Never use it on live authority.
-fn source_uri(source: &Path) -> String {
-    let mut uri = String::from("file:");
-    for byte in source.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
-            uri.push(*byte as char)
-        } else {
-            uri.push_str(&format!("%{byte:02X}"))
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    uri
 }
 fn source_guard(source: &Path) -> Result<(Connection, i64)> {
     plain_file(source)?;

@@ -33,7 +33,7 @@ pub(crate) fn string<'a>(value: &'a Value, key: &str) -> memento_core::Result<&'
 }
 pub(crate) fn active_source(db: &rusqlite::Connection, sha: &str) -> memento_core::Result<Value> {
     db.query_row("SELECT r.episode_id,r.quote FROM captured_media_refs r JOIN episodes e ON e.id=r.episode_id \
-        WHERE r.sha256=? AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source \
+        WHERE r.sha256=? AND e.kind='user' AND NOT EXISTS(SELECT 1 FROM forgotten_sources f WHERE f.source=e.source \
         AND f.event_id=e.event_id) AND NOT EXISTS(SELECT 1 FROM media_files m JOIN \
         forgotten_targets f ON f.target=m.node_id WHERE m.sha256=r.sha256) ORDER BY e.seq DESC \
         LIMIT 1", [sha], |r| Ok(json!({"episode_id":r.get::<_,String>(0)?,"quote":r.get::<_,String>(1)?,"occurrence":0})))

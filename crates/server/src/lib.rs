@@ -827,6 +827,9 @@ async fn capture(
     request: Request,
 ) -> std::result::Result<Response, ApiError> {
     let command: EpisodeInput = json_body(request).await?;
+    let Some(command) = command.dialogue()? else {
+        return Ok(Json(json!({"skipped":true})).into_response());
+    };
     let result = blocking(move || state.store.capture(command)).await?;
     Ok((
         if result.created {
@@ -858,17 +861,29 @@ async fn capture_batch(
         return Err(ApiError(Error::Validation("Send between 1 and 100 episodes")));
     }
     let results = blocking(move || {
-        let inputs: Vec<Result<EpisodeInput>> = episodes.into_iter().map(parse).collect();
-        let valid = inputs.iter().filter_map(|input| input.as_ref().ok().cloned()).collect();
-        let source = inputs.iter().flatten().next().map(|input: &EpisodeInput| input.source.clone());
+        let inputs: Vec<Result<Option<EpisodeInput>>> = episodes
+            .into_iter()
+            .map(|value| parse::<EpisodeInput>(value).and_then(EpisodeInput::dialogue))
+            .collect();
+        let valid = inputs
+            .iter()
+            .filter_map(|input| input.as_ref().ok().and_then(Option::as_ref).cloned())
+            .collect();
+        let source = inputs
+            .iter()
+            .flatten()
+            .flatten()
+            .next()
+            .map(|input: &EpisodeInput| input.source.clone());
         let mut stored = state.store.capture_batch(valid)?.into_iter();
         if let (Some(late), Some(source)) = (late, source) {
             state.late_messages.told(&source, late);
         }
         Ok(inputs
             .into_iter()
-            .map(|input| match input.and_then(|_| stored.next().expect("one result per record")) {
-                Ok(result) => json!({"id":result.id,"created":result.created}),
+            .map(|input| match input.and_then(|value| value.map(|_| stored.next().expect("one result per record")).transpose()) {
+                Ok(None) => json!({"skipped":true}),
+                Ok(Some(result)) => json!({"id":result.id,"created":result.created}),
                 Err(error) => {
                     let error = ApiError(error);
                     json!({"status":error.status().as_u16(),"detail":error.0.to_string()})

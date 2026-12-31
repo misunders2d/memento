@@ -32,7 +32,7 @@ def messages(spool):
     return [part for part in pending(spool) if part['kind'] not in ('native_record', 'native_hook')]
 
 
-def test_transcript_projects_request_response_and_tool_output_once(tmp_path):
+def test_transcript_projects_request_response_without_tool_output(tmp_path):
     spool = spool_at(tmp_path, preset='agy')
     path = transcript(tmp_path, STEPS)
     spool.journal(path, 'agy', 'c0nv')
@@ -40,18 +40,13 @@ def test_transcript_projects_request_response_and_tool_output_once(tmp_path):
     assert [(part['kind'], part['text']) for part in projected] == [
         ('user', 'My synthetic badge number is 4417.'),
         ('assistant', 'Noted [memory:abc].'),
-        ('assistant', bridge.encode({'type': 'function_call', 'tool_calls': STEPS[2]['tool_calls'],
-                                     'timestamp': STEPS[2]['created_at']}).decode()),
-        ('tool', 'file.txt')]
+    ]
     assert projected[0]['metadata']['extraction_mode'] == 'message'
     assert projected[0]['occurred_at'] == '2026-10-22T10:42:49Z'
-    assert projected[2]['metadata']['evidence_eligible'] is False
-    assert projected[3]['metadata']['extraction_mode'] == 'tool_output'
     assert all('recalled' not in part['text'] for part in projected)
     assert pending(spool, '/usage')[0]['ids'] == ['abc']
     assert len(pending(spool, '/work/compaction')) == 1
-    raw = [part for part in pending(spool) if part['kind'] == 'native_record']
-    assert len(raw) == len(STEPS) and raw[0]['metadata']['native_id'] == 'step:0'
+    assert pending(spool) == projected
     count = len(pending(spool))
     spool.reconcile(str(path.resolve()), force=True)
     assert len(pending(spool)) == count

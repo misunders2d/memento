@@ -202,22 +202,6 @@
           ],
           "title": "Target"
         },
-        "technical_evidence": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "maxItems": 8,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Technical Evidence"
-        },
         "text": {
           "anyOf": [
             {
@@ -522,22 +506,6 @@
           "minLength": 1,
           "title": "Target",
           "type": "string"
-        },
-        "technical_evidence": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "maxItems": 8,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Technical Evidence"
         },
         "text": {
           "anyOf": [

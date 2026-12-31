@@ -69,8 +69,7 @@ def test_quote_save_flushes_real_bridge_subprocess_before_media_submit(tmp_path,
     assert state['posts'][1][1]['evidence'] == [{'quote': 'Exact native request.'}]
     assert json.loads(capsys.readouterr().out)['job_id'] == 'job'
     spool = bridge.Spool(config, value)
-    assert spool.status()['pending'] == 1
-    assert json.loads(spool.db.execute('SELECT body FROM outbox').fetchone()[0])['kind'] == 'native_record'
+    assert spool.status()['pending'] == 0
     spool.close()
 
 

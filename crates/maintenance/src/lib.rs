@@ -131,3 +131,18 @@ pub mod portable;
 pub mod transport;
 
 pub mod desktop_connect;
+
+pub mod trim;
+// Only explicitly offline, no-WAL sources reach this URI. Never use it on live authority.
+pub(crate) fn source_uri(source: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in source.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
+            uri.push(*byte as char)
+        } else {
+            uri.push_str(&format!("%{byte:02X}"))
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}

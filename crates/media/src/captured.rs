@@ -28,8 +28,8 @@ impl CapturedMedia {
     pub fn discover(&self) -> Result<bool> {
         let (last, projected) = self.queue.graph.store.read(|tx| {
             let cursor: i64 = tx.sql().query_row("SELECT seq FROM captured_media_progress WHERE singleton=1", [], |r| r.get(0))?;
-            let mut statement = tx.sql().prepare("SELECT seq,id,source,kind,CASE WHEN kind IN ('user','assistant','tool') THEN \
-                substr(text,1,?2) END,CASE WHEN kind IN ('user','assistant','tool') THEN metadata END FROM \
+            let mut statement = tx.sql().prepare("SELECT seq,id,source,kind,CASE WHEN kind='user' THEN \
+                substr(text,1,?2) END,CASE WHEN kind='user' THEN metadata END FROM \
                 episodes WHERE seq>?1 ORDER BY seq LIMIT ?3")?;
             let mut rows = statement.query(params![cursor, MAX_PROJECTED_CHARS + 1, BATCH])?;
             let mut last = None;
@@ -73,7 +73,9 @@ impl CapturedMedia {
                 return Ok(false);
             }
             let rows = {
-                let mut statement = tx.sql().prepare("SELECT sha256,kind,filename FROM captured_media WHERE state='ready' ORDER BY rowid LIMIT ?")?;
+                let mut statement = tx.sql().prepare("SELECT sha256,kind,filename FROM captured_media cm WHERE state='ready'
+                    AND EXISTS (SELECT 1 FROM captured_media_refs r JOIN episodes e ON e.id=r.episode_id
+                        WHERE r.sha256=cm.sha256 AND e.kind='user') ORDER BY rowid LIMIT ?")?;
                 statement
                     .query_map([BATCH], |r| {
                         Ok((

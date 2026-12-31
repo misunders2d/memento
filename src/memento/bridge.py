@@ -8,7 +8,7 @@ three seconds; the same bounded request can finish for a later model request
 (Pi/OMP or trusted Codex async hooks), otherwise the next human turn.
 A later lifecycle hook retries every pending upload.
 Explicit history import: ``bridge.py import-history --config PATH --agent pi|omp|claude|codex|agy FILE_OR_DIR...``.
-It queues complete JSONL records, retries uploads asynchronously and never
+It projects dialogue from complete JSONL records, retries uploads asynchronously and never
 discovers user history locations. ``bridge.py upload --config PATH`` drains
 pending uploads and reports remaining work; detached hook uploads stay bounded.
 """
@@ -239,17 +239,12 @@ def codex_message(record):
         return None
     typ = item.get('type')
     # Observed UserMessage notifications duplicate provider user messages under
-    # different IDs. Keep their complete raw records; project the provider form.
+    # different IDs. Use only the provider form.
     if typ == 'AgentMessage':
         return {**item, 'type': 'message', 'role': 'assistant',
                 'content': [{**block, 'type': 'text'} if isinstance(block, dict)
                              and block.get('type') in ('Text', 'text') else block
                             for block in item.get('content', [])]}
-    if typ == 'McpToolCall':
-        return {**item, 'type': 'native_mcp_call', 'role': 'assistant',
-                'content': [{'type': 'tool_use', 'id': item.get('id'),
-                             'name': str(item.get('server', '')) + ':' + str(item.get('tool', '')),
-                             'input': item.get('arguments', {})}]}
     return None
 
 
@@ -257,7 +252,7 @@ AGY_REQUEST = re.compile(r'\A<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>', re.S)
 
 
 def agy_message(record):
-    """Project Antigravity transcript steps; injected system steps stay raw only."""
+    """Project Antigravity transcript steps; omit injected system steps."""
     typ = record.get('type')
     content = record.get('content')
     timestamp = record.get('created_at')
@@ -267,15 +262,8 @@ def agy_message(record):
         return {'role': 'user', 'content': request.group(1) if request else content, 'timestamp': timestamp}
     if typ == 'PLANNER_RESPONSE' and isinstance(content, str) and content:
         return {'role': 'assistant', 'content': content, 'timestamp': timestamp}
-    if typ == 'PLANNER_RESPONSE' and record.get('tool_calls'):
-        return agy_tool_calls(record)
-    if typ == 'GENERIC' and isinstance(content, str):
-        return {'role': 'tool', 'content': content, 'timestamp': timestamp}
     return None
 
-
-def agy_tool_calls(record):
-    return {'type': 'function_call', 'tool_calls': record['tool_calls'], 'timestamp': record.get('created_at')}
 
 
 def agy_request(path):
@@ -296,16 +284,6 @@ def agy_request(path):
             if size <= window:
                 break
     return ''
-
-
-def attachment_metadata(value):
-    if isinstance(value, list):
-        return [entry for item in value for entry in attachment_metadata(item)]
-    if isinstance(value, dict):
-        if 'artifact_status' in value:
-            return [value]
-        return [entry for item in value.values() for entry in attachment_metadata(item)]
-    return []
 
 
 def source(config, harness):
@@ -547,7 +525,7 @@ class Spool:
         return unread_journals(self.db)
 
     def attachment(self, value, *, enqueue=True):
-        """Replace opaque content with inspectable metadata, keeping raw input exact."""
+        """Replace opaque content with inspectable metadata, leaving the original journal untouched."""
         if isinstance(value, list):
             return [self.attachment(item, enqueue=enqueue) for item in value]
         if not isinstance(value, dict):
@@ -727,9 +705,6 @@ class Spool:
                 self.db.execute('INSERT INTO records VALUES(?,?,?,?)', key)
                 if first[0] == sha:
                     return False
-        if not seen:
-            self.episode(harness, conversation, 'raw:' + identity + ':' + sha, 'native_record', raw,
-                         timestamp=record.get('created_at' if harness == 'agy' else 'timestamp'), metadata={'extraction_mode': 'skip', 'native_id': identity})
         message = None
         if harness == 'codex':
             message = codex_message(record)
@@ -737,7 +712,7 @@ class Spool:
             message = agy_message(record)
         elif harness == 'claude':
             # Request blobs replay provider input, including passive recall and
-            # earlier assistant output. They are raw evidence, not new commits.
+            # earlier assistant output. Keep them out of capture.
             if record.get('type') in ('user', 'assistant'):
                 message = record.get('message')
         elif record.get('type') == 'message' or isinstance(record.get('message'), dict):
@@ -758,24 +733,14 @@ class Spool:
             elif self.attachment_roots:
                 # A selected replay can recover an attachment that was missing
                 # during an earlier import without duplicating its message.
-                self.attachment(message_override or message)
+                self.dialogue(message_override or message)
             self.db.execute('INSERT OR IGNORE INTO projections VALUES(?,?,?)', canonical_key)
-            if harness == 'codex' and message.get('type') == 'native_mcp_call' and not projected:
-                result = message.get('result')
-                if isinstance(result, dict):
-                    self.project(harness, conversation, identity + ':result',
-                                 {'role': 'tool', 'content': result.get('content', result)}, record)
-            if (harness == 'agy' and message.get('role') == 'assistant' and record.get('tool_calls')
-                    and not projected):
-                # Keep the response text eligible; its tool calls never are.
-                self.project(harness, conversation, identity + ':tools', agy_tool_calls(record), record)
         elif record.get('type') not in (
                 'session', 'session_meta', 'system', 'event_msg', 'turn_context',
                 'compacted', 'compaction', 'custom', 'model_change', 'thinking_level_change',
-                'SYSTEM_MESSAGE', 'CHECKPOINT'):
+                'SYSTEM_MESSAGE', 'CHECKPOINT', 'GENERIC', 'PLANNER_RESPONSE'):
             self.coverage['unsupported_records'] += 1
-        # Raw preservation and message projection advance independently, so a
-        # newer projector can recover messages from previously imported records.
+        # Keep local identity/digest and cursor bookkeeping even for skipped events.
         if seen:
             return False
         if record.get('type') in ('compacted', 'compaction') or (harness == 'agy' and record.get('type') == 'CHECKPOINT'):
@@ -784,65 +749,59 @@ class Spool:
         self.db.execute('INSERT INTO records VALUES(?,?,?,?)', key)
         return True
 
-    def project(self, harness, conversation, identity, message, record, *, quotes=None):
-        """Preserve message content and the role delivered by the native harness."""
-        message = self.attachment(message, enqueue=quotes is None)
-        role = message.get('role', '')
-        typ = message.get('type', '')
+    def dialogue(self, message, *, enqueue=True):
+        """Select typed blocks before touching any nested payloads or attachments."""
+        role = message.get('role')
+        if role not in ('user', 'assistant', 'custom') or message.get('type') in (
+                'function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output',
+                'reasoning', 'thinking', 'tool_use', 'tool_result', 'native_mcp_call'):
+            return None
+        native = message.get('internal_chat_message_metadata_passthrough')
+        kinds = native.get('content_item_kinds') if isinstance(native, dict) else None
+        if isinstance(kinds, list) and any(k in ('hooks.additional_context', 'agents_md.instructions',
+                                               'environments.environment_context') for k in kinds):
+            return None
         content = message.get('content')
-        tool_call = typ in ('function_call', 'custom_tool_call')
-        native_metadata = message.get('internal_chat_message_metadata_passthrough')
-        context_kinds = native_metadata.get('content_item_kinds') if isinstance(native_metadata, dict) else []
-        context_kinds = [kind for kind in context_kinds if isinstance(kind, str)] if isinstance(context_kinds, list) else []
-        hook_context = bool(set(context_kinds) & {
-            'hooks.additional_context', 'agents_md.instructions', 'environments.environment_context'})
-        timestamp = record.get('timestamp', message.get('timestamp'))
-        if typ in ('function_call_output', 'custom_tool_call_output'):
-            role, content = 'tool', message.get('output', '')
-        elif typ in ('function_call', 'custom_tool_call'):
-            role, content = 'assistant', encode(message).decode('utf-8')
-        if role in ('toolResult', 'tool_result'):
-            role = 'tool'
-        if not isinstance(role, str) or not role:
+        if isinstance(content, str):
+            return (content, []) if content else None
+        if not isinstance(content, list):
+            return None
+        words, artifacts = [], []
+        for block in content:
+            if isinstance(block, str):
+                words.append(block)
+            elif isinstance(block, dict):
+                typ = block.get('type')
+                if typ in ('text', 'input_text', 'output_text') and isinstance(block.get('text'), str):
+                    words.append(block['text'])
+                elif role == 'user' and typ in ('image', 'input_image', 'local_image', 'image_url',
+                                                 'audio', 'input_audio', 'video', 'document', 'file'):
+                    artifacts.append(self.attachment(block, enqueue=enqueue))
+        text = ''.join(words)
+        if not text and not artifacts:
+            return None
+        # Attachment-only messages still need an exact reference for captured_media_refs.
+        return text or encode(artifacts).decode('utf-8'), artifacts
+
+    def project(self, harness, conversation, identity, message, record, *, quotes=None):
+        if harness == 'claude' and (record.get('isMeta') or record.get('isCompactSummary')):
             return
-        if isinstance(content, list):
-            # Native APIs sometimes embed tool results in a user envelope. Split
-            # those generic blocks so extraction can cap outputs, never messages.
-            ordinary = []
-            for index, block in enumerate(content):
-                if isinstance(block, dict) and block.get('type') in ('tool_result', 'toolResult'):
-                    if quotes is not None:
-                        continue
-                    output = block.get('content', block.get('output', ''))
-                    text = output if isinstance(output, str) else encode(output).decode('utf-8')
-                    self.episode(harness, conversation, 'output:' + identity + ':' + str(index),
-                                 'tool', text, timestamp, {'extraction_mode': 'tool_output', 'native_id': identity})
-                else:
-                    ordinary.append(block)
-            if not ordinary:
-                return
-            tool_call = tool_call or any(isinstance(block, dict) and block.get('type') in (
-                'tool_use', 'toolCall', 'tool_call', 'function_call', 'custom_tool_call') for block in ordinary)
-            textual = all(isinstance(block, dict) and isinstance(block.get('text'), str)
-                          and block.get('type') in ('text', 'input_text', 'output_text') for block in ordinary)
-            text = ''.join(block['text'] for block in ordinary) if textual else encode(ordinary).decode('utf-8')
-            cited_text = ''.join(block['text'] for block in ordinary if isinstance(block, dict)
-                                 and block.get('type') in ('text', 'output_text') and isinstance(block.get('text'), str))
-        else:
-            text = content if isinstance(content, str) else encode(content).decode('utf-8')
-            cited_text = text if isinstance(content, str) else ''
-        metadata = {'extraction_mode': 'skip' if hook_context else 'tool_output' if role == 'tool' else 'message',
-                    'native_id': identity,
-                    **({'native_context_kinds': context_kinds} if hook_context else {}),
-                    **({'artifacts': attachment_metadata(message)} if attachment_metadata(message) else {}),
-                    **({'evidence_eligible': False} if tool_call or hook_context else {})}
+        dialogue = self.dialogue(message, enqueue=quotes is None)
+        if dialogue is None:
+            return
+        text, artifacts = dialogue
+        role = message['role']
+        timestamp = record.get('timestamp', message.get('timestamp'))
+        metadata = {'extraction_mode': 'message', 'native_id': identity}
+        if artifacts:
+            metadata['artifacts'] = artifacts
         if quotes is not None:
-            if role in ('user', 'assistant') and not (tool_call or hook_context) and any(q in text for q in quotes):
+            if role in ('user', 'assistant') and any(q in text for q in quotes):
                 return list(self.episode_parts(harness, conversation, 'message:' + identity, role, text, timestamp, metadata))
             return
         self.episode(harness, conversation, 'message:' + identity, role, text, timestamp, metadata)
-        if role == 'assistant' and typ not in ('function_call', 'custom_tool_call'):
-            self.usage(harness, conversation, identity, cited_text)
+        if role == 'assistant':
+            self.usage(harness, conversation, identity, text)
 
     def journal(self, path, harness, conversation, *, force=False, defer=False):
         path = str(Path(path).resolve())
@@ -915,7 +874,7 @@ class Spool:
                         text = line.decode('utf-8')
                         record = json.loads(text)
                     except (UnicodeDecodeError, ValueError):
-                        # Keep malformed complete lines losslessly as hex; do not discard evidence.
+                        # Fingerprint malformed lines locally without uploading their bytes.
                         record = {'type': 'invalid_native_record', 'bytes_hex': line.hex()}
                         text = encode(record).decode('utf-8')
                     if not isinstance(record, dict):
@@ -1374,7 +1333,7 @@ def flush_conversation(spool, harness, conversation, quotes=None):
                     payload = json.loads(row[1])
                     metadata = payload.get('metadata', {})
                     if (payload.get('source') != origin or payload.get('conversation_id') != conversation
-                            or payload.get('kind') in ('native_record', 'native_hook', 'native_live_record')
+                            or payload.get('kind') not in ('user', 'assistant')
                             or metadata.get('extraction_mode') == 'skip'
                             or metadata.get('evidence_eligible', 1) == 0):
                         continue
@@ -2313,11 +2272,6 @@ def native(spool, data, *, recall=automatic):
         identity = str(record.get('id') or record.get('uuid') or 'sha:' + digest(record))
         spool.record(harness, conversation, record, identity=identity,
                      message_override=committed_live.get(identity))
-    for live in data.get('live', []):
-        # These preserve pre-truncation content but NEVER count as committed output.
-        identity = str(live.get('entry_id') or digest(live))
-        spool.episode(harness, conversation, 'live:' + identity + ':' + digest(live), 'native_live_record',
-                      encode(live).decode('utf-8'), metadata={'extraction_mode': 'skip', 'native_id': identity})
     if data.get('session_file'):
         defer_journal = data.get('action') == 'recall' or (
             data.get('action') == 'tool' and data.get('tool') == 'recall')
@@ -2490,9 +2444,6 @@ def hook(spool, harness, data, *, recall=automatic):
             # existing detached uploader reconciles these registered paths.
             # Quote saves and compaction still capture before their boundary.
             spool.journal(data[name], harness, target, defer=defer_hook_capture(harness, data))
-    # Hook envelopes are raw records, not synthetic committed assistant messages.
-    spool.episode(harness, conversation, 'hook:' + digest(data), 'native_hook', encode(data).decode('utf-8'),
-                  metadata={'extraction_mode': 'skip'})
     expected = {'source': source(spool.config, harness), 'conversation_id': conversation}
     # Only Claude and Codex reach this hook. It checks, never rewrites, their
     # attribution, so an agent cannot label a mutation with another actor
@@ -2552,10 +2503,6 @@ def agy_hook(spool, event, data, *, recall=automatic):
     if data.get('transcriptPath'):
         spool.journal(data['transcriptPath'], 'agy', conversation, defer=(event != 'PreToolUse'))
     turn = event == 'PreInvocation' and not data.get('invocationNum')
-    if event != 'PreInvocation' or turn:
-        # Later invocations in one turn only advance the journal.
-        spool.episode('agy', conversation, 'hook:' + digest([event, data]), 'native_hook',
-                      encode({'event': event, **data}).decode('utf-8'), metadata={'extraction_mode': 'skip'})
     expected = {'source': source(spool.config, 'agy'), 'conversation_id': conversation}
     provenance = 'Memento current-conversation quote context: ' + encode(expected).decode('utf-8')
     provenance += '\nFor quote-only remember/link/supersede/reconcile, use those exact command context fields; episode IDs are optional.'

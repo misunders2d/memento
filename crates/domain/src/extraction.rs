@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub const VERSION: &str = "extract-v4";
+pub const VERSION: &str = "extract-v5";
 /// Names queued windows, not the policy: changing it queues every still pending window again.
 pub const JOB_VERSION: &str = "extract-v3";
 /// The only evidence that can open a loop: people's own exchange, never a copy or a list of work.
@@ -36,20 +36,24 @@ impl Extractor {
                 let id = get_str(item, "episode_id")?;
                 let row = one(tx.sql(), "SELECT * FROM episodes WHERE id=?", [id])?
                     .ok_or(Error::Validation("extraction_source_missing"))?;
-                let text = tx
-                    .original_text(id)?
-                    .ok_or(Error::Validation("extraction_source_missing"))?;
                 let metadata = decode_json(get_str(&row, "metadata")?)?;
                 let kind = get_str(&row, "kind")?;
                 let source = get_str(&row, "source")?;
-                if metadata["extraction_mode"] == "skip"
+                if crate::demand::excluded_native(source, kind, &metadata)
+                    || metadata["extraction_mode"] == "skip"
                     || one(
                         tx.sql(),
                         "SELECT 1 FROM forgotten_sources WHERE source=? AND event_id=? LIMIT 1",
                         params![source, row["event_id"].as_str()],
                     )?
                     .is_some()
-                    || memento_core::raw::legacy_native_context(
+                {
+                    continue;
+                }
+                let text = tx
+                    .original_text(id)?
+                    .ok_or(Error::Validation("extraction_source_missing"))?;
+                if memento_core::raw::legacy_native_context(
                         source,
                         kind,
                         Some(&text),

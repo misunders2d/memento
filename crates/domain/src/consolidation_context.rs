@@ -1,4 +1,4 @@
-use super::{ELIGIBLE, UNPARKED, VERSION, continuation, native_trace, strings, unique, word_terms};
+use super::{ELIGIBLE, UNPARKED, VERSION, continuation, strings, unique, word_terms};
 use crate::util::*;
 use crate::{
     behavior, behavior_ground_truth, curation, exact_identities,
@@ -99,7 +99,9 @@ impl<'a> Builder<'a> {
                 NULL,julianday(e.occurred_at),g.episode_id,g.start) AS early,row_number() OVER (ORDER BY \
                 julianday(e.occurred_at) IS NULL,julianday(e.occurred_at) DESC,g.episode_id DESC,g.start \
                 DESC) AS late FROM graph_evidence g JOIN episodes e ON e.id=g.episode_id WHERE g.target=? \
-                AND g.version=?) SELECT * FROM ranked WHERE early<=4 OR late<=4 ORDER BY early",
+                AND g.version=? AND (e.source NOT GLOB 'native:*' OR (e.kind IN ('user','assistant','custom') AND \
+                coalesce(json_extract(e.metadata,'$.extraction_mode'),'message')='message' AND \
+                coalesce(json_extract(e.metadata,'$.evidence_eligible'),1)<>0))) SELECT * FROM ranked WHERE early<=4 OR late<=4 ORDER BY early",
             params![target, version],
         )? {
             let episode_id = get_str(&row, "episode_id")?;
@@ -134,6 +136,7 @@ impl<'a> Builder<'a> {
                     (episode_id.into(), left, right),
                     json!({
                         "episode_id":episode_id,
+                        "sequence":episode["seq"],
                         "start":left,
                         "end":right,
                         "kind":episode["kind"],
@@ -147,7 +150,7 @@ impl<'a> Builder<'a> {
                     }),
                 );
             }
-            let mut reference = json!({
+            let reference = json!({
                 "episode_id":episode_id,
                 "quote":quote,
                 "occurrence":occurrence,
@@ -161,10 +164,6 @@ impl<'a> Builder<'a> {
                 "native_id":episode["metadata"]["native_id"],
                 "behavior_ground_truth":behavior_ground_truth(&episode,Some(start),Some(end))
             });
-            if matches!(native_trace(&episode), Some("attempt" | "result")) {
-                reference["sequence"] = episode["seq"].clone();
-                reference["native_trace"] = json!(native_trace(&episode));
-            }
             refs.push(reference);
         }
         Ok(refs)
@@ -402,149 +401,6 @@ impl<'a> Builder<'a> {
                 );
             }
             self.retirement["ready"][&target] = json!({"versions":versions,"loops":snapshots});
-        }
-        Ok(())
-    }
-    fn technical_context(&mut self, candidates: &[Value]) -> Result<()> {
-        for (_, window) in &mut self.windows {
-            let episode = &self.episodes[get_str(window, "episode_id")?];
-            window["sequence"] = episode["seq"].clone();
-            window["native_trace"] = json!(native_trace(episode));
-        }
-        let mut nearby: HashMap<String, Vec<Value>> = HashMap::new();
-        let mut projected: HashMap<String, Option<(Value, &'static str)>> = HashMap::new();
-        let (mut added_rows, mut added_chars) = (0, 0);
-        for candidate in candidates {
-            if candidate["type"] != "experience" || added_rows >= 32 || added_chars >= 16000 {
-                continue;
-            }
-            let mut neighbors: HashMap<String, (i64, Value, &'static str)> = HashMap::new();
-            for reference in candidate["evidence"].as_array().unwrap() {
-                let episode = self.episode(get_str(reference, "episode_id")?)?;
-                if native_trace(&episode).is_none() && !behavior_ground_truth(&episode, None, None)
-                {
-                    continue;
-                }
-                let position = get_i64(&episode, "seq")?;
-                let key = get_str(&episode, "id")?.to_owned();
-                if !nearby.contains_key(&key) {
-                    let mut records = vec![];
-                    for (comparison, order) in [("<", "DESC"), (">", "ASC")] {
-                        records.extend(rows(
-                            self.db,
-                            &format!("SELECT id,seq,source,event_id,conversation_id,kind,occurred_at,CASE WHEN kind='assistant' \
-                                THEN substr(text,-2000) WHEN kind='tool' THEN substr(text,1,2000) END AS text,CASE WHEN \
-                                kind='assistant' THEN max(0,length(text)-2000) ELSE 0 END AS start,CASE WHEN kind IN \
-                                ('assistant','tool') THEN metadata END AS metadata FROM episodes WHERE source=? AND \
-                                conversation_id=? AND seq{comparison}? ORDER BY seq {order} LIMIT 32"),
-                            params![
-                                episode["source"].as_str(),
-                                episode["conversation_id"].as_str(),
-                                position
-                            ],
-                        )?);
-                    }
-                    nearby.insert(key.clone(), records);
-                }
-                for row in &nearby[&key] {
-                    if row["metadata"].is_null() || row["text"].as_str().is_none_or(str::is_empty) {
-                        continue;
-                    }
-                    let id = get_str(row, "id")?.to_owned();
-                    if !projected.contains_key(&id) {
-                        let mut item = row.clone();
-                        item["metadata"] = decode_json(get_str(&item, "metadata")?)?;
-                        let marker = native_trace(&item);
-                        let blocked = if matches!(marker, Some("attempt" | "result")) {
-                            one(
-                                self.db,
-                                "SELECT 1 FROM forgotten_sources WHERE source=? AND event_id=?",
-                                params![item["source"].as_str(), item["event_id"].as_str()],
-                            )?
-                            .is_some()
-                        } else {
-                            true
-                        };
-                        projected.insert(
-                            id.clone(),
-                            if blocked {
-                                None
-                            } else {
-                                Some((item, marker.unwrap()))
-                            },
-                        );
-                    }
-                    if let Some((item, marker)) = &projected[&id] {
-                        let distance = (get_i64(item, "seq")? - position).abs();
-                        if neighbors
-                            .get(&id)
-                            .is_none_or(|(prior, _, _)| distance < *prior)
-                        {
-                            neighbors.insert(id, (distance, item.clone(), *marker));
-                        }
-                    }
-                }
-            }
-            let mut neighbors = neighbors.into_values().collect::<Vec<_>>();
-            neighbors.sort_by_key(|(distance, episode, _)| {
-                (*distance, episode["seq"].as_i64().unwrap())
-            });
-            let (mut count, mut chars) = (0, 0);
-            for (_, episode, marker) in neighbors {
-                if count >= 12 || chars >= 8000 || added_rows >= 32 || added_chars >= 16000 {
-                    break;
-                }
-                let id = get_str(&episode, "id")?;
-                let start = get_i64(&episode, "start")? as usize;
-                let text = get_str(&episode, "text")?;
-                let len = text.chars().count();
-                if self.windows.iter().any(|(_, window)| {
-                    window["episode_id"] == id
-                        && window["start"].as_u64().unwrap() as usize <= start
-                        && window["end"].as_u64().unwrap() as usize >= start + len
-                }) {
-                    continue;
-                }
-                let limit = (8000 - chars).min(16000 - added_chars);
-                let left = if marker == "attempt" {
-                    len.saturating_sub(limit)
-                } else {
-                    0
-                };
-                let exact = substring(
-                    text,
-                    left,
-                    if marker == "attempt" {
-                        len
-                    } else {
-                        limit.min(len)
-                    },
-                );
-                let length = exact.chars().count();
-                let start = start + left;
-                self.window(
-                    (id.into(), start, start + length),
-                    json!({
-                        "episode_id":id,
-                        "start":start,
-                        "end":start+length,
-                        "kind":episode["kind"],
-                        "text":exact,
-                        "occurred_at":episode["occurred_at"],
-                        "source":episode["source"],
-                        "event_id":episode["event_id"],
-                        "conversation_id":episode["conversation_id"],
-                        "native_id":episode["metadata"]["native_id"],
-                        "behavior_ground_truth":false,
-                        "sequence":episode["seq"],
-                        "native_trace":marker
-                    }),
-                );
-                count += 1;
-                chars += length;
-                added_rows += 1;
-                added_chars += length;
-            }
         }
         Ok(())
     }
@@ -953,8 +809,6 @@ fn prepare_cached(
     crate::work_timing::lap("prepare_defer", &mut lap);
     let snapshots = relations_and_snapshots(db, &mut builder, &candidates)?;
     crate::work_timing::lap("prepare_relations_loops", &mut lap);
-    builder.technical_context(&candidates)?;
-    crate::work_timing::lap("prepare_technical", &mut lap);
     let later = builder.later_context(&candidates)?;
     crate::work_timing::lap("prepare_later", &mut lap);
     let unchecked = unchecked_targets(&builder, &subjects, &optional, &reviewed)?;

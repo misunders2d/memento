@@ -35,6 +35,59 @@ fn metadata(value: &Map<String, Value>) -> Result<String> {
     canonical_compact_json(&Value::Object(value.clone()))
 }
 impl EpisodeInput {
+    /// Handle queued events from pre-dialogue bridges. Never interpret the
+    /// contents of an unmarked message as instructions to discard it.
+    pub fn dialogue(mut self) -> Result<Option<Self>> {
+        if !self.source.starts_with("native:") {
+            return Ok(Some(self));
+        }
+        let receipt = self.kind == "native_hook"
+            && self.text.is_empty()
+            && self.metadata.get("exposure").is_some_and(Value::is_array);
+        if receipt {
+            return Ok(Some(self));
+        }
+        if matches!(
+            self.kind.as_str(),
+            "tool" | "developer" | "native_record" | "native_live_record" | "native_hook"
+        ) || self.metadata.contains_key("native_context_kinds")
+            || self
+                .metadata
+                .get("extraction_mode")
+                .is_some_and(|m| m == "tool_output")
+        {
+            self.normalize()?;
+            return Ok(None);
+        }
+        if self.kind == "assistant"
+            && self.metadata.get("evidence_eligible") == Some(&Value::Bool(false))
+            && self.metadata.contains_key("native_id")
+        {
+            let input: Value = serde_json::from_str(&self.text).map_err(|_| {
+                Error::Validation("Unrecognized legacy call; update the native bridge")
+            })?;
+            if matches!(
+                input["type"].as_str(),
+                Some("function_call" | "custom_tool_call")
+            ) {
+                return Ok(None);
+            }
+            let words =
+                input
+                    .as_array()
+                    .and_then(|a| spoken_blocks(a))
+                    .ok_or(Error::Validation(
+                        "Unrecognized legacy blocks; update the native bridge",
+                    ))?;
+            if words.is_empty() {
+                return Ok(None);
+            }
+            self.text = words;
+            self.metadata.remove("evidence_eligible");
+            self.metadata.remove("artifacts");
+        }
+        Ok(Some(self))
+    }
     pub fn normalize(mut self) -> Result<Self> {
         required(&self.source, 256)?;
         required(&self.event_id, 512)?;
@@ -75,6 +128,20 @@ impl EpisodeInput {
         Ok(self)
     }
 }
+/// Only for a proven legacy block array. Unknown blocks must not be discarded.
+pub fn spoken_blocks(blocks: &[Value]) -> Option<String> {
+    let mut words = String::new();
+    for block in blocks {
+        match block["type"].as_str()? {
+            "text" | "input_text" | "output_text" => words.push_str(block["text"].as_str()?),
+            "tool_use" | "toolCall" | "tool_call" | "function_call" | "custom_tool_call"
+            | "thinking" | "redacted_thinking" | "reasoning" => (),
+            _ => return None,
+        }
+    }
+    Some(words)
+}
+
 struct Prior {
     id: String,
     source: String,
@@ -85,6 +152,28 @@ struct Prior {
     occurred: Option<String>,
     metadata: String,
     sha: Option<String>,
+}
+// A bridge upgrade can replay the same event after an older client saved
+// a marked call alongside its words. Accept only that exact projection,
+// preserving the old evidence and checking every other identity field.
+fn prior_dialogue(old: &Prior, input: &EpisodeInput) -> bool {
+    if !input.source.starts_with("native:")
+        || input.kind != "assistant"
+        || !input.metadata.contains_key("native_id")
+        || old.sha.is_some()
+    {
+        return false;
+    }
+    let Ok(mut meta) = serde_json::from_str::<Map<String, Value>>(&old.metadata) else {
+        return false;
+    };
+    if meta.remove("evidence_eligible") != Some(Value::Bool(false)) || meta != input.metadata {
+        return false;
+    }
+    serde_json::from_str::<Vec<Value>>(&old.text)
+        .ok()
+        .and_then(|a| spoken_blocks(&a))
+        .is_some_and(|text| !text.is_empty() && text == input.text)
 }
 fn prior(
     db: &Connection,
@@ -115,13 +204,12 @@ fn prior(
                 .as_ref()
                 .map(|sha| sha == &raw::sha256(input.text.as_bytes()))
                 .unwrap_or(old.text == input.text);
-            if !same_text
+            if ((!same_text || old.metadata != encoded) && !prior_dialogue(&old, input))
                 || old.source != input.source
                 || old.event_id != input.event_id
                 || old.conversation != input.conversation_id
                 || old.kind != input.kind
                 || old.occurred != input.occurred_at
-                || old.metadata != encoded
             {
                 return Err(Error::Conflict(
                     "Event identifier already contains different evidence",
@@ -471,7 +559,7 @@ pub fn captured_references(input: &EpisodeInput) -> Result<Vec<Reference>> {
     static NATIVE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\Anative:[^:]+:[^:]+\z").unwrap());
     if !NATIVE.is_match(&input.source)
-        || !["user", "assistant", "tool"].contains(&input.kind.as_str())
+        || input.kind != "user"
     {
         return Ok(Vec::new());
     }
